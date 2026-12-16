@@ -1,99 +1,99 @@
 ---
-title: "OkHttp 4 → 5 迁移：Kotlin 化 API、包结构变化与兼容性注意点"
+title: "OkHttp 4 → 5 Migration: Kotlin-First API, Package Structure Changes, and Compatibility Notes"
 sidebar_position: 38
-sidebar_label: "OkHttp 4 → 5 迁移"
-description: "梳理 OkHttp 5 移除的旧静态方法、MockWebServer 的包与 Builder 变更，以及 Java 互操作与最低平台要求。"
+sidebar_label: "OkHttp 4 → 5 Migration"
+description: "Outlines the legacy static methods removed in OkHttp 5, MockWebServer package and Builder changes, as well as Java interop and minimum platform requirements."
 ---
 
-# OkHttp 4 → 5 迁移
+# OkHttp 4 → 5 Migration
 
-> 首页条目：**OkHttp 4 → 5 迁移 —— Kotlin 化 API、包结构变化与兼容性注意点**
+> Home entry: **OkHttp 4 → 5 Migration — Kotlin-first API, package structure changes, and compatibility notes**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. OkHttp 5 是彻底的 Kotlin-first 版本：`body`、`dispatcher`、`connection` 等从"方法"变成"属性"，4.x 里带 `-deprecated` 标记的静态工厂（`MediaType.parse`、`HttpUrl.parse`、旧的 `RequestBody.create` 重载）被移除，编译期就会报错。
-2. 变化最大的是测试栈：MockWebServer 迁到 `mockwebserver3` 包，`MockResponse` 从可变对象改为 `MockResponse.Builder()`，JUnit 集成拆成 `mockwebserver3-junit4` / `mockwebserver3-junit5`。
-3. 升级边界要一起评估：OkHttp 5 要求 Android API 21+ / Java 8+，且 Retrofit、Coil、Glide 的 okhttp 集成模块需要同步升到支持 5.x 的版本，否则会出现 `NoSuchMethodError` 而非编译错误。
+1. OkHttp 5 is a thoroughly Kotlin-first release: `body`, `dispatcher`, `connection`, and more have changed from "methods" to "properties", and the static factories marked `-deprecated` in 4.x (`MediaType.parse`, `HttpUrl.parse`, the old `RequestBody.create` overloads) are removed, producing compile-time errors.
+2. The biggest change is the testing stack: MockWebServer moves to the `mockwebserver3` package, `MockResponse` changes from a mutable object to `MockResponse.Builder()`, and JUnit integration is split into `mockwebserver3-junit4` / `mockwebserver3-junit5`.
+3. Evaluate upgrade boundaries together: OkHttp 5 requires Android API 21+ / Java 8+, and the OkHttp integration modules of Retrofit, Coil, and Glide must be upgraded in sync to versions that support 5.x; otherwise you get `NoSuchMethodError` rather than compile errors.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 Kotlin 化的具体表现
+### 2.1 Concrete Manifestations of Kotlin-First
 
-OkHttp 4 已经用 Kotlin 重写，但为了兼容 Java 调用保留了 `MediaType.parse()`、`HttpUrl.parse()`、`RequestBody.create(MediaType, String)` 等静态方法。5.0 删除了这些兼容层，改为扩展函数与属性：
+OkHttp 4 was already rewritten in Kotlin, but kept static methods such as `MediaType.parse()`, `HttpUrl.parse()`, and `RequestBody.create(MediaType, String)` for Java compatibility. 5.0 removes these compatibility layers in favor of extension functions and properties:
 
-| 4.x 写法 | 5.x 写法 | 说明 |
+| 4.x Usage | 5.x Usage | Notes |
 | --- | --- | --- |
-| `MediaType.parse("application/json")` | `"application/json".toMediaType()` | 解析失败时 4.x 返回 null，5.x 用 `toMediaTypeOrNull()` |
-| `HttpUrl.parse(url)` | `url.toHttpUrl()` | 同上，容错版本为 `toHttpUrlOrNull()` |
-| `RequestBody.create(mediaType, json)` | `json.toRequestBody(mediaType)` | 参数顺序易错，扩展函数更直观 |
-| `response.body()` | `response.body` | 属性访问，且自 4.x 起已非空 |
-| `chain.connection()` | `chain.connection` | 拦截器里常见 |
-| `client.dispatcher().setMaxRequests(8)` | `client.dispatcher.maxRequests = 8` | Java 侧仍是 getter/setter |
-| `request.body().isOneShot()` | `request.body?.isOneShot()` | 请求体可为空，需判空 |
+| `MediaType.parse("application/json")` | `"application/json".toMediaType()` | 4.x returns null on parse failure; use `toMediaTypeOrNull()` in 5.x |
+| `HttpUrl.parse(url)` | `url.toHttpUrl()` | Same as above; the tolerant version is `toHttpUrlOrNull()` |
+| `RequestBody.create(mediaType, json)` | `json.toRequestBody(mediaType)` | Parameter order is error-prone; extension functions are more intuitive |
+| `response.body()` | `response.body` | Property access, and non-null since 4.x |
+| `chain.connection()` | `chain.connection` | Common in interceptors |
+| `client.dispatcher().setMaxRequests(8)` | `client.dispatcher.maxRequests = 8` | Still getters/setters on the Java side |
+| `request.body().isOneShot()` | `request.body?.isOneShot()` | The request body can be null, so null checks are needed |
 
-### 2.2 MockWebServer 的两处不兼容
+### 2.2 Two Incompatibilities in MockWebServer
 
-| 维度 | OkHttp 4.x | OkHttp 5.x |
+| Dimension | OkHttp 4.x | OkHttp 5.x |
 | --- | --- | --- |
-| 依赖 | `com.squareup.okhttp3:mockwebserver:4.12.0` | `com.squareup.okhttp3:mockwebserver3:5.x` |
-| 包名 | `okhttp3.mockwebserver` | `mockwebserver3` |
-| 响应构造 | `MockResponse().setBody("{}")` | `MockResponse.Builder().body("{}").build()` |
-| 状态码 | `setResponseCode(200)` | `.code(200)` |
-| 延迟 | `setBodyDelay(1, SECONDS)` | `.bodyDelay(1, SECONDS)` |
-| JUnit 集成 | 直接用 `@Rule` | `mockwebserver3-junit4` 或 `mockwebserver3-junit5` |
+| Dependency | `com.squareup.okhttp3:mockwebserver:4.12.0` | `com.squareup.okhttp3:mockwebserver3:5.x` |
+| Package name | `okhttp3.mockwebserver` | `mockwebserver3` |
+| Response construction | `MockResponse().setBody("{}")` | `MockResponse.Builder().body("{}").build()` |
+| Status code | `setResponseCode(200)` | `.code(200)` |
+| Delay | `setBodyDelay(1, SECONDS)` | `.bodyDelay(1, SECONDS)` |
+| JUnit integration | Use `@Rule` directly | `mockwebserver3-junit4` or `mockwebserver3-junit5` |
 
-这一层的改动量取决于测试数量，但都是机械替换，风险低；真正的风险在断言逻辑里隐式依赖了旧的"可变 MockResponse 复用"写法。
+The amount of change at this layer depends on the number of tests, but it is all mechanical replacement with low risk; the real risk lies in assertion logic implicitly relying on the old "mutable MockResponse reuse" pattern.
 
-### 2.3 兼容性三联检查
+### 2.3 Three-Part Compatibility Check
 
-升级前依次确认：
+Confirm in order before upgrading:
 
-1. **运行环境**：`minSdk >= 21`，JDK 8+ 目标字节码；OkHttp 5 不再兼容更低版本。
-2. **下游集成**：Retrofit 2.11+、Coil 2.5+ / 3.x、Glide 的 `okhttp3-integration` 是否声明支持 OkHttp 5；这类库大量使用 `okhttp3.internal`，跨大版本极易 `NoSuchMethodError`。
-3. **自研代码**：所有 `okhttp3.internal.*` 的引用（`Util`、`Platform`、`StreamResetException`）都属于非公开 API，5.x 中可能已改名或移除，应改为官方公开替代（如用 `EventListener` 替代内部计时、用 `IOException` 判断替代内部异常类型）。
+1. **Runtime environment**: `minSdk >= 21`, JDK 8+ target bytecode; OkHttp 5 no longer supports lower versions.
+2. **Downstream integrations**: Whether Retrofit 2.11+, Coil 2.5+ / 3.x, and Glide's `okhttp3-integration` declare support for OkHttp 5; these libraries use `okhttp3.internal` extensively, and crossing major versions easily causes `NoSuchMethodError`.
+3. **In-house code**: All references to `okhttp3.internal.*` (`Util`, `Platform`, `StreamResetException`) are non-public APIs and may have been renamed or removed in 5.x; replace them with official public alternatives (for example, use `EventListener` instead of internal timing, and `IOException` checks instead of internal exception types).
 
-## 三、执行流程图
+## 3. Execution Flow Diagram
 
 ```mermaid
 flowchart TD
-    A["锁定 OkHttp 5 版本"] --> B["检查 minSdk 与 JDK 目标"]
-    B --> C{"是否满足 API21 与 Java8"}
-    C -- "否" --> D["升级构建配置或暂缓迁移"]
-    C -- "是" --> E["升级 Retrofit 与图片库集成模块"]
-    E --> F{"依赖树是否存在 okhttp3.internal 引用"}
-    F -- "是" --> G["替换为公开 API"]
-    F -- "否" --> H["全局替换 parse 与 create 静态方法"]
+    A["Pin the OkHttp 5 version"] --> B["Check minSdk and JDK target"]
+    B --> C{"API 21 and Java 8 satisfied?"}
+    C -- "No" --> D["Upgrade build configuration or postpone migration"]
+    C -- "Yes" --> E["Upgrade Retrofit and image library integration modules"]
+    E --> F{"Does the dependency tree reference okhttp3.internal?"}
+    F -- "Yes" --> G["Replace with public APIs"]
+    F -- "No" --> H["Globally replace parse and create static methods"]
     G --> H
-    H --> I["迁移 MockWebServer 到 mockwebserver3"]
-    I --> J["编译并跑全部网络单测"]
-    J --> K{"是否出现 NoSuchMethodError 或 NoClassDefFoundError"}
-    K -- "是" --> L["定位下游库版本并升级"]
+    H --> I["Migrate MockWebServer to mockwebserver3"]
+    I --> J["Compile and run all network unit tests"]
+    J --> K{"Any NoSuchMethodError or NoClassDefFoundError?"}
+    K -- "Yes" --> L["Identify downstream library versions and upgrade"]
     L --> J
-    K -- "否" --> M["灰度发布并观察连接复用与错误率"]
+    K -- "No" --> M["Roll out gradually and monitor connection reuse and error rates"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-这段 4.x 时代的代码在 5.x 下无法编译，且用的都是已被移除的静态工厂。
+This 4.x-era code cannot compile under 5.x, and it relies entirely on static factories that have been removed.
 
 ```kotlin
-// 反例：4.x 时代的静态工厂与 setter 写法
+// Bad example: 4.x-era static factories and setter style
 val mediaType = MediaType.parse("application/json; charset=utf-8")!!
 val url = HttpUrl.parse("https://api.example.com/user")!!
 val body = RequestBody.create(mediaType, "{\"id\":1}")
 
 val client = OkHttpClient()
-client.dispatcher().setMaxRequestsPerHost(4)     // setter 在 5.x 已改为属性
+client.dispatcher().setMaxRequestsPerHost(4)     // setters became properties in 5.x
 
-// 测试里用可变 MockResponse
+// Use a mutable MockResponse in tests
 val server = MockWebServer()
 server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
 ```
 
-正确写法一：改成扩展函数与属性访问。
+Correct approach 1: switch to extension functions and property access.
 
 ```kotlin
-// 正例：Kotlin 扩展 + 属性，5.x 下可编译
+// Good example: Kotlin extensions + properties, compiles under 5.x
 val mediaType = "application/json; charset=utf-8".toMediaType()
 val url = "https://api.example.com/user".toHttpUrl()
 val body = """{"id":1}""".toRequestBody(mediaType)
@@ -101,24 +101,24 @@ val body = """{"id":1}""".toRequestBody(mediaType)
 val client = OkHttpClient.Builder()
     .connectTimeout(5, TimeUnit.SECONDS)
     .build()
-client.dispatcher.maxRequestsPerHost = 4          // 属性赋值
+client.dispatcher.maxRequestsPerHost = 4          // property assignment
 
-// 拦截器里读连接信息也改成属性
+// Reading connection info in interceptors also becomes property access
 class LogInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
-        val connection = chain.connection            // 不再是 connection()
+        val connection = chain.connection            // no longer connection()
         Log.d("HTTP", "protocol=${connection?.protocol}")
         return chain.proceed(chain.request())
     }
 }
 ```
 
-正确写法二：测试迁移到 `mockwebserver3` 的 Builder API。
+Correct approach 2: migrate tests to the `mockwebserver3` Builder API.
 
 ```kotlin
-// 正例：mockwebserver3 依赖 + Builder 构造响应
+// Good example: mockwebserver3 dependency + Builder-constructed response
 // testImplementation("com.squareup.okhttp3:mockwebserver3:5.0.0")
-// 注意包名已从 okhttp3.mockwebserver 变为 mockwebserver3
+// Note the package name changed from okhttp3.mockwebserver to mockwebserver3
 class UserApiTest {
     private val server = MockWebServer()          // mockwebserver3.MockWebServer
 
@@ -131,35 +131,35 @@ class UserApiTest {
             MockResponse.Builder()
                 .code(200)
                 .addHeader("Content-Type", "application/json")
-                .body("""{"id":1,"name":"tom"}""")     // 链式 Builder，无 set 前缀
+                .body("""{"id":1,"name":"tom"}""")     // chainable Builder, no set prefix
                 .build()
         )
 
         val user = api.getUser(1)
         assertEquals("tom", user.name)
-        // takeRequest 返回 RecordedRequest，用法与 4.x 基本一致
+        // takeRequest returns RecordedRequest; usage is basically the same as 4.x
         assertEquals("/user/1", server.takeRequest().path)
     }
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Fact |
 | --- | --- |
-| 只改 Gradle 版本号就以为迁移完成 | `MediaType.parse`、旧 `RequestBody.create` 等兼容层已被删除，必须改调用点 |
-| 认为属性化只是语法糖、Java 代码不用动 | Java 侧仍可用 `getBody()`，但被移除的静态工厂方法会直接编译失败 |
-| 忘了同步升级 Retrofit / Coil / Glide 集成 | 它们依赖 `okhttp3.internal`，跨大版本极易在运行时抛 `NoSuchMethodError` |
-| 继续用 `okhttp3.mockwebserver.MockWebServer` | 5.x 已迁到 `mockwebserver3` 包，且 `MockResponse` 改为 Builder |
-| 迁移后忽略 `minSdk` 要求 | OkHttp 5 最低 API 21 / Java 8，低版本设备会直接 `NoClassDefFoundError` |
+| Thinking the migration is done after only changing the Gradle version number | Compatibility layers such as `MediaType.parse` and the old `RequestBody.create` have been removed; call sites must be changed |
+| Thinking properties are just syntax sugar and Java code needs no changes | The Java side can still use `getBody()`, but removed static factory methods fail compilation directly |
+| Forgetting to upgrade Retrofit / Coil / Glide integrations in sync | They depend on `okhttp3.internal`, and crossing major versions easily throws `NoSuchMethodError` at runtime |
+| Continuing to use `okhttp3.mockwebserver.MockWebServer` | 5.x has moved to the `mockwebserver3` package, and `MockResponse` is now a Builder |
+| Ignoring the `minSdk` requirement after migration | OkHttp 5 requires API 21 / Java 8 minimum, and lower-version devices get `NoClassDefFoundError` directly |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能列举 4.x 中已被移除、5.x 需改用扩展函数的四个典型静态方法。
-- [ ] 能写出 `mockwebserver3` 的依赖坐标与 `MockResponse.Builder()` 常用链式调用。
-- [ ] 知道升级前要检查 `minSdk`、JDK 目标与下游集成库版本。
-- [ ] 能说明为什么引用 `okhttp3.internal` 会在跨大版本时变成运行时炸弹。
+- [ ] Can list four typical static methods removed in 4.x that must be replaced with extension functions in 5.x.
+- [ ] Can write the `mockwebserver3` dependency coordinates and common `MockResponse.Builder()` chained calls.
+- [ ] Knows to check `minSdk`, JDK target, and downstream integration library versions before upgrading.
+- [ ] Can explain why referencing `okhttp3.internal` becomes a runtime time bomb across major versions.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

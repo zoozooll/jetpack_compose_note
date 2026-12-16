@@ -1,57 +1,57 @@
 ---
-title: "声明式 UI 与重组：状态驱动 UI 的执行模型"
+title: "Declarative UI & Recomposition: The Execution Model of State-Driven UI"
 sidebar_position: 2
-sidebar_label: "声明式 UI 与重组"
-description: "从 Compose 的三阶段流水线讲清重组是什么、什么时候发生、影响范围有多大，以及为什么重组本身不昂贵。"
+sidebar_label: "Declarative UI & Recomposition"
+description: "Starting from Compose's three-phase pipeline, explains what recomposition is, when it happens, how far it reaches, and why recomposition itself is not expensive."
 ---
 
-# 声明式 UI 与重组
+# Declarative UI & Recomposition
 
-> 首页条目：**声明式 UI 与重组 —— 状态变化触发重组；重组是局部、可跳过的**
+> Homepage entry: **Declarative UI & Recomposition — State changes trigger recomposition; recomposition is local and skippable**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. 声明式 UI 的写法是"**描述某个状态下的界面长什么样**"，而不是"**一步步修改界面**"。状态变化时，框架重新执行受影响的函数片段，比对差异后更新真实的界面树。
-2. 一次完整的渲染分三个阶段：**组合（Composition）→ 布局（Layout）→ 绘制（Draw）**。状态变化不一定走完三个阶段，很多改动只会触发其中一段。
-3. 重组是**局部且可跳过**的：状态变化只会重启"读取过该状态的代码块"，没读到的部分会被跳过。这就是 Compose 敢在每次状态变化时"重新执行函数"的底气。
+1. Declarative UI means "**describing what the interface looks like for a given state**", rather than "**modifying the interface step by step**". When state changes, the framework re-executes the affected function fragments, diffs the result, and updates the real UI tree.
+2. A full render has three phases: **Composition → Layout → Draw**. A state change does not necessarily go through all three phases; many changes only trigger one segment of them.
+3. Recomposition is **local and skippable**: a state change only restarts "the code blocks that read that state", and the parts that did not read it are skipped. This is why Compose dares to "re-execute functions" on every state change.
 
-## 二、命令式与声明式到底差在哪
+## 2. What Exactly Is the Difference Between Imperative and Declarative
 
-| 维度 | 命令式（View + `findViewById`） | 声明式（Compose） |
+| Dimension | Imperative (View + `findViewById`) | Declarative (Compose) |
 | --- | --- | --- |
-| 界面来源 | 持有一棵可变的 View 树，手动改属性 | 函数返回 UI 描述，框架负责映射到真实树 |
-| 状态与界面 | 双向同步，容易漏更新 | 单向：状态 → UI，UI 不反向改状态 |
-| 更新粒度 | 手动指定改哪个 View | 框架根据"读取关系"自动推断 |
-| 重复执行函数的开销 | 不可想象 | 可接受，因为只重跑必要的片段 |
-| 典型 Bug | 状态与 View 不一致 | 状态放错位置导致过度重组 |
+| Source of the UI | Holds a mutable View tree and manually changes properties | Functions return a UI description; the framework maps it to the real tree |
+| State and UI | Two-way sync, easy to miss updates | One-way: state → UI; the UI does not mutate state back |
+| Update granularity | You manually specify which View to change | The framework infers it from the "read relationships" |
+| Cost of re-executing functions | Unimaginable | Acceptable, because only the necessary fragments re-run |
+| Typical bug | State and View get out of sync | State placed in the wrong spot causes excessive recomposition |
 
-## 三、三阶段流水线与重组的触发点
+## 3. The Three-Phase Pipeline and Where Recomposition Fires
 
 ```mermaid
 flowchart TD
-    S["状态变化（mutableStateOf 写入）"] --> A["Compose 运行时收到失效通知"]
-    A --> B["组合阶段 Composition<br/>重新执行失效的 composable，产出新的 UI 描述"]
-    B --> C{"结构或尺寸是否改变"}
-    C -- "改了（如新增节点、尺寸变化）" --> D["布局阶段 Layout<br/>measure + place，计算位置与大小"]
-    C -- "只改了绘制参数（如颜色）" --> F["跳过布局"]
-    D --> E["绘制阶段 Draw<br/>真正写入 RenderNode"]
+    S["State change (write to mutableStateOf)"] --> A["Compose runtime receives an invalidation notification"]
+    A --> B["Composition phase<br/>Re-execute invalidated composables and produce a new UI description"]
+    B --> C{"Did the structure or size change?"}
+    C -- "Changed (e.g. node added, size changed)" --> D["Layout phase<br/>measure + place, computing position and size"]
+    C -- "Only draw parameters changed (e.g. color)" --> F["Skip layout"]
+    D --> E["Draw phase<br/>Actually write to RenderNode"]
     F --> E
-    E --> G["界面更新完成"]
+    E --> G["UI update complete"]
 ```
 
-三个阶段各自会读取不同类型的 State，这是 Compose 性能优化的基础：
+Each of the three phases reads a different kind of State, which is the foundation of Compose performance optimization:
 
-| 阶段 | 典型读取的状态 | 只在这一阶段变化时的效果 |
+| Phase | Typical state read | Effect when it changes only in this phase |
 | --- | --- | --- |
-| 组合 | `Text` 的字符串、`if` 分支条件、列表数据 | 需要重新执行 composable |
-| 布局 | `Modifier.offset` 的 lambda、`animateContentSize` | 跳过组合，只重新测量与摆放 |
-| 绘制 | `Modifier.background` 的颜色、`Canvas` 里的绘制参数 | 只重绘，最快的路径 |
+| Composition | The string of `Text`, an `if` branch condition, list data | Must re-execute the composable |
+| Layout | Lambda of `Modifier.offset`, `animateContentSize` | Skips composition, only re-measures and re-places |
+| Draw | The color of `Modifier.background`, draw parameters inside `Canvas` | Redraw only, the fastest path |
 
-所以把动画参数写在绘制或布局相关的 lambda 里，比放进组合阶段更省性能。
+So putting animation parameters inside layout- or draw-related lambdas is more performant than putting them in the composition phase.
 
-## 四、代码：重组的局部性
+## 4. Code: The Locality of Recomposition
 
-### 正确写法：状态只在需要它的地方被读取
+### The correct way: state is only read where it is needed
 
 ```kotlin
 @Composable
@@ -59,111 +59,111 @@ fun CounterScreen() {
     var count by remember { mutableStateOf(0) }
 
     Column {
-        Text("点击次数统计")          // 不读 count，重组时会被跳过
+        Text("Click count stats")          // Does not read count, gets skipped on recomposition
 
-        CounterText(count)            // 参数变了，需要重组
+        CounterText(count)            // The parameter changed, so it needs to recompose
 
-        Button(onClick = { count++ }) {  // lambda 里才读 count，本身不需要重组
-            Text("加一")
+        Button(onClick = { count++ }) {  // count is only read inside the lambda; the button itself does not recompose
+            Text("Add one")
         }
     }
 }
 
 @Composable
 fun CounterText(count: Int) {
-    Text("当前次数：$count")
+    Text("Current count: $count")
 }
 ```
 
-`count` 变化时，只有 `CounterText` 所在的**重组范围**会重新执行；`Text("点击次数统计")` 和 `Button` 会被跳过。
+When `count` changes, only the **recomposition scope** containing `CounterText` re-executes; `Text("Click count stats")` and `Button` are skipped.
 
 ```mermaid
 flowchart LR
-    subgraph P["CounterScreen 的重组范围"]
+    subgraph P["Recomposition scope of CounterScreen"]
         direction TB
-        T1["Text 标题<br/>未读取 count → 可跳过"]
-        T2["CounterText<br/>读取 count → 重组"]
-        T3["Button<br/>只在点击时读 count → 可跳过"]
+        T1["Title Text<br/>Does not read count → skippable"]
+        T2["CounterText<br/>Reads count → recomposes"]
+        T3["Button<br/>Only reads count on click → skippable"]
     end
     S["count++"] --> T2
 ```
 
-### 反例 1：把状态读取提到了父级
+### Counter-example 1: Lifting the state read to the parent
 
 ```kotlin
 @Composable
 fun CounterScreenBad() {
     var count by remember { mutableStateOf(0) }
 
-    // 在父 composable 的顶层读取 count
+    // Read count at the top level of the parent composable
     Log.d("Counter", "count = $count")
 
     Column {
-        Text("点击次数统计")
+        Text("Click count stats")
         CounterText(count)
-        Button(onClick = { count++ }) { Text("加一") }
+        Button(onClick = { count++ }) { Text("Add one") }
     }
 }
 ```
 
-父级读取了 `count`，整个 `CounterScreenBad` 的重组范围都会失效——包括那个完全无关的标题 `Text`。**判断标准：谁需要这个值，就在谁的范围内读**，把读取点尽量下推。
+Because the parent reads `count`, the entire recomposition scope of `CounterScreenBad` is invalidated — including the completely unrelated title `Text`. **The rule: whoever needs the value should read it within its own scope**, pushing read points as far down as possible.
 
-### 反例 2：忘记 `remember`，状态被重置
+### Counter-example 2: Forgetting `remember`, so the state gets reset
 
 ```kotlin
 @Composable
 fun CounterWrong() {
-    // 每次重组都会重新创建 MutableState 并赋 0，点击后计数永远是 1
+    // Every recomposition recreates a MutableState initialized to 0, so after a click the count is always 1
     var count = mutableStateOf(0)
 
     Button(onClick = { count.value++ }) {
-        Text("次数：${count.value}")
+        Text("Count: ${count.value}")
     }
 }
 
 @Composable
 fun CounterRight() {
-    // remember 让这个 MutableState 在跨重组时保持同一实例
+    // remember keeps this MutableState as the same instance across recompositions
     var count by remember { mutableStateOf(0) }
 
     Button(onClick = { count++ }) {
-        Text("次数：$count")
+        Text("Count: $count")
     }
 }
 ```
 
-### 反例 3：传入了不稳定参数，导致子组件无法跳过
+### Counter-example 3: Passing an unstable parameter, so the child cannot be skipped
 
 ```kotlin
-// data class 中的 List 是接口类型，编译器无法保证它不可变 → 判定为 Unstable
+// List in a data class is an interface type; the compiler cannot guarantee it is immutable → treated as Unstable
 data class UiState(val names: List<String>)
 
-// 改用具名不可变集合，或在 Compose 编译器报告中确认稳定性
+// Use a named immutable collection instead, or confirm stability in the Compose compiler report
 @Immutable
 data class UiStateStable(val names: ImmutableList<String>)
 ```
 
-重组跳过依赖参数的**稳定性**：参数稳定，输入不变时子组件会被跳过；不稳定则每次都重组。用 Compose 编译器报告可以列出所有不稳定参数。
+Recomposition skipping depends on parameter **stability**: if parameters are stable, the child is skipped when the inputs do not change; if unstable, it recomposes every time. The Compose compiler report lists all unstable parameters.
 
-## 五、常见误区
+## 5. Common Misconceptions
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| "重组很贵，要尽量少调用 composable" | 重组是常态，被跳过的部分几乎零成本；真正贵的是不稳定参数导致的全量重组 |
-| "改了颜色一定会重组" | 只影响绘制阶段的读取不会触发组合阶段 |
-| "把状态放进 ViewModel 就一定不会过度重组" | 粒度取决于读取位置，而不是状态放在哪 |
-| "给 composable 加 `key` 能优化性能" | `key` 改变的是身份识别，用于列表复用与状态归属，不是性能开关 |
-| "Compose 用了虚拟 DOM diff" | Compose 没有虚拟 DOM，靠的是重组范围（recomposition scope）与槽位表（slot table） |
+| "Recomposition is expensive, so call composables as little as possible" | Recomposition is the norm, and the skipped parts cost almost nothing; what is truly expensive is full recomposition caused by unstable parameters |
+| "Changing a color always causes recomposition" | Reads that only affect the draw phase do not trigger composition |
+| "Putting state in a ViewModel guarantees no excessive recomposition" | Granularity depends on where the state is read, not on where the state lives |
+| "Adding `key` to a composable optimizes performance" | `key` changes identity, used for list reuse and state ownership; it is not a performance switch |
+| "Compose uses virtual DOM diffing" | Compose has no virtual DOM; it relies on recomposition scopes and the slot table |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能画出组合 → 布局 → 绘制三个阶段，并说出各阶段读取状态后的典型效果。
-- [ ] 能解释为什么"状态变化时重新执行函数"在实践中是可接受的。
-- [ ] 能找出代码中"状态读取位置过高"的问题，并把读取点下推。
-- [ ] 知道参数稳定性如何影响子组件能否被跳过，以及如何用编译器报告定位不稳定参数。
+- [ ] You can draw the three phases Composition → Layout → Draw and describe the typical effect of reading state in each phase.
+- [ ] You can explain why "re-executing functions on state changes" is acceptable in practice.
+- [ ] You can spot "state read too high up" in code and push the read point down.
+- [ ] You know how parameter stability affects whether a child can be skipped, and how to locate unstable parameters with the compiler report.
 
-## 延伸阅读
+## Further Reading
 
-- 相邻条目（待补充详情页）：`@Composable` 函数约定、State 与 `mutableStateOf`、状态提升、重组稳定性
-- 返回分区索引 [Jetpack Compose](/docs/compose)
-- 返回首页总览 [知识清单](/)
+- Adjacent entries (detail pages to be added): `@Composable` function conventions, State and `mutableStateOf`, state hoisting, recomposition stability
+- Back to the section index [Jetpack Compose](/docs/compose)
+- Back to the homepage overview [Knowledge Base](/)

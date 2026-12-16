@@ -1,0 +1,220 @@
+---
+title: "弹层组件：Dialog、Popup、DropdownMenu 与 ModalBottomSheet 选型"
+sidebar_position: 48
+sidebar_label: "弹层组件"
+description: "五类弹层各自的窗口模型、焦点与关闭语义不同，选错会出现返回键失效、状态丢失与动画被跳过。"
+---
+
+# 弹层组件
+
+> 首页条目：**弹层组件 —— Dialog、AlertDialog、Popup、DropdownMenu 与 ModalBottomSheet 的窗口与状态语义**
+
+## 一、核心结论
+
+1. 弹层的**可见性必须由状态驱动**：`if (showDialog) Dialog(...)`，关闭时把状态置回 `false`。绝不能在 `Dialog` 内部 `remember` 一个布尔量去控制自己，否则返回键、点击外部、配置变更三处行为都会失控。
+2. `Dialog` 与 `Popup` 都会创建**独立的子组合与窗口**，只有 `Dialog` 会拦截焦点并阻断背景交互；`Popup` 默认不拦截，需要键盘或返回键处理时必须显式 `PopupProperties(focusable = true)`。
+3. `ModalBottomSheet` 的关闭是**动画过程**：`onDismissRequest` 里要先 `sheetState.hide()` 再清状态，直接清状态会让收起动画被瞬间截断。
+
+## 二、原理拆解
+
+### 2.1 五类弹层的定位差异
+
+| 组件 | 窗口模型 | 拦截背景交互 | 关闭途径 | 典型场景 |
+| --- | --- | --- | --- | --- |
+| `Dialog` | 独立子组合 + 独立窗口 | 是 | 返回键、点击外部、代码清状态 | 自定义弹窗、全屏选择器 |
+| `AlertDialog` | 基于 `Dialog` 的封装 | 是 | 按钮、返回键、点击外部 | 二次确认、权限说明 |
+| `Popup` | 独立子组合 + 独立窗口 | 默认否 | 代码、`onDismissRequest` | 气泡提示、上下文菜单、Tooltip 替代 |
+| `DropdownMenu` | 基于 `Popup` 的封装 | 是（`focusable`） | 选中项、点击外部、返回键 | 下拉菜单、更多操作 |
+| `ModalBottomSheet` | 同窗口内叠层 + 拖拽手柄 | 是（遮罩） | 下滑、点击遮罩、返回键、`hide()` | 分享面板、筛选、详情半屏 |
+
+### 2.2 关键参数
+
+| 组件 | 参数 | 作用 |
+| --- | --- | --- |
+| `Dialog` | `properties: DialogProperties` | `dismissOnBackPress`、`dismissOnClickOutside`、`usePlatformDefaultWidth` |
+| `Dialog` | `usePlatformDefaultWidth = false` | 允许内容铺满全宽，做全屏弹窗必备 |
+| `Popup` | `PopupProperties(focusable, dismissOnClickOutside, dismissOnBackPress, clippingEnabled)` | 焦点与关闭策略 |
+| `ModalBottomSheet` | `sheetState.hide()` / `show()` | 挂起函数，需协程上下文 |
+
+### 2.3 独立窗口与返回键
+
+`Dialog` 的内容在**另一个窗口**里组合与绘制，它与主界面共享快照状态但拥有独立的布局根。这带来两个后果：一是 `Dialog` 里的 `Modifier.fillMaxSize()` 指的是弹窗窗口尺寸而非屏幕；二是弹窗内部的 `remember` 会随弹窗一起销毁，弹窗若被反复条件创建，内部表单内容会丢失——需要跨开关保留的数据要提升到调用方。
+
+`Dialog` 默认 `dismissOnBackPress = true`，返回键会走 `onDismissRequest`。`Popup` 只有 `focusable = true` 时才捕获返回键，否则返回键被 Activity 处理，用户会直接退出页面而不是关闭气泡。`DropdownMenu` 在内部设置了 `focusable = true`，这正是它能响应返回键的原因。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["用户点击触发按钮"] --> B["调用方状态置为 true"]
+    B --> C{"选择哪种弹层"}
+    C -- "确认类" --> D["AlertDialog 组合到独立窗口"]
+    C -- "自定义内容" --> E["Dialog 组合到独立窗口"]
+    C -- "轻量浮层" --> F["Popup 或 DropdownMenu 组合"]
+    C -- "半屏面板" --> G["ModalBottomSheet 进入展开态"]
+    D --> H["onDismissRequest 或按钮回调"]
+    E --> H
+    F --> I["onDismissRequest 回调"]
+    H --> J["调用方把状态置回 false"]
+    I --> J
+    G --> K["先调用 sheetState.hide 等待动画"]
+    K --> J
+    J --> L["弹层从组合中移除，释放资源"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例把可见性藏在弹窗内部，返回键关闭后再也打不开，且关闭时把状态清空导致表单内容丢失。
+
+```kotlin
+// 反例：内部 remember 控制自身可见性，外部无法感知也无法重新打开
+@Composable
+fun BadConfirmButton(onDelete: () -> Unit) {
+    var visible by remember { mutableStateOf(false) }     // 状态被困在内部
+    var input by remember { mutableStateOf("") }
+
+    Button(onClick = { visible = true }) { Text("删除项目") }
+
+    if (visible) {
+        AlertDialog(
+            onDismissRequest = { visible = false },
+            title = { Text("确认删除") },
+            text = { TextField(value = input, onValueChange = { input = it }) }, // 关闭即丢
+            confirmButton = {
+                TextButton(onClick = { onDelete(); visible = false }) { Text("删除") }
+            },
+            dismissButton = { TextButton(onClick = { visible = false }) { Text("取消") } },
+        )
+    }
+}
+```
+
+正例一：可见性与表单数据都提升到调用方，弹窗只做纯渲染。
+
+```kotlin
+// 正例 1：状态外置，弹窗无状态、可复用、可测试
+@Composable
+fun DeleteProjectDialog(
+    projectName: String,
+    input: String,
+    onInputChange: (String) -> Unit,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,          // 返回键与点击外部统一走这里
+        icon = { Icon(Icons.Default.Warning, contentDescription = null) },
+        title = { Text("确认删除 $projectName") },
+        text = {
+            Column {
+                Text("请输入项目名以确认，此操作不可撤销。")
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = onInputChange,
+                    singleLine = true,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm, enabled = input == projectName) { Text("删除") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
+    )
+}
+
+// 调用方持有状态：开关与草稿都在调用方，旋转屏幕也不会丢
+@Composable
+fun ProjectScreen() {
+    var showDialog by rememberSaveable { mutableStateOf(false) }
+    var input by rememberSaveable { mutableStateOf("") }
+
+    Button(onClick = { input = ""; showDialog = true }) { Text("删除项目") }
+    if (showDialog) {
+        DeleteProjectDialog(
+            projectName = "notes-app",
+            input = input,
+            onInputChange = { input = it },
+            onConfirm = { showDialog = false },
+            onDismiss = { showDialog = false },
+        )
+    }
+}
+```
+
+正例二：`ModalBottomSheet` 先等收起动画再清状态，避免面板"啪"地消失。
+
+```kotlin
+// 正例 2：底部面板按动画顺序关闭
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun FilterSheet(
+    visible: Boolean,
+    onDismiss: () -> Unit,
+    onApply: (FilterState) -> Unit,
+) {
+    if (!visible) return
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,   // 点击遮罩或返回键
+        sheetState = sheetState,
+        dragHandle = { BottomSheetDefaults.DragHandle() },
+    ) {
+        // …筛选项…
+        Button(
+            onClick = {
+                scope.launch {
+                    sheetState.hide()   // 先播完收起动画
+                    onDismiss()         // 再从组合中移除
+                }
+            },
+            modifier = Modifier.fillMaxWidth().padding(24.dp),
+        ) { Text("应用") }
+    }
+}
+```
+
+正例三：用 `DropdownMenu` 做"更多操作"，注意锚点位置由外层 `Box` 决定。
+
+```kotlin
+// 正例 3：下拉菜单 —— 锚点与展开状态都在外层控制
+@Composable
+fun MoreActionsMenu(onEdit: () -> Unit, onDelete: () -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+
+    Box {
+        IconButton(onClick = { expanded = true }) {
+            Icon(Icons.Default.MoreVert, contentDescription = "更多操作")
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenuItem(text = { Text("编辑") }, onClick = { expanded = false; onEdit() })
+            DropdownMenuItem(text = { Text("删除") }, onClick = { expanded = false; onDelete() })
+        }
+    }
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| "弹窗自己 `remember` 一个 `visible` 更省事" | 外部无法控制也感知不到关闭，返回键后无法重开，配置变更还会错乱 |
+| "`Popup` 和 `Dialog` 只差外观" | `Popup` 默认不拦截焦点、不响应返回键，需要 `focusable = true` |
+| "`ModalBottomSheet` 直接清状态就行" | 收起动画会被截断，应 `sheetState.hide()` 后再清状态 |
+| "`usePlatformDefaultWidth` 无所谓" | 默认宽度受限，全屏选择器类弹窗必须设 `false` 否则左右留出边框 |
+| "弹窗里的 `remember` 能当表单暂存" | 弹窗销毁时状态一起销毁，草稿应提升到调用方或 ViewModel |
+| "在 `LazyColumn` 的 item 里放 `Dialog` 没问题" | 复用与回收会让弹窗意外关闭或重复弹出，弹窗应提到列表外层 |
+
+## 六、自测清单
+
+- [ ] 能说清 `Dialog`、`Popup`、`DropdownMenu` 在焦点与返回键处理上的差异。
+- [ ] 能写出一个"状态完全外置"的 `AlertDialog`，并说明为什么表单草稿要提升。
+- [ ] 知道 `ModalBottomSheet` 正确的关闭顺序，并能解释直接清状态的现象。
+- [ ] 能说出 `usePlatformDefaultWidth = false` 的场景与效果。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

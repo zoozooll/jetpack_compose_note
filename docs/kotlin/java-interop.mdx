@@ -1,129 +1,129 @@
 ---
-title: "Java 互操作：平台类型、可空注解、SAM 转换与可变参数"
+title: "Java Interoperability: Platform Types, Nullability Annotations, SAM Conversions, and Varargs"
 sidebar_position: 42
-sidebar_label: "Java 互操作"
-description: "讲清 Kotlin 与 Java 互调时平台类型带来的空安全缺口、三类可空注解的差异、SAM 转换与 fun interface 的版本变化，以及 vararg 与 spread 操作符的对应关系。"
+sidebar_label: "Java Interoperability"
+description: "Explains the null-safety gap caused by platform types when Kotlin calls Java, the differences among the three nullability annotation sets, SAM conversion and the version changes around fun interface, and how vararg maps to the spread operator."
 ---
 
-# Java 互操作
+# Java Interoperability
 
-> 首页条目：**Java 互操作 —— 平台类型、@Nullable/@NonNull、SAM 转换、可变参数**
+> Home entry: **Java Interoperability — Platform Types, @Nullable/@NonNull, SAM Conversion, Varargs**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. Java 方法的返回值在 Kotlin 里是**平台类型 `T!`**：既可当 `T` 用也可当 `T?` 用，编译器两边都不拦，因此空安全在 Java 边界上会出现缺口，**必须在边界处显式声明类型**。
-2. Java 的 `@Nullable` / `@NonNull` 注解会被 Kotlin 编译器识别并转成 `T?` / `T`；三类常用来源（JSR-305、AndroidX、JetBrains）都支持，但同时引入多套注解容易互相覆盖。
-3. SAM 转换只对 **Java 接口**自动生效；Kotlin 接口需要标注 `fun interface`（Kotlin 1.4+）才能用 lambda 赋值，这是从 Java 迁到 Kotlin 时最常见的编译错误来源之一。
+1. Java method return values are **platform types `T!`** in Kotlin: they can be used as either `T` or `T?`, and the compiler blocks neither, so null safety has a gap at the Java boundary; **types must be declared explicitly at the boundary**.
+2. Java's `@Nullable` / `@NonNull` annotations are recognized by the Kotlin compiler and mapped to `T?` / `T`; the three common sources (JSR-305, AndroidX, JetBrains) are all supported, but introducing multiple annotation sets at the same time makes them easy to override each other.
+3. SAM conversion only applies automatically to **Java interfaces**; Kotlin interfaces need to be marked `fun interface` (Kotlin 1.4+) to be assigned a lambda, which is one of the most common sources of compile errors when migrating from Java to Kotlin.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 1. 平台类型是怎么产生的
+### 2.1 How Platform Types Arise
 
-Kotlin 编译器在读取 Java 字节码时，如果找不到可空性信息（没有注解、没有 `@Metadata`），就无法判断该引用是否为 null。此时它不报错也不默认成 `T?`，而是标记为**平台类型**。表现是：
+When the Kotlin compiler reads Java bytecode, if it cannot find nullability information (no annotations, no `@Metadata`), it cannot tell whether the reference may be null. It does not report an error or default to `T?`; instead it marks the type as a **platform type**. The result:
 
 ```kotlin
-val name = javaObj.getName()   // 类型是 String!
-println(name.length)           // 编译通过，运行时可能 NPE
-val safe: String? = javaObj.getName()  // 也可以直接赋给可空类型
+val name = javaObj.getName()   // type is String!
+println(name.length)           // compiles, but may throw NPE at runtime
+val safe: String? = javaObj.getName()  // can also be assigned to a nullable type directly
 ```
 
-平台类型**不能被显式书写**（不存在 `String!` 这种声明），它只出现在推断结果里。
+Platform types **cannot be written explicitly** (there is no such declaration as `String!`); they only appear in inferred results.
 
-### 2. 三类可空注解对照
+### 2.2 Comparison of Three Nullability Annotation Sources
 
-| 来源 | 包名 | 特点 | 支持位置 |
+| Source | Package | Characteristics | Supported positions |
 | --- | --- | --- | --- |
-| JSR-305 | `javax.annotation.Nullable` / `NonNull` | 需要额外引入 `com.google.code.findbugs:jsr305`；也常配 `@TypeQualifierNickname` 使用 | 方法、参数、字段、泛型参数 |
-| AndroidX | `androidx.annotation.Nullable` / `NonNull` | Android 项目首选，方法数少，随 `androidx.annotation` 发布 | 方法、参数、字段、泛型参数、数组元素 `@Nullable String[]` |
-| JetBrains | `org.jetbrains.annotations.Nullable` / `NotNull` | 与 Kotlin 编译器同源，识别最直接 | 方法、参数、字段、泛型参数 |
-| Android 平台注解 | `android.annotation.Nullable` | 位于 `android.jar`，仅在编译 Android 源码时可见 | 系统 API |
+| JSR-305 | `javax.annotation.Nullable` / `NonNull` | Requires adding `com.google.code.findbugs:jsr305`; often used with `@TypeQualifierNickname` | Methods, parameters, fields, type parameters |
+| AndroidX | `androidx.annotation.Nullable` / `NonNull` | Preferred in Android projects; lightweight, shipped with `androidx.annotation` | Methods, parameters, fields, type parameters, array elements `@Nullable String[]` |
+| JetBrains | `org.jetbrains.annotations.Nullable` / `NotNull` | Same origin as the Kotlin compiler, recognized most directly | Methods, parameters, fields, type parameters |
+| Android platform annotations | `android.annotation.Nullable` | Located in `android.jar`, visible only when compiling Android source | System APIs |
 
-实践中**统一一套**即可：Android 项目用 AndroidX，JVM 后端项目用 JetBrains。混用时如果同一元素上出现两套互相矛盾的注解，编译器会按其中一套处理，行为不可预期。
+In practice, **pick one set consistently**: Android projects use AndroidX, and JVM backend projects use JetBrains. If conflicting annotations from two sets appear on the same element, the compiler handles one of them and the behavior is unpredictable.
 
-### 3. SAM 转换的适用边界
+### 2.3 Boundaries of SAM Conversion
 
-| 场景 | 能否用 lambda | 说明 |
+| Scenario | Can use lambda | Notes |
 | --- | --- | --- |
-| Java 单抽象方法接口 | 能 | 如 `Runnable`、`View.OnClickListener`，自动转换 |
-| Kotlin 普通接口 | 不能 | 必须写 `object : Listener { ... }` |
-| Kotlin `fun interface` | 能 | Kotlin 1.4 起支持，编译期校验只有一个抽象方法 |
-| Kotlin 带默认实现的接口 | 视情况 | 抽象方法只有一个时仍可标 `fun interface` |
-| 函数类型 `(A) -> B` | 能 | 与 SAM 转换是两套机制，可互相转换但需要简洁包装 |
+| Java single-abstract-method interface | Yes | e.g. `Runnable`, `View.OnClickListener`, converted automatically |
+| Plain Kotlin interface | No | Must write `object : Listener { ... }` |
+| Kotlin `fun interface` | Yes | Supported since Kotlin 1.4; compile-time check enforces exactly one abstract method |
+| Kotlin interface with default implementations | Depends | Can still be marked `fun interface` if only one abstract method remains |
+| Function type `(A) -> B` | Yes | A separate mechanism from SAM conversion; they convert both ways but need a small wrapper |
 
-当 Kotlin 需要**反向**提供 SAM 给 Java 时，直接把 Kotlin 函数类型暴露给 Java 会得到 `Function1`，Java 侧无法优雅使用，通常会包一层 `fun interface` 或 `@JvmName` 的适配函数。
+When Kotlin needs to provide a SAM **in the opposite direction** to Java, exposing a Kotlin function type directly gives Java `Function1`, which Java cannot use elegantly; usually you wrap it in a `fun interface` or an adapter function built with `@JvmName`.
 
-### 4. vararg 与 spread
+### 2.4 vararg and spread
 
-| Kotlin 侧 | Java 侧看到 | 调用注意事项 |
+| Kotlin side | Java sees | Call notes |
 | --- | --- | --- |
-| `fun f(vararg s: String)` | `void f(String... s)` | Java 直接传可变参数 |
-| 调用 Java 的 `Object...` 方法 | Kotlin 需要 `*array` 展开 | 不写 `*` 会把整个数组当成一个参数 |
-| `fun f(vararg s: String, flag: Boolean)` | 不存在对应形式 | vararg 必须是最后一个参数，`flag` 需提前 |
-| 传 `Array<out String>` | 与 `String...` 匹配 | 协变需要 `out`，否则类型不匹配 |
+| `fun f(vararg s: String)` | `void f(String... s)` | Java passes varargs directly |
+| Calling Java's `Object...` method | Kotlin needs `*array` spread | Without `*`, the whole array is passed as a single argument |
+| `fun f(vararg s: String, flag: Boolean)` | No equivalent form | vararg must be the last parameter; `flag` must come first |
+| Passing `Array<out String>` | Matches `String...` | Covariance requires `out`, otherwise type mismatch |
 
-此外 Java 的**基本类型数组**与 Kotlin 的 `IntArray` 对应，`Array<Int>` 对应 `Integer[]`，二者混用会编译失败。
+In addition, Java's **primitive arrays** correspond to Kotlin's `IntArray`, while `Array<Int>` corresponds to `Integer[]`; mixing the two fails compilation.
 
-## 三、执行流程图
+## 3. Execution Flowchart
 
 ```mermaid
 flowchart TD
-    A["Kotlin 调用 Java 方法"] --> B{"Java 声明有可空注解吗"}
-    B -- "有 Nullable" --> C["Kotlin 视为 T?，必须判空"]
-    B -- "有 NotNull" --> D["Kotlin 视为 T，可直接调用"]
-    B -- "没有" --> E["Kotlin 视为平台类型 T!"]
-    E --> F{"调用处显式声明类型了吗"}
-    F -- "声明为 T? 或 T" --> G["编译器按声明类型接管检查"]
-    F -- "未声明，靠推断" --> H["不做空检查，运行时可能 NPE"]
-    C --> I["安全调用或 Elvis 兜底"]
-    D --> J["正常使用"]
+    A["Kotlin calls a Java method"] --> B{"Does the Java declaration have nullability annotations?"}
+    B -- "Has Nullable" --> C["Kotlin treats it as T?, must null-check"]
+    B -- "Has NotNull" --> D["Kotlin treats it as T, can call directly"]
+    B -- "None" --> E["Kotlin treats it as platform type T!"]
+    E --> F{"Is the type declared explicitly at the call site?"}
+    F -- "Declared as T? or T" --> G["Compiler enforces checks according to the declaration"]
+    F -- "Not declared, inferred" --> H["No null check, may throw NPE at runtime"]
+    C --> I["Safe call or Elvis fallback"]
+    D --> J["Use normally"]
     G --> I
-    H --> K["风险点：线上崩溃由 Java 侧返回 null 引起"]
+    H --> K["Risk: production crash caused by Java returning null"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-### 反例 1：直接使用平台类型
+### Anti-pattern 1: Using a platform type directly
 
 ```kotlin
-// 反例：Java 侧 getNickname 可能返回 null，这里编译通过但运行时 NPE
+// Anti-pattern: Java's getNickname may return null; this compiles but throws NPE at runtime
 val nickname = javaUser.nickname
-textView.text = nickname.trim()   // 一旦为 null 直接崩
+textView.text = nickname.trim()   // crashes as soon as it is null
 ```
 
-### 反例 2：给 Kotlin 接口写 lambda，编译不过
+### Anti-pattern 2: Passing a lambda for a Kotlin interface does not compile
 
 ```kotlin
-// 反例：Kotlin 普通接口不支持 SAM 转换
+// Anti-pattern: plain Kotlin interfaces do not support SAM conversion
 interface Listener {
     fun onEvent(e: Event)
 }
 
-val listener = Listener { e -> handle(e) }  // 编译错误
+val listener = Listener { e -> handle(e) }  // compile error
 ```
 
-### 反例 3：调用 Java 可变参数方法漏了 spread
+### Anti-pattern 3: Missing spread when calling a Java varargs method
 
 ```kotlin
-// 反例：不写 * 时，整个数组会作为一个 Object 传入
+// Anti-pattern: without *, the whole array is passed as a single Object
 val args = arrayOf("a", "b")
-String.format("%s-%s", args)     // 编译警告，格式串只拿到一个参数
+String.format("%s-%s", args)     // compiler warning; format string only gets one argument
 ```
 
-### 正例 1：在 Java 边界显式声明类型
+### Pattern 1: Declare the type explicitly at the Java boundary
 
 ```kotlin
-// 显式声明让编译器重新接管空检查
+// Explicit declaration hands null checking back to the compiler
 val nickname: String? = javaUser.nickname
 textView.text = nickname?.trim() ?: ""
 
-// 或者立刻兜底为非空
-val label: String = javaUser.nickname ?: "匿名用户"
+// Or immediately provide a non-null fallback
+val label: String = javaUser.nickname ?: "Anonymous User"
 ```
 
-### 正例 2：给 Java 侧代码加可空注解
+### Pattern 2: Add nullability annotations to Java-side code
 
 ```java
-// Java 侧标注后，Kotlin 调用方直接获得 T? / T 类型
+// After annotating the Java side, Kotlin callers get T? / T types directly
 public class User {
     @Nullable
     public String getNickname() { return nickname; }
@@ -134,77 +134,78 @@ public class User {
 ```
 
 ```kotlin
-// 加了注解后，这里直接编译报错，强制开发者处理 null
-val nickname: String = javaUser.nickname   // 类型不匹配，String? 不能赋给 String
+// With the annotations, this is now a compile error forcing the developer to handle null
+val nickname: String = javaUser.nickname   // type mismatch: String? cannot be assigned to String
 ```
 
-### 正例 3：用 fun interface 让 Kotlin 接口支持 lambda
+### Pattern 3: Use fun interface to enable lambdas for Kotlin interfaces
 
 ```kotlin
-// 标注 fun interface 后编译期校验只有一个抽象方法，可以使用 lambda
+// Marking fun interface enforces a single abstract method at compile time and allows lambdas
 fun interface Listener {
     fun onEvent(e: Event)
 }
 
 val listener = Listener { e -> handle(e) }
 
-// 等价于显式 object，但可读性差很多
+// Equivalent to an explicit object, but much less readable
 val oldStyle = object : Listener {
     override fun onEvent(e: Event) = handle(e)
 }
 ```
 
-### 正例 4：正确展开可变参数
+### Pattern 4: Spread varargs correctly
 
 ```kotlin
 val args = arrayOf("a", "b")
 
-// spread 操作符把数组展开为独立参数
+// The spread operator expands the array into individual arguments
 String.format("%s-%s", *args)
 
-// 数组与其他参数混用：spread 可以出现多次，但不能同时在同一个位置传数组本身
+// Mixing arrays with other arguments: spread can appear multiple times,
+// but the array itself cannot be passed at the same position at the same time
 fun log(vararg tags: String) = println(tags.joinToString())
 log(*args, "extra")
 ```
 
-### 正例 5：暴露给 Java 的工具方法补齐互操作注解
+### Pattern 5: Add interop annotations to utility methods exposed to Java
 
 ```kotlin
 class Utils private constructor() {
     companion object {
-        // 让 Java 侧可以写 Utils.create()，而不是 Utils.Companion.create()
+        // Lets Java write Utils.create() instead of Utils.Companion.create()
         @JvmStatic
         fun create(): Utils = Utils()
 
-        // 常量用 @JvmField 或 const，避免生成 getter
+        // Use @JvmField or const for constants to avoid generating getters
         @JvmField
         val DEFAULT_TIMEOUT: Long = 30_000L
     }
 
-    // 带默认值的函数对 Java 不可见默认值，需要 @JvmOverloads 生成重载
+    // Java cannot see default values of functions; @JvmOverloads generates overloads
     @JvmOverloads
     fun connect(timeout: Long = 30_000L, retry: Int = 3) { /* ... */ }
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Fact |
 | --- | --- |
-| Java 返回值没注解就是非空 | 没有注解时是平台类型 `T!`，编译器不做任何检查，运行时可能 NPE |
-| 平台类型可以写成 `String!` | 它只存在于推断结果中，不能出现在源码声明里 |
-| Kotlin 接口天然支持 SAM 转换 | 只有 Java 接口自动支持；Kotlin 接口需要 `fun interface` 且仅一个抽象方法 |
-| vararg 可以直接传数组 | 必须用 `*array` 展开，否则整个数组被当作单个参数 |
-| `@JvmStatic` 与 `@JvmField` 等价 | `@JvmStatic` 生成静态方法，`@JvmField` 暴露字段并取消 getter/setter |
-| 带默认参数的函数 Java 也能省略参数 | 默认值信息不进入字节码，Java 必须传全参；需要 `@JvmOverloads` 生成重载 |
+| A Java return value without annotations is non-null | Without annotations it is a platform type `T!`; the compiler performs no checks, and a runtime NPE is possible |
+| Platform types can be written as `String!` | They only exist in inferred results and cannot appear in source declarations |
+| Kotlin interfaces naturally support SAM conversion | Only Java interfaces do so automatically; Kotlin interfaces need `fun interface` with a single abstract method |
+| vararg accepts an array directly | It must be expanded with `*array`, otherwise the whole array is treated as a single argument |
+| `@JvmStatic` and `@JvmField` are equivalent | `@JvmStatic` generates a static method; `@JvmField` exposes the field and removes the getter/setter |
+| Java can also omit parameters for functions with default values | Default values do not enter the bytecode; Java must pass all arguments, unless `@JvmOverloads` generates overloads |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能解释平台类型 `T!` 的成因，并说明为什么它会让空安全出现缺口。
-- [ ] 能说出三类可空注解的来源包名，以及混用时的风险。
-- [ ] 能判断一个 Kotlin 接口能否用 lambda 赋值，并说明 `fun interface` 的版本要求。
-- [ ] 能写出 `@JvmStatic`、`@JvmField`、`@JvmOverloads` 各自的适用场景。
+- [ ] Can explain why platform types `T!` arise and why they create a gap in null safety.
+- [ ] Can name the packages of the three nullability annotation sets and the risks of mixing them.
+- [ ] Can determine whether a Kotlin interface can be assigned a lambda and state the version requirement for `fun interface`.
+- [ ] Can describe the use cases for `@JvmStatic`, `@JvmField`, and `@JvmOverloads` respectively.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

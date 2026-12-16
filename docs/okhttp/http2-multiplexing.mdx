@@ -1,158 +1,158 @@
 ---
-title: "HTTP/2 与多路复用：协议协商、并发流与 HTTP/3 支持"
+title: "HTTP/2 and Multiplexing: Protocol Negotiation, Concurrent Streams, and HTTP/3 Support"
 sidebar_position: 9
-sidebar_label: "HTTP/2 与多路复用"
-description: "讲清 ALPN 协商出 h2 的条件、同域并发流如何复用一条连接，以及 HTTP/3 与 QUIC 在 OkHttp 中的现状与限制。"
+sidebar_label: "HTTP/2 & Multiplexing"
+description: "Explains the conditions under which ALPN negotiates h2, how same-host concurrent streams share one connection, and the current status and limits of HTTP/3 and QUIC in OkHttp."
 ---
 
-# HTTP/2 与多路复用
+# HTTP/2 and Multiplexing
 
-> 首页条目：**HTTP/2 与多路复用 —— 协议协商、同域并发流复用、HTTP/3 (QUIC) 支持**
+> Home entry: **HTTP/2 and Multiplexing — protocol negotiation, same-host concurrent stream reuse, HTTP/3 (QUIC) support**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. OkHttp 的 `protocols` 默认是 `listOf(Protocol.HTTP_2, Protocol.HTTP_1_1)`；HTTP/2 只能通过 **TLS + ALPN** 协商，明文 `http://` 请求不会被升级成 h2。
-2. HTTP/2 在**同一条 TCP 连接**上并行多个 stream，握手、TLS、拥塞控制全部共享，因此同域请求越多收益越大；判断是否真的走了 h2 只能看 `response.protocol`。
-3. HTTP/3 基于 QUIC/UDP，OkHttp 5 以 `Protocol.QUIC` 暴露，需要显式加入 `protocols`；协商失败会自动回落 h2 或 http/1.1，业务代码无需分支。
+1. OkHttp's `protocols` defaults to `listOf(Protocol.HTTP_2, Protocol.HTTP_1_1)`; HTTP/2 can only be negotiated through **TLS + ALPN**, and cleartext `http://` requests are not upgraded to h2.
+2. HTTP/2 runs multiple streams in parallel over **a single TCP connection**, sharing the handshake, TLS, and congestion control, so the more same-host requests there are, the bigger the payoff; the only way to tell whether h2 was really used is `response.protocol`.
+3. HTTP/3 is built on QUIC/UDP; OkHttp 5 exposes it as `Protocol.QUIC` and it must be added to `protocols` explicitly; if negotiation fails it automatically falls back to h2 or http/1.1, so business code needs no branching.
 
-## 二、原理拆解
+## 2. How It Works
 
-三种协议在连接使用方式上的差异，决定了并发模型完全不同：
+The differences in how the three protocols use connections determine completely different concurrency models:
 
-| 维度 | HTTP/1.1 | HTTP/2 | HTTP/3 |
+| Dimension | HTTP/1.1 | HTTP/2 | HTTP/3 |
 | --- | --- | --- | --- |
-| 传输层 | TCP | TCP + TLS | UDP + QUIC |
-| 并发方式 | 同域多个连接，通常 5 到 6 个 | 一条连接多个 stream | 一条连接多个 stream |
-| 队头阻塞 | 有，前一个响应慢会卡住后续 | TCP 层仍有 | 基本消除 |
-| 建立成本 | TCP 三次握手 + TLS | TCP + TLS + ALPN 协商 | QUIC 1-RTT，可 0-RTT 恢复 |
-| OkHttp 协议常量 | `Protocol.HTTP_1_1` | `Protocol.HTTP_2` | `Protocol.QUIC` |
-| 明文支持 | 支持 | 不支持，必须 TLS | 不支持 |
+| Transport | TCP | TCP + TLS | UDP + QUIC |
+| Concurrency | Multiple connections to the same host, typically 5 to 6 | Multiple streams on one connection | Multiple streams on one connection |
+| Head-of-line blocking | Yes; a slow earlier response blocks later ones | Still present at the TCP layer | Largely eliminated |
+| Setup cost | TCP three-way handshake + TLS | TCP + TLS + ALPN negotiation | QUIC 1-RTT, resumable with 0-RTT |
+| OkHttp protocol constant | `Protocol.HTTP_1_1` | `Protocol.HTTP_2` | `Protocol.QUIC` |
+| Cleartext support | Supported | Not supported; requires TLS | Not supported |
 
-协商过程发生在 TLS 握手的 ALPN 扩展里：客户端按 `protocols` 顺序声明偏好，服务端选一个。因此只要服务端没开 h2、或者中间设备改写了 ALPN，就会自然回落到 http/1.1，`response.protocol` 是唯一可信的判定依据。
+Negotiation happens in the ALPN extension of the TLS handshake: the client declares its preferences in the order of `protocols`, and the server picks one. So whenever the server has not enabled h2, or a middlebox rewrites ALPN, the connection naturally falls back to http/1.1, and `response.protocol` is the only trustworthy check.
 
-两个和性能直接相关的细节：
+Two details directly related to performance:
 
-- `Dispatcher` 的 `maxRequestsPerHost = 5` 对 HTTP/2 是纯限制。h2 同域所有请求共享一条连接，理论上限是服务端 SETTINGS 帧里的 `MAX_CONCURRENT_STREAMS`（常见 100+），把客户端卡在 5 个属于自废武功。
-- 反向地，如果每个请求都新建 `OkHttpClient`，连接池为空，每次都重新握手，"同域一条连接多流复用"这个前提根本不存在，h2 的收益全部消失。
+- `Dispatcher`'s `maxRequestsPerHost = 5` is a pure limitation for HTTP/2. With h2, all same-host requests share one connection, and the theoretical limit is the server's `MAX_CONCURRENT_STREAMS` in its SETTINGS frame (commonly 100+); capping the client at 5 is shooting yourself in the foot.
+- Conversely, if you create a new `OkHttpClient` for every request, the connection pool is empty and every request performs a fresh handshake; the premise of "one same-host connection with multiple multiplexed streams" doesn't exist, and all of h2's benefits vanish.
 
-HTTP/3 的现状需要说得保守些：它依赖平台对 QUIC 的支持，OkHttp 5 中通过 `Protocol.QUIC` 参与协商，加入 `protocols` 后不代表一定用得上，服务端与网络路径（UDP 是否被放行）都会影响结果。生产环境建议"允许但不强依赖"，把判断留给 `response.protocol`。
+The status of HTTP/3 needs to be stated conservatively: it depends on platform support for QUIC. In OkHttp 5 it participates in negotiation through `Protocol.QUIC`, but adding it to `protocols` does not guarantee it will be used; both the server and the network path (whether UDP is allowed) affect the outcome. In production, "allow it but don't depend on it" is the recommended stance, and leave the judgment to `response.protocol`.
 
-### 多路复用带来的新问题
+### New Problems Introduced by Multiplexing
 
-- 队头阻塞只是被削弱，并没有消失：TCP 层丢包时所有 stream 一起等重传，弱网下 h2 相对 h1 的优势没有想象中大。
-- 一条连接承载全部流量，一旦被中间设备重置，同域所有进行中的请求会同时失败，此时 `RouteDatabase` 记录失败并触发换路。
-- 观测方式要跟着变：`EventListener` 会把同一条连接上的多个 `Call` 关联到同一个 `connectionAcquired`，只看"连接数"无法反映真实并发。
-- 重试要更保守：stream 失败后服务端可能已经处理过请求，非幂等请求依然不能重试。
+- Head-of-line blocking is only weakened, not gone: when the TCP layer drops packets, all streams wait together for retransmission, so h2's advantage over h1 on weak networks is not as large as you might imagine.
+- One connection carries all traffic; if it is reset by a middlebox, every in-flight request to that host fails at the same time, at which point `RouteDatabase` records the failure and triggers a route change.
+- Observability has to change too: `EventListener` associates multiple `Call`s on the same connection with one `connectionAcquired`, so looking only at "connection count" cannot reflect real concurrency.
+- Retries must be more conservative: after a stream fails the server may already have processed the request, so non-idempotent requests still must not be retried.
 
-| 观测现象 | 含义 | 结论 |
+| Observation | Meaning | Conclusion |
 | --- | --- | --- |
-| `connectionAcquired` 次数远少于请求数 | 多路复用生效 | 正常 |
-| `response.protocol` 是 `HTTP_1_1` | 协商未成功 | 检查服务端 ALPN 与协议列表 |
-| 同域并发停在 5 | 被 `maxRequestsPerHost` 默认值限制 | 按业务调大 |
-| 连接数随请求数线性增长 | 连接池被绕过 | 检查是否每请求新建客户端 |
+| `connectionAcquired` count is far lower than the request count | Multiplexing is working | Normal |
+| `response.protocol` is `HTTP_1_1` | Negotiation did not succeed | Check server ALPN and the protocol list |
+| Same-host concurrency tops out at 5 | Limited by the default `maxRequestsPerHost` | Raise it according to your traffic |
+| Connection count grows linearly with requests | The connection pool is being bypassed | Check whether a new client is created per request |
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 sequenceDiagram
-    participant C as "OkHttp 客户端"
-    participant S as "服务端"
-    participant P as "连接池"
-    C->>S: "TCP 三次握手"
-    C->>S: "TLS ClientHello 携带 ALPN 列表 h2 与 http 1 1"
-    S-->>C: "ServerHello 选定 h2"
-    C->>S: "发送连接级 SETTINGS 帧"
-    S-->>C: "返回 MAX_CONCURRENT_STREAMS"
-    C->>P: "把这条连接登记为 h2 长连接"
-    C->>S: "stream 1 请求 A"
-    C->>S: "stream 3 请求 B 复用同一连接"
-    C->>S: "stream 5 请求 C 无需新建连接"
-    S-->>C: "各 stream 的响应按完成顺序返回"
-    C->>C: "读取 response.protocol 确认为 HTTP_2"
+    participant C as "OkHttp client"
+    participant S as "Server"
+    participant P as "Connection pool"
+    C->>S: "TCP three-way handshake"
+    C->>S: "TLS ClientHello carrying ALPN list h2 and http 1 1"
+    S-->>C: "ServerHello selects h2"
+    C->>S: "Send connection-level SETTINGS frame"
+    S-->>C: "Return MAX_CONCURRENT_STREAMS"
+    C->>P: "Register this connection as an h2 long-lived connection"
+    C->>S: "stream 1 request A"
+    C->>S: "stream 3 request B reuses the same connection"
+    C->>S: "stream 5 request C needs no new connection"
+    S-->>C: "Responses for each stream return in completion order"
+    C->>C: "Read response.protocol to confirm HTTP_2"
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例：不显式声明协议、又给每个请求新建客户端，让多路复用彻底失效。
+Anti-patterns: not declaring protocols explicitly, and creating a new client for every request, which makes multiplexing completely ineffective.
 
 ```kotlin
-// 反例一：每次请求新建客户端，连接池为空，每个请求都要重新握手，谈不上复用
+// Anti-pattern 1: a new client per request leaves the connection pool empty; every request handshakes again, no reuse at all
 fun load(url: String) {
     val client = OkHttpClient.Builder().build()
     client.newCall(Request.Builder().url(url).build()).execute().close()
 }
 
-// 反例二：以为用了 https 就一定走 h2，从不检查 response.protocol
-// 也从不观察服务端是否真的支持 ALPN，性能优化全靠猜
+// Anti-pattern 2: assuming https always means h2 and never checking response.protocol
+// and never observing whether the server really supports ALPN; performance tuning by guesswork
 ```
 
-正例一：显式声明协议偏好，并把"是否真的走了 h2"记录下来。
+Correct approach 1: declare protocol preferences explicitly and record whether h2 was actually used.
 
 ```kotlin
-// 正例一：单例客户端 + 显式协议列表
+// Good 1: singleton client + explicit protocol list
 val client = OkHttpClient.Builder()
     .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
     .dispatcher(Dispatcher().apply {
         maxRequests = 64
-        maxRequestsPerHost = 16      // 放开单域并发，h2 才能吃满多流
+        maxRequestsPerHost = 16      // Raise per-host concurrency so h2 can make full use of multiple streams
     })
     .build()
 
-// 每次请求后记录协议，用于确认协商结果
+// Record the protocol after each request to confirm the negotiation result
 fun load(url: String): Response {
     val request = Request.Builder().url(url).build()
     val response = client.newCall(request).execute()
-    println("协议=${response.protocol} 状态=${response.code}")
+    println("protocol=${response.protocol} status=${response.code}")
     return response
 }
 ```
 
-正例二：用 `EventListener` 观测连接建立与 stream 分配，判断多路复用是否生效。
+Correct approach 2: use `EventListener` to observe connection establishment and stream assignment, and judge whether multiplexing is in effect.
 
 ```kotlin
-// 正例二：连接只建立一次、后续请求复用，说明多路复用生效
+// Good 2: the connection is established once and reused by later requests, showing multiplexing works
 val client = OkHttpClient.Builder()
     .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
     .eventListener(object : EventListener() {
         override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
-            println("开始建立连接 ${inetSocketAddress.hostName}")
+            println("starting connection to ${inetSocketAddress.hostName}")
         }
 
         override fun connectionAcquired(call: Call, connection: Connection) {
-            // 同一个 connection 被多个 call 共享，就是多路复用
-            println("持有连接 ${connection.route().socketAddress} 协议=${connection.protocol()}")
+            // The same connection shared by multiple calls is exactly what multiplexing means
+            println("holding connection ${connection.route().socketAddress} protocol=${connection.protocol()}")
         }
 
         override fun requestHeadersEnd(call: Call, request: Request) {
-            println("请求已发出 ${request.url.encodedPath}")
+            println("request sent ${request.url.encodedPath}")
         }
     })
     .build()
 
-// HTTP/3 起飞时，把 QUIC 加入列表让协商有机会选中
+// When HTTP/3 becomes available, add QUIC to the list so negotiation gets a chance to pick it
 val h3Client = client.newBuilder()
     .protocols(listOf(Protocol.QUIC, Protocol.HTTP_2, Protocol.HTTP_1_1))
     .build()
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| 用了 HTTPS 就一定是 HTTP/2 | 还需要服务端开启 h2 且 ALPN 协商成功，否则回落 http/1.1 |
-| 明文 `http` 也能升级成 h2 | OkHttp 的 h2 依赖 TLS ALPN，明文请求不会被升级 |
-| h2 下并发上限只由服务端决定 | 客户端的 `maxRequestsPerHost` 默认 5，会先卡住自己 |
-| 每个请求新建客户端不影响协议 | 连接池为空会反复握手，多流复用无从谈起，h2 收益归零 |
-| 加入 `Protocol.QUIC` 就一定用 HTTP/3 | 需平台与网络路径同时支持，失败会自动回落 |
-| 可以靠 OkHttp 版本号判断是否支持 h3 | 应看 `protocols` 中的常量与平台能力，用 `response.protocol` 实测 |
+| Using HTTPS guarantees HTTP/2 | The server must also enable h2 and ALPN negotiation must succeed; otherwise it falls back to http/1.1 |
+| Cleartext `http` can be upgraded to h2 | OkHttp's h2 relies on TLS ALPN; cleartext requests are not upgraded |
+| Under h2 the concurrency limit is decided only by the server | The client's `maxRequestsPerHost` defaults to 5, capping you first |
+| Creating a client per request does not affect the protocol | An empty connection pool means repeated handshakes, no stream reuse, and zero h2 benefit |
+| Adding `Protocol.QUIC` guarantees HTTP/3 | The platform and network path must both support it; otherwise it falls back automatically |
+| You can tell h3 support from the OkHttp version alone | Check the constants in `protocols` and platform capabilities, and verify with `response.protocol` |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能说出 `protocols` 的默认值，以及 h2 为什么必须走 TLS ALPN。
-- [ ] 能解释同域并发为什么在 h2 下要调大 `maxRequestsPerHost`。
-- [ ] 知道用什么字段判断某次请求实际使用的协议。
-- [ ] 能说明 HTTP/3 依赖什么条件，以及协商失败后的行为。
+- [ ] Can state the default value of `protocols` and why h2 must go through TLS ALPN.
+- [ ] Can explain why same-host concurrency under h2 requires raising `maxRequestsPerHost`.
+- [ ] Knows which field reveals the protocol actually used by a given request.
+- [ ] Can explain what HTTP/3 depends on and what happens when negotiation fails.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

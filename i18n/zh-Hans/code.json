@@ -1,0 +1,1199 @@
+{
+  "theme.ErrorPageContent.title": {
+    "message": "页面已崩溃。",
+    "description": "The title of the fallback page when the page crashed"
+  },
+  "theme.BackToTopButton.buttonAriaLabel": {
+    "message": "回到顶部",
+    "description": "The ARIA label for the back to top button"
+  },
+  "theme.blog.archive.title": {
+    "message": "历史博文",
+    "description": "The page & hero title of the blog archive page"
+  },
+  "theme.blog.archive.description": {
+    "message": "历史博文",
+    "description": "The page & hero description of the blog archive page"
+  },
+  "theme.blog.paginator.navAriaLabel": {
+    "message": "博文列表分页导航",
+    "description": "The ARIA label for the blog pagination"
+  },
+  "theme.blog.paginator.newerEntries": {
+    "message": "较新的博文",
+    "description": "The label used to navigate to the newer blog posts page (previous page)"
+  },
+  "theme.blog.paginator.olderEntries": {
+    "message": "较旧的博文",
+    "description": "The label used to navigate to the older blog posts page (next page)"
+  },
+  "theme.blog.post.paginator.navAriaLabel": {
+    "message": "博文分页导航",
+    "description": "The ARIA label for the blog posts pagination"
+  },
+  "theme.blog.post.paginator.newerPost": {
+    "message": "较新一篇",
+    "description": "The blog post button label to navigate to the newer/previous post"
+  },
+  "theme.blog.post.paginator.olderPost": {
+    "message": "较旧一篇",
+    "description": "The blog post button label to navigate to the older/next post"
+  },
+  "theme.tags.tagsPageLink": {
+    "message": "查看所有标签",
+    "description": "The label of the link targeting the tag list page"
+  },
+  "theme.colorToggle.ariaLabel.mode.system": {
+    "message": "跟随系统",
+    "description": "The name for the system color mode"
+  },
+  "theme.colorToggle.ariaLabel.mode.light": {
+    "message": "浅色模式",
+    "description": "The name for the light color mode"
+  },
+  "theme.colorToggle.ariaLabel.mode.dark": {
+    "message": "暗黑模式",
+    "description": "The name for the dark color mode"
+  },
+  "theme.colorToggle.ariaLabel": {
+    "message": "切换浅色/暗黑模式（当前为{mode}）",
+    "description": "The ARIA label for the color mode toggle"
+  },
+  "theme.docs.breadcrumbs.navAriaLabel": {
+    "message": "页面路径",
+    "description": "The ARIA label for the breadcrumbs"
+  },
+  "theme.docs.paginator.navAriaLabel": {
+    "message": "文件选项卡",
+    "description": "The ARIA label for the docs pagination"
+  },
+  "theme.docs.paginator.previous": {
+    "message": "上一页",
+    "description": "The label used to navigate to the previous doc"
+  },
+  "theme.docs.paginator.next": {
+    "message": "下一页",
+    "description": "The label used to navigate to the next doc"
+  },
+  "theme.docs.tagDocListPageTitle.nDocsTagged": {
+    "message": "{count} 篇文档带有标签",
+    "description": "Pluralized label for \"{count} docs tagged\". Use as much plural forms (separated by \"|\") as your language support (see https://www.unicode.org/cldr/cldr-aux/charts/34/supplemental/language_plural_rules.html)"
+  },
+  "theme.docs.tagDocListPageTitle": {
+    "message": "{nDocsTagged}「{tagName}」",
+    "description": "The title of the page for a docs tag"
+  },
+  "theme.docs.versionBadge.label": {
+    "message": "版本：{versionLabel}"
+  },
+  "theme.docs.versions.unreleasedVersionLabel": {
+    "message": "此为 {siteTitle} {versionLabel} 版尚未发行的文档。",
+    "description": "The label used to tell the user that he's browsing an unreleased doc version"
+  },
+  "theme.docs.versions.unmaintainedVersionLabel": {
+    "message": "此为 {siteTitle} {versionLabel} 版的文档，现已不再积极维护。",
+    "description": "The label used to tell the user that he's browsing an unmaintained doc version"
+  },
+  "theme.docs.versions.latestVersionSuggestionLabel": {
+    "message": "最新的文档请参阅 {latestVersionLink} ({versionLabel})。",
+    "description": "The label used to tell the user to check the latest version"
+  },
+  "theme.docs.versions.latestVersionLinkLabel": {
+    "message": "最新版本",
+    "description": "The label used for the latest version suggestion link label"
+  },
+  "theme.common.editThisPage": {
+    "message": "编辑此页",
+    "description": "The link label to edit the current page"
+  },
+  "theme.common.headingLinkTitle": {
+    "message": "{heading}的直接链接",
+    "description": "Title for link to heading"
+  },
+  "theme.lastUpdated.atDate": {
+    "message": "于 {date} ",
+    "description": "The words used to describe on which date a page has been last updated"
+  },
+  "theme.lastUpdated.byUser": {
+    "message": "由 {user} ",
+    "description": "The words used to describe by who the page has been last updated"
+  },
+  "theme.lastUpdated.lastUpdatedAtBy": {
+    "message": "最后{byUser}{atDate}更新",
+    "description": "The sentence used to display when a page has been last updated, and by who"
+  },
+  "theme.NotFound.title": {
+    "message": "找不到页面",
+    "description": "The title of the 404 page"
+  },
+  "theme.navbar.mobileVersionsDropdown.label": {
+    "message": "选择版本",
+    "description": "The label for the navbar versions dropdown on mobile view"
+  },
+  "theme.tags.tagsListLabel": {
+    "message": "标签：",
+    "description": "The label alongside a tag list"
+  },
+  "theme.admonition.caution": {
+    "message": "警告",
+    "description": "The default label used for the Caution admonition (:::caution)"
+  },
+  "theme.admonition.danger": {
+    "message": "危险",
+    "description": "The default label used for the Danger admonition (:::danger)"
+  },
+  "theme.admonition.info": {
+    "message": "信息",
+    "description": "The default label used for the Info admonition (:::info)"
+  },
+  "theme.admonition.note": {
+    "message": "备注",
+    "description": "The default label used for the Note admonition (:::note)"
+  },
+  "theme.admonition.tip": {
+    "message": "提示",
+    "description": "The default label used for the Tip admonition (:::tip)"
+  },
+  "theme.admonition.warning": {
+    "message": "注意",
+    "description": "The default label used for the Warning admonition (:::warning)"
+  },
+  "theme.AnnouncementBar.closeButtonAriaLabel": {
+    "message": "关闭",
+    "description": "The ARIA label for close button of announcement bar"
+  },
+  "theme.blog.sidebar.navAriaLabel": {
+    "message": "最近博文导航",
+    "description": "The ARIA label for recent posts in the blog sidebar"
+  },
+  "theme.DocSidebarItem.expandCategoryAriaLabel": {
+    "message": "展开侧边栏分类 '{label}'",
+    "description": "The ARIA label to expand the sidebar category"
+  },
+  "theme.DocSidebarItem.collapseCategoryAriaLabel": {
+    "message": "折叠侧边栏分类 '{label}'",
+    "description": "The ARIA label to collapse the sidebar category"
+  },
+  "theme.IconExternalLink.ariaLabel": {
+    "message": "（在新标签页中打开）",
+    "description": "The ARIA label for the external link icon"
+  },
+  "theme.NavBar.navAriaLabel": {
+    "message": "主导航",
+    "description": "The ARIA label for the main navigation"
+  },
+  "theme.NotFound.p1": {
+    "message": "我们找不到您要找的页面。",
+    "description": "The first paragraph of the 404 page"
+  },
+  "theme.NotFound.p2": {
+    "message": "请联系原始链接来源网站的所有者，并告知他们链接已损坏。",
+    "description": "The 2nd paragraph of the 404 page"
+  },
+  "theme.navbar.mobileLanguageDropdown.label": {
+    "message": "选择语言",
+    "description": "The label for the mobile language switcher dropdown"
+  },
+  "theme.TOCCollapsible.toggleButtonLabel": {
+    "message": "本页总览",
+    "description": "The label used by the button on the collapsible TOC component"
+  },
+  "theme.blog.post.readMore": {
+    "message": "阅读更多",
+    "description": "The label used in blog post item excerpts to link to full blog posts"
+  },
+  "theme.blog.post.readMoreLabel": {
+    "message": "阅读 {title} 的全文",
+    "description": "The ARIA label for the link to full blog posts from excerpts"
+  },
+  "theme.blog.post.readingTime.plurals": {
+    "message": "阅读需 {readingTime} 分钟",
+    "description": "Pluralized label for \"{readingTime} min read\". Use as much plural forms (separated by \"|\") as your language support (see https://www.unicode.org/cldr/cldr-aux/charts/34/supplemental/language_plural_rules.html)"
+  },
+  "theme.CodeBlock.copy": {
+    "message": "复制",
+    "description": "The copy button label on code blocks"
+  },
+  "theme.CodeBlock.copied": {
+    "message": "复制成功",
+    "description": "The copied button label on code blocks"
+  },
+  "theme.CodeBlock.copyButtonAriaLabel": {
+    "message": "复制代码到剪贴板",
+    "description": "The ARIA label for copy code blocks button"
+  },
+  "theme.CodeBlock.wordWrapToggle": {
+    "message": "切换自动换行",
+    "description": "The title attribute for toggle word wrapping button of code block lines"
+  },
+  "theme.docs.breadcrumbs.home": {
+    "message": "主页面",
+    "description": "The ARIA label for the home page in the breadcrumbs"
+  },
+  "theme.docs.sidebar.collapseButtonTitle": {
+    "message": "收起侧边栏",
+    "description": "The title attribute for collapse button of doc sidebar"
+  },
+  "theme.docs.sidebar.collapseButtonAriaLabel": {
+    "message": "收起侧边栏",
+    "description": "The title attribute for collapse button of doc sidebar"
+  },
+  "theme.docs.sidebar.navAriaLabel": {
+    "message": "文档侧边栏",
+    "description": "The ARIA label for the sidebar navigation"
+  },
+  "theme.docs.sidebar.closeSidebarButtonAriaLabel": {
+    "message": "关闭导航栏",
+    "description": "The ARIA label for close button of mobile sidebar"
+  },
+  "theme.navbar.mobileSidebarSecondaryMenu.backButtonLabel": {
+    "message": "← 回到主菜单",
+    "description": "The label of the back button to return to main menu, inside the mobile navbar sidebar secondary menu (notably used to display the docs sidebar)"
+  },
+  "theme.docs.sidebar.toggleSidebarButtonAriaLabel": {
+    "message": "切换导航栏",
+    "description": "The ARIA label for hamburger menu button of mobile navigation"
+  },
+  "theme.navbar.mobileDropdown.collapseButton.expandAriaLabel": {
+    "message": "展开下拉菜单",
+    "description": "The ARIA label of the button to expand the mobile dropdown navbar item"
+  },
+  "theme.navbar.mobileDropdown.collapseButton.collapseAriaLabel": {
+    "message": "折叠下拉菜单",
+    "description": "The ARIA label of the button to collapse the mobile dropdown navbar item"
+  },
+  "theme.docs.sidebar.expandButtonTitle": {
+    "message": "展开侧边栏",
+    "description": "The ARIA label and title attribute for expand button of doc sidebar"
+  },
+  "theme.docs.sidebar.expandButtonAriaLabel": {
+    "message": "展开侧边栏",
+    "description": "The ARIA label and title attribute for expand button of doc sidebar"
+  },
+  "theme.blog.post.plurals": {
+    "message": "{count} 篇博文",
+    "description": "Pluralized label for \"{count} posts\". Use as much plural forms (separated by \"|\") as your language support (see https://www.unicode.org/cldr/cldr-aux/charts/34/supplemental/language_plural_rules.html)"
+  },
+  "theme.blog.tagTitle": {
+    "message": "{nPosts} 含有标签「{tagName}」",
+    "description": "The title of the page for a blog tag"
+  },
+  "theme.blog.author.pageTitle": {
+    "message": "{authorName} - {nPosts}",
+    "description": "The title of the page for a blog author"
+  },
+  "theme.blog.authorsList.pageTitle": {
+    "message": "作者",
+    "description": "The title of the authors page"
+  },
+  "theme.blog.authorsList.viewAll": {
+    "message": "查看所有作者",
+    "description": "The label of the link targeting the blog authors page"
+  },
+  "theme.blog.author.noPosts": {
+    "message": "该作者尚未撰写任何文章。",
+    "description": "The text for authors with 0 blog post"
+  },
+  "theme.contentVisibility.unlistedBanner.title": {
+    "message": "未列出页",
+    "description": "The unlisted content banner title"
+  },
+  "theme.contentVisibility.unlistedBanner.message": {
+    "message": "此页面未列出。搜索引擎不会对其索引，只有拥有直接链接的用户才能访问。",
+    "description": "The unlisted content banner message"
+  },
+  "theme.contentVisibility.draftBanner.title": {
+    "message": "草稿页",
+    "description": "The draft content banner title"
+  },
+  "theme.contentVisibility.draftBanner.message": {
+    "message": "此页面是草稿，仅在开发环境中可见，不会包含在正式版本中。",
+    "description": "The draft content banner message"
+  },
+  "theme.docs.DocCard.categoryDescription.plurals": {
+    "message": "{count} 个项目",
+    "description": "The default description for a category card in the generated index about how many items this category includes"
+  },
+  "theme.ErrorPageContent.tryAgain": {
+    "message": "重试",
+    "description": "The label of the button to try again rendering when the React error boundary captures an error"
+  },
+  "theme.common.skipToMainContent": {
+    "message": "跳到主要内容",
+    "description": "The skip to content label used for accessibility, allowing to rapidly navigate to main content with keyboard tab/enter navigation"
+  },
+  "theme.tags.tagsPageTitle": {
+    "message": "标签",
+    "description": "The title of the tag list page"
+  },
+  "homepage.title": {
+    "message": "Android 开发知识清单"
+  },
+  "homepage.tagline": {
+    "message": "Kotlin · Jetpack Compose · OkHttp 核心知识点速查"
+  },
+  "homepage.description": {
+    "message": "Android 开发中 Kotlin、Jetpack Compose 与 OkHttp 的核心知识点清单"
+  },
+  "theme.colorToggle.system": {
+    "message": "跟随系统"
+  },
+  "theme.colorToggle.light": {
+    "message": "浅色"
+  },
+  "theme.colorToggle.dark": {
+    "message": "深色"
+  },
+  "theme.colorToggle.title": {
+    "message": "主题：{mode}（点击切换）"
+  },
+  "homepage.card.kotlin/val-var-immutability.title": {
+    "message": "val / var 与不可变性"
+  },
+  "homepage.card.kotlin/val-var-immutability.desc": {
+    "message": "优先 val；var 仅在确需变更时使用，便于推理状态"
+  },
+  "homepage.card.kotlin/type-inference.title": {
+    "message": "类型推断与显式类型"
+  },
+  "homepage.card.kotlin/type-inference.desc": {
+    "message": "局部变量可推断，公开 API 建议显式声明返回类型"
+  },
+  "homepage.card.kotlin/string-templates.title": {
+    "message": "字符串模板与原始字符串"
+  },
+  "homepage.card.kotlin/string-templates.desc": {
+    "message": "$name / ${expr}；\"\"\" 多行文本配合 trimIndent()"
+  },
+  "homepage.card.kotlin/null-safety.title": {
+    "message": "空安全体系"
+  },
+  "homepage.card.kotlin/null-safety.desc": {
+    "message": "可空类型 T?、安全调用 ?.、Elvis ?:、let 兜底，少用 !!"
+  },
+  "homepage.card.kotlin/smart-cast.title": {
+    "message": "智能转换（smart cast）"
+  },
+  "homepage.card.kotlin/smart-cast.desc": {
+    "message": "is 判断后自动转型；val 属性与局部变量可智能转换"
+  },
+  "homepage.card.kotlin/type-check-and-cast.title": {
+    "message": "类型检查与转换"
+  },
+  "homepage.card.kotlin/type-check-and-cast.desc": {
+    "message": "is / !is、as / as? 强制与安全转换、Unchecked cast 风险"
+  },
+  "homepage.card.kotlin/if-when-expressions.title": {
+    "message": "if / when 表达式"
+  },
+  "homepage.card.kotlin/if-when-expressions.desc": {
+    "message": "有返回值；when 支持无参形式当作多分支条件"
+  },
+  "homepage.card.kotlin/loops-and-ranges.title": {
+    "message": "循环与区间"
+  },
+  "homepage.card.kotlin/loops-and-ranges.desc": {
+    "message": "for-in、.. / until / downTo / step、repeat(n)、带索引 withIndex()"
+  },
+  "homepage.card.kotlin/function-advanced.title": {
+    "message": "函数进阶"
+  },
+  "homepage.card.kotlin/function-advanced.desc": {
+    "message": "默认参数、命名参数、单表达式函数、局部函数"
+  },
+  "homepage.card.kotlin/extension-functions.title": {
+    "message": "扩展函数与扩展属性"
+  },
+  "homepage.card.kotlin/extension-functions.desc": {
+    "message": "静态解析、不可覆写；谨慎使用以免污染调用点"
+  },
+  "homepage.card.kotlin/higher-order-functions.title": {
+    "message": "高阶函数与函数类型"
+  },
+  "homepage.card.kotlin/higher-order-functions.desc": {
+    "message": "(Int) -> String、(A, B) -> C、it 单参数约定"
+  },
+  "homepage.card.kotlin/inline-modifiers.title": {
+    "message": "inline / noinline / crossinline"
+  },
+  "homepage.card.kotlin/inline-modifiers.desc": {
+    "message": "消除 lambda 开销、非局部返回控制、reified 泛型实化"
+  },
+  "homepage.card.kotlin/jvm-interop-annotations.title": {
+    "message": "JVM 互操作注解"
+  },
+  "homepage.card.kotlin/jvm-interop-annotations.desc": {
+    "message": "@JvmStatic、@JvmField、@JvmOverloads、@JvmName"
+  },
+  "homepage.card.kotlin/data-class.title": {
+    "message": "数据类 data class"
+  },
+  "homepage.card.kotlin/data-class.desc": {
+    "message": "copy、componentN、equals/hashCode/toString 自动生成规则"
+  },
+  "homepage.card.kotlin/sealed-class.title": {
+    "message": "密封类 sealed class/interface"
+  },
+  "homepage.card.kotlin/sealed-class.desc": {
+    "message": "受限继承层级，配合 when 实现穷尽分支"
+  },
+  "homepage.card.kotlin/enum-class.title": {
+    "message": "枚举类 enum class"
+  },
+  "homepage.card.kotlin/enum-class.desc": {
+    "message": "带属性与方法的枚举、values()、when 穷尽性"
+  },
+  "homepage.card.kotlin/object-companion.title": {
+    "message": "object 与伴生对象"
+  },
+  "homepage.card.kotlin/object-companion.desc": {
+    "message": "单例对象、companion object、对象表达式（匿名对象）"
+  },
+  "homepage.card.kotlin/class-constructors.title": {
+    "message": "类与构造细节"
+  },
+  "homepage.card.kotlin/class-constructors.desc": {
+    "message": "主/次构造函数、init 块执行顺序、属性初始化顺序"
+  },
+  "homepage.card.kotlin/inheritance-interface.title": {
+    "message": "继承与接口"
+  },
+  "homepage.card.kotlin/inheritance-interface.desc": {
+    "message": "open / final / abstract / override、接口默认实现、多实现冲突"
+  },
+  "homepage.card.kotlin/visibility-modifiers.title": {
+    "message": "可见性修饰符"
+  },
+  "homepage.card.kotlin/visibility-modifiers.desc": {
+    "message": "private、protected、internal（模块内）、public 的适用范围"
+  },
+  "homepage.card.kotlin/property-delegation.title": {
+    "message": "属性委托"
+  },
+  "homepage.card.kotlin/property-delegation.desc": {
+    "message": "by lazy、Delegates.observable / vetoable、ReadWriteProperty"
+  },
+  "homepage.card.kotlin/class-delegation.title": {
+    "message": "类委托 by"
+  },
+  "homepage.card.kotlin/class-delegation.desc": {
+    "message": "用委托替代继承实现装饰者模式，减少模板代码"
+  },
+  "homepage.card.kotlin/scope-functions.title": {
+    "message": "作用域函数"
+  },
+  "homepage.card.kotlin/scope-functions.desc": {
+    "message": "let / run / with / apply / also 的接收者、返回值与典型场景"
+  },
+  "homepage.card.kotlin/collection-operators.title": {
+    "message": "集合操作符"
+  },
+  "homepage.card.kotlin/collection-operators.desc": {
+    "message": "map / filter / flatMap / groupBy / associate / partition / zip / windowed"
+  },
+  "homepage.card.kotlin/aggregate-fold.title": {
+    "message": "聚合与折叠"
+  },
+  "homepage.card.kotlin/aggregate-fold.desc": {
+    "message": "fold / reduce / sumOf / maxByOrNull / sortedBy / distinctBy"
+  },
+  "homepage.card.kotlin/sequences.title": {
+    "message": "Sequence 惰性序列"
+  },
+  "homepage.card.kotlin/sequences.desc": {
+    "message": "generateSequence、asSequence、大数据量避免中间集合"
+  },
+  "homepage.card.kotlin/generics-variance.title": {
+    "message": "泛型与型变"
+  },
+  "homepage.card.kotlin/generics-variance.desc": {
+    "message": "out / in、星投影 *、where 多约束、泛型实化 reified"
+  },
+  "homepage.card.kotlin/coroutine-basics.title": {
+    "message": "协程基础"
+  },
+  "homepage.card.kotlin/coroutine-basics.desc": {
+    "message": "suspend、CoroutineScope、launch / async、Job / Deferred"
+  },
+  "homepage.card.kotlin/dispatchers.title": {
+    "message": "调度器 Dispatchers"
+  },
+  "homepage.card.kotlin/dispatchers.desc": {
+    "message": "Main / IO / Default、withContext 切换线程"
+  },
+  "homepage.card.kotlin/structured-concurrency.title": {
+    "message": "结构化并发"
+  },
+  "homepage.card.kotlin/structured-concurrency.desc": {
+    "message": "coroutineScope / supervisorScope、父子关系、取消传播"
+  },
+  "homepage.card.kotlin/coroutine-exception-handling.title": {
+    "message": "协程异常处理"
+  },
+  "homepage.card.kotlin/coroutine-exception-handling.desc": {
+    "message": "CoroutineExceptionHandler、SupervisorJob、try/catch 边界"
+  },
+  "homepage.card.kotlin/flow-cold-stream.title": {
+    "message": "Flow 冷流"
+  },
+  "homepage.card.kotlin/flow-cold-stream.desc": {
+    "message": "flow {}、map / filter / debounce、collect / collectLatest"
+  },
+  "homepage.card.kotlin/stateflow-sharedflow.title": {
+    "message": "StateFlow / SharedFlow"
+  },
+  "homepage.card.kotlin/stateflow-sharedflow.desc": {
+    "message": "热流、stateIn / shareIn、初始值与重放策略"
+  },
+  "homepage.card.kotlin/flow-backpressure.title": {
+    "message": "Flow 背压与缓冲"
+  },
+  "homepage.card.kotlin/flow-backpressure.desc": {
+    "message": "buffer / conflate / collectLatest 的语义差异"
+  },
+  "homepage.card.kotlin/channel-produce.title": {
+    "message": "Channel 与 produce"
+  },
+  "homepage.card.kotlin/channel-produce.desc": {
+    "message": "生产者-消费者、容量策略、与 Flow 的取舍"
+  },
+  "homepage.card.kotlin/operator-overloading.title": {
+    "message": "运算符重载"
+  },
+  "homepage.card.kotlin/operator-overloading.desc": {
+    "message": "plus、get、invoke、contains、compareTo、componentN"
+  },
+  "homepage.card.kotlin/destructuring.title": {
+    "message": "解构声明"
+  },
+  "homepage.card.kotlin/destructuring.desc": {
+    "message": "componentN、Pair / Triple、lambda 参数解构"
+  },
+  "homepage.card.kotlin/infix-tailrec.title": {
+    "message": "infix 与 tailrec"
+  },
+  "homepage.card.kotlin/infix-tailrec.desc": {
+    "message": "中缀调用提升可读性；尾递归优化避免栈溢出"
+  },
+  "homepage.card.kotlin/value-class-typealias.title": {
+    "message": "内联类与类型别名"
+  },
+  "homepage.card.kotlin/value-class-typealias.desc": {
+    "message": "value class 零开销包装、typealias 提升语义清晰度"
+  },
+  "homepage.card.kotlin/annotations-reflection.title": {
+    "message": "注解与反射"
+  },
+  "homepage.card.kotlin/annotations-reflection.desc": {
+    "message": "@Target / @Retention、KClass、kotlin-reflect 成本"
+  },
+  "homepage.card.kotlin/exceptions-assertions.title": {
+    "message": "异常与断言"
+  },
+  "homepage.card.kotlin/exceptions-assertions.desc": {
+    "message": "无受检异常、use 自动关闭、require / check / error"
+  },
+  "homepage.card.kotlin/java-interop.title": {
+    "message": "Java 互操作"
+  },
+  "homepage.card.kotlin/java-interop.desc": {
+    "message": "平台类型、@Nullable/@NonNull、SAM 转换、可变参数"
+  },
+  "homepage.card.kotlin/dsl-builders.title": {
+    "message": "DSL 与类型安全构建器"
+  },
+  "homepage.card.kotlin/dsl-builders.desc": {
+    "message": "@DslMarker、带接收者 lambda、invoke 约定"
+  },
+  "homepage.card.kotlin/threads-concurrency.title": {
+    "message": "线程与并发工具"
+  },
+  "homepage.card.kotlin/threads-concurrency.desc": {
+    "message": "@Volatile、synchronized、AtomicXxx、Mutex / Semaphore"
+  },
+  "homepage.card.kotlin/testing.title": {
+    "message": "测试相关"
+  },
+  "homepage.card.kotlin/testing.desc": {
+    "message": "kotlin.test、JUnit5、MockK、runTest、Turbine 测 Flow"
+  },
+  "homepage.card.kotlin/kotlin-2-k2.title": {
+    "message": "Kotlin 2.x 与 K2"
+  },
+  "homepage.card.kotlin/kotlin-2-k2.desc": {
+    "message": "K2 编译器、KMP 多平台共享逻辑、Gradle Kotlin DSL"
+  },
+  "homepage.section.kotlin.title": {
+    "message": "Kotlin 语言基础"
+  },
+  "homepage.section.kotlin.subtitle": {
+    "message": "语法、类型系统、集合、协程与工程实践"
+  },
+  "homepage.card.compose/composable-conventions.title": {
+    "message": "@Composable 函数约定"
+  },
+  "homepage.card.compose/composable-conventions.desc": {
+    "message": "幂等、无副作用、可嵌套调用；不可在普通函数中调用"
+  },
+  "homepage.card.compose/declarative-ui-recomposition.title": {
+    "message": "声明式 UI 与重组"
+  },
+  "homepage.card.compose/declarative-ui-recomposition.desc": {
+    "message": "状态变化触发重组；重组是局部、可跳过的"
+  },
+  "homepage.card.compose/composition-tree.title": {
+    "message": "组合与组合树"
+  },
+  "homepage.card.compose/composition-tree.desc": {
+    "message": "Composition 生命周期、CompositionLocal 隐式传值"
+  },
+  "homepage.card.compose/state-mutable-state-of.title": {
+    "message": "State 与 mutableStateOf"
+  },
+  "homepage.card.compose/state-mutable-state-of.desc": {
+    "message": "mutableStateOf + by 委托，读取即订阅"
+  },
+  "homepage.card.compose/remember-saveable.title": {
+    "message": "remember 与 rememberSaveable"
+  },
+  "homepage.card.compose/remember-saveable.desc": {
+    "message": "跨重组记忆状态；Saveable 支持配置变更与进程恢复"
+  },
+  "homepage.card.compose/state-hoisting.title": {
+    "message": "状态提升（state hoisting）"
+  },
+  "homepage.card.compose/state-hoisting.desc": {
+    "message": "状态上提、事件下传，UI 无状态、可复用可测试"
+  },
+  "homepage.card.compose/udf.title": {
+    "message": "单向数据流 UDF"
+  },
+  "homepage.card.compose/udf.desc": {
+    "message": "ViewModel 持有状态，UI 消费状态并回调事件"
+  },
+  "homepage.card.compose/viewmodel-compose.title": {
+    "message": "ViewModel + Compose"
+  },
+  "homepage.card.compose/viewmodel-compose.desc": {
+    "message": "viewModel()、hiltViewModel()、collectAsStateWithLifecycle"
+  },
+  "homepage.card.compose/side-effects.title": {
+    "message": "副作用 API"
+  },
+  "homepage.card.compose/side-effects.desc": {
+    "message": "LaunchedEffect / SideEffect / DisposableEffect 的触发时机"
+  },
+  "homepage.card.compose/remember-coroutine-scope.title": {
+    "message": "rememberCoroutineScope"
+  },
+  "homepage.card.compose/remember-coroutine-scope.desc": {
+    "message": "在回调中启动协程，随组件离开组合自动取消"
+  },
+  "homepage.card.compose/remember-updated-state.title": {
+    "message": "rememberUpdatedState"
+  },
+  "homepage.card.compose/remember-updated-state.desc": {
+    "message": "在长生命周期 effect 中访问最新 lambda 而不重启"
+  },
+  "homepage.card.compose/derived-state-of.title": {
+    "message": "derivedStateOf"
+  },
+  "homepage.card.compose/derived-state-of.desc": {
+    "message": "由其他状态派生的状态，减少不必要的重组"
+  },
+  "homepage.card.compose/produce-state-snapshot-flow.title": {
+    "message": "produceState / snapshotFlow"
+  },
+  "homepage.card.compose/produce-state-snapshot-flow.desc": {
+    "message": "把非 Compose 数据转为 State；把 State 转为 Flow"
+  },
+  "homepage.card.compose/layout-basics.title": {
+    "message": "布局基础"
+  },
+  "homepage.card.compose/layout-basics.desc": {
+    "message": "Row / Column / Box / Spacer、Arrangement、Alignment"
+  },
+  "homepage.card.compose/modifier-mechanism.title": {
+    "message": "Modifier 机制"
+  },
+  "homepage.card.compose/modifier-mechanism.desc": {
+    "message": "链式顺序即包装顺序，先 size 后 padding 与反之结果不同"
+  },
+  "homepage.card.compose/common-modifiers.title": {
+    "message": "常用 Modifier"
+  },
+  "homepage.card.compose/common-modifiers.desc": {
+    "message": "padding、size、fillMaxWidth、weight、offset、clip、background、border"
+  },
+  "homepage.card.compose/constraints-measurement.title": {
+    "message": "约束与测量"
+  },
+  "homepage.card.compose/constraints-measurement.desc": {
+    "message": "BoxWithConstraints、IntrinsicSize、测量阶段只读状态"
+  },
+  "homepage.card.compose/lazy-list.title": {
+    "message": "LazyColumn / LazyRow"
+  },
+  "homepage.card.compose/lazy-list.desc": {
+    "message": "items、key、contentType、rememberLazyListState、滚动位置恢复"
+  },
+  "homepage.card.compose/lazy-grid.title": {
+    "message": "LazyVerticalGrid / LazyRow"
+  },
+  "homepage.card.compose/lazy-grid.desc": {
+    "message": "GridCells、跨列 span、stickyHeader"
+  },
+  "homepage.card.compose/lazy-performance.title": {
+    "message": "Lazy 性能要点"
+  },
+  "homepage.card.compose/lazy-performance.desc": {
+    "message": "稳定 key 避免重建、避免在 item 内创建对象、contentType 复用"
+  },
+  "homepage.card.compose/paging3.title": {
+    "message": "Paging 3 集成"
+  },
+  "homepage.card.compose/paging3.desc": {
+    "message": "collectAsLazyPagingItems、加载态与错误态处理"
+  },
+  "homepage.card.compose/scaffold.title": {
+    "message": "Scaffold 骨架"
+  },
+  "homepage.card.compose/scaffold.desc": {
+    "message": "topBar / bottomBar / floatingActionButton / snackbarHost"
+  },
+  "homepage.card.compose/material3-components.title": {
+    "message": "Material 3 组件"
+  },
+  "homepage.card.compose/material3-components.desc": {
+    "message": "Button、Card、Chip、TextField、Switch、Dialog、BottomSheet"
+  },
+  "homepage.card.compose/top-app-bar.title": {
+    "message": "TopAppBar 与导航"
+  },
+  "homepage.card.compose/top-app-bar.desc": {
+    "message": "TopAppBarScrollBehavior、LargeTopAppBar 折叠效果"
+  },
+  "homepage.card.compose/text-richtext.title": {
+    "message": "Text 与富文本"
+  },
+  "homepage.card.compose/text-richtext.desc": {
+    "message": "AnnotatedString、SpanStyle、ClickableText / LinkAnnotation"
+  },
+  "homepage.card.compose/theme-system.title": {
+    "message": "主题系统"
+  },
+  "homepage.card.compose/theme-system.desc": {
+    "message": "MaterialTheme 的 colorScheme / typography / shapes、动态取色"
+  },
+  "homepage.card.compose/dark-theme-design-system.title": {
+    "message": "暗色模式与自定义设计系统"
+  },
+  "homepage.card.compose/dark-theme-design-system.desc": {
+    "message": "CompositionLocalProvider 注入自定义 token"
+  },
+  "homepage.card.compose/image-loading.title": {
+    "message": "图片加载"
+  },
+  "homepage.card.compose/image-loading.desc": {
+    "message": "Image + painterResource、Coil AsyncImage、contentScale、crossfade"
+  },
+  "homepage.card.compose/icons.title": {
+    "message": "图标"
+  },
+  "homepage.card.compose/icons.desc": {
+    "message": "Icons.Filled / Outlined / Rounded、自定义 ImageVector"
+  },
+  "homepage.card.compose/property-animation.title": {
+    "message": "属性动画"
+  },
+  "homepage.card.compose/property-animation.desc": {
+    "message": "animate*AsState、animateContentSize、animateFloatAsState"
+  },
+  "homepage.card.compose/visibility-animation.title": {
+    "message": "显示/隐藏动画"
+  },
+  "homepage.card.compose/visibility-animation.desc": {
+    "message": "AnimatedVisibility、Crossfade、fadeIn / slideIn 过渡"
+  },
+  "homepage.card.compose/transition-api.title": {
+    "message": "Transition API"
+  },
+  "homepage.card.compose/transition-api.desc": {
+    "message": "updateTransition、AnimatedContent、targetState 驱动动画"
+  },
+  "homepage.card.compose/gestures.title": {
+    "message": "手势处理"
+  },
+  "homepage.card.compose/gestures.desc": {
+    "message": "clickable、combinedClickable、pointerInput、detectTapGestures"
+  },
+  "homepage.card.compose/drag-swipe.title": {
+    "message": "拖拽与滑动"
+  },
+  "homepage.card.compose/drag-swipe.desc": {
+    "message": "draggable、swipeable、anchoredDraggable、detectDragGestures"
+  },
+  "homepage.card.compose/scroll-containers.title": {
+    "message": "滚动容器"
+  },
+  "homepage.card.compose/scroll-containers.desc": {
+    "message": "verticalScroll、horizontalScroll、nestedScroll 嵌套滚动"
+  },
+  "homepage.card.compose/input-focus.title": {
+    "message": "输入与焦点"
+  },
+  "homepage.card.compose/input-focus.desc": {
+    "message": "FocusRequester、KeyboardOptions / Actions、ImeAction、BasicTextField"
+  },
+  "homepage.card.compose/accessibility.title": {
+    "message": "无障碍支持"
+  },
+  "homepage.card.compose/accessibility.desc": {
+    "message": "contentDescription、semantics、mergeDescendants、heading()"
+  },
+  "homepage.card.compose/test-tags.title": {
+    "message": "测试标记"
+  },
+  "homepage.card.compose/test-tags.desc": {
+    "message": "Modifier.testTag 与 onNodeWithTag 定位"
+  },
+  "homepage.card.compose/navigation-compose.title": {
+    "message": "Navigation Compose"
+  },
+  "homepage.card.compose/navigation-compose.desc": {
+    "message": "NavHost、navController、参数传递、深层链接、类型安全路由"
+  },
+  "homepage.card.compose/state-saving.title": {
+    "message": "状态保存"
+  },
+  "homepage.card.compose/state-saving.desc": {
+    "message": "SavedStateHandle、自定义 Saver、进程死亡恢复"
+  },
+  "homepage.card.compose/recomposition-stability.title": {
+    "message": "重组稳定性"
+  },
+  "homepage.card.compose/recomposition-stability.desc": {
+    "message": "stable / immutable、@Stable、避免不稳定参数导致全量重组"
+  },
+  "homepage.card.compose/recomposition-scope.title": {
+    "message": "重组范围与跳过"
+  },
+  "homepage.card.compose/recomposition-scope.desc": {
+    "message": "restartable / skippable、deferReads、lambda 参数延迟读取"
+  },
+  "homepage.card.compose/strong-skipping.title": {
+    "message": "强跳过模式"
+  },
+  "homepage.card.compose/strong-skipping.desc": {
+    "message": "Kotlin 2.0 默认 strong skipping，稳定 key 依旧重要"
+  },
+  "homepage.card.compose/custom-layout.title": {
+    "message": "自定义 Layout"
+  },
+  "homepage.card.compose/custom-layout.desc": {
+    "message": "Layout + MeasurePolicy、SubcomposeLayout 按需组合"
+  },
+  "homepage.card.compose/custom-drawing.title": {
+    "message": "自定义绘制"
+  },
+  "homepage.card.compose/custom-drawing.desc": {
+    "message": "Canvas、drawBehind、Path、Brush、DrawScope"
+  },
+  "homepage.card.compose/window-insets.title": {
+    "message": "窗口适配"
+  },
+  "homepage.card.compose/window-insets.desc": {
+    "message": "WindowInsets、safeDrawingPadding、edge-to-edge、折叠屏适配"
+  },
+  "homepage.card.compose/pull-to-refresh.title": {
+    "message": "下拉刷新"
+  },
+  "homepage.card.compose/pull-to-refresh.desc": {
+    "message": "PullToRefreshBox / M3 下拉刷新组件与状态"
+  },
+  "homepage.card.compose/dialogs-popups.title": {
+    "message": "弹层组件"
+  },
+  "homepage.card.compose/dialogs-popups.desc": {
+    "message": "Dialog、AlertDialog、Popup、DropdownMenu、ModalBottomSheet"
+  },
+  "homepage.card.compose/view-interop.title": {
+    "message": "与 View 互操作"
+  },
+  "homepage.card.compose/view-interop.desc": {
+    "message": "AndroidView、ComposeView，注意生命周期与内存泄漏"
+  },
+  "homepage.card.compose/lifecycle-aware.title": {
+    "message": "生命周期感知"
+  },
+  "homepage.card.compose/lifecycle-aware.desc": {
+    "message": "LifecycleEventEffect / LifecycleResumeEffect 绑定事件"
+  },
+  "homepage.card.compose/performance-profiling.title": {
+    "message": "性能调试"
+  },
+  "homepage.card.compose/performance-profiling.desc": {
+    "message": "Layout Inspector 重组计数、编译器报告、Composition tracing"
+  },
+  "homepage.card.compose/preview.title": {
+    "message": "@Preview"
+  },
+  "homepage.card.compose/preview.desc": {
+    "message": "多设备预览、PreviewParameter、Live Edit 实时预览"
+  },
+  "homepage.card.compose/ui-testing.title": {
+    "message": "UI 测试"
+  },
+  "homepage.card.compose/ui-testing.desc": {
+    "message": "createComposeRule、onNodeWithText、assertIsDisplayed、执行动作"
+  },
+  "homepage.card.compose/bom-versions.title": {
+    "message": "依赖与版本"
+  },
+  "homepage.card.compose/bom-versions.desc": {
+    "message": "compose-bom 统一版本、Compose Compiler 与 Kotlin 版本对齐"
+  },
+  "homepage.section.compose.title": {
+    "message": "Jetpack Compose"
+  },
+  "homepage.section.compose.subtitle": {
+    "message": "声明式 UI、状态、布局、动画、性能与测试"
+  },
+  "homepage.card.okhttp/client-singleton.title": {
+    "message": "OkHttpClient 单例"
+  },
+  "homepage.card.okhttp/client-singleton.desc": {
+    "message": "复用连接池与线程池，避免每次请求新建客户端"
+  },
+  "homepage.card.okhttp/client-timeouts.title": {
+    "message": "Client 配置项"
+  },
+  "homepage.card.okhttp/client-timeouts.desc": {
+    "message": "connectTimeout / readTimeout / writeTimeout / callTimeout"
+  },
+  "homepage.card.okhttp/retry-connection.title": {
+    "message": "重试与连接"
+  },
+  "homepage.card.okhttp/retry-connection.desc": {
+    "message": "retryOnConnectionFailure、连接失败路由与多 IP 尝试"
+  },
+  "homepage.card.okhttp/request-response-model.title": {
+    "message": "Request / Response 模型"
+  },
+  "homepage.card.okhttp/request-response-model.desc": {
+    "message": "Request.Builder、Headers、RequestBody、ResponseBody"
+  },
+  "homepage.card.okhttp/sync-async.title": {
+    "message": "同步与异步请求"
+  },
+  "homepage.card.okhttp/sync-async.desc": {
+    "message": "execute() 阻塞线程、enqueue() + Callback 回调切线程"
+  },
+  "homepage.card.okhttp/cancel-call.title": {
+    "message": "请求取消"
+  },
+  "homepage.card.okhttp/cancel-call.desc": {
+    "message": "Call.cancel()、页面销毁时取消，避免回调到已销毁页面"
+  },
+  "homepage.card.okhttp/coroutine-integration.title": {
+    "message": "与协程集成"
+  },
+  "homepage.card.okhttp/coroutine-integration.desc": {
+    "message": "suspendCancellableCoroutine 包装 enqueue、withContext(IO)"
+  },
+  "homepage.card.okhttp/connection-pool.title": {
+    "message": "连接池 ConnectionPool"
+  },
+  "homepage.card.okhttp/connection-pool.desc": {
+    "message": "keep-alive 复用、最大空闲连接数与存活时间"
+  },
+  "homepage.card.okhttp/http2-multiplexing.title": {
+    "message": "HTTP/2 与多路复用"
+  },
+  "homepage.card.okhttp/http2-multiplexing.desc": {
+    "message": "协议协商、同域并发流复用、HTTP/3 (QUIC) 支持"
+  },
+  "homepage.card.okhttp/interceptor-types.title": {
+    "message": "拦截器分类"
+  },
+  "homepage.card.okhttp/interceptor-types.desc": {
+    "message": "应用拦截器 vs 网络拦截器：执行位置与调用次数差异"
+  },
+  "homepage.card.okhttp/interceptor-chain.title": {
+    "message": "拦截器链"
+  },
+  "homepage.card.okhttp/interceptor-chain.desc": {
+    "message": "RealInterceptorChain、proceed(request) 的责任链模型"
+  },
+  "homepage.card.okhttp/custom-interceptors.title": {
+    "message": "自定义拦截器"
+  },
+  "homepage.card.okhttp/custom-interceptors.desc": {
+    "message": "统一 header、鉴权、日志、重试、Mock 场景"
+  },
+  "homepage.card.okhttp/logging-interceptor.title": {
+    "message": "HttpLoggingInterceptor"
+  },
+  "homepage.card.okhttp/logging-interceptor.desc": {
+    "message": "BASIC / HEADERS / BODY 级别与上线关闭策略"
+  },
+  "homepage.card.okhttp/authenticator.title": {
+    "message": "认证 Authenticator"
+  },
+  "homepage.card.okhttp/authenticator.desc": {
+    "message": "401 时刷新 Token 并重放请求、重试次数上限"
+  },
+  "homepage.card.okhttp/cookiejar.title": {
+    "message": "CookieJar"
+  },
+  "homepage.card.okhttp/cookiejar.desc": {
+    "message": "内存与持久化 Cookie、PersistentCookieJar 方案"
+  },
+  "homepage.card.okhttp/dns.title": {
+    "message": "DNS 与自定义 Dns"
+  },
+  "homepage.card.okhttp/dns.desc": {
+    "message": "Dns 接口、HTTPDNS、DNS over HTTPS 解析"
+  },
+  "homepage.card.okhttp/tls-certificates.title": {
+    "message": "TLS 与证书"
+  },
+  "homepage.card.okhttp/tls-certificates.desc": {
+    "message": "SSLSocketFactory、X509TrustManager、自签名证书处理"
+  },
+  "homepage.card.okhttp/certificate-pinning.title": {
+    "message": "证书固定"
+  },
+  "homepage.card.okhttp/certificate-pinning.desc": {
+    "message": "CertificatePinner 防中间人攻击与证书轮换风险"
+  },
+  "homepage.card.okhttp/proxy-debugging.title": {
+    "message": "代理与抓包"
+  },
+  "homepage.card.okhttp/proxy-debugging.desc": {
+    "message": "proxy()、Charles / mitmproxy 调试配置"
+  },
+  "homepage.card.okhttp/cache.title": {
+    "message": "缓存 Cache"
+  },
+  "homepage.card.okhttp/cache.desc": {
+    "message": "DiskLruCache、Cache-Control、强缓存与协商缓存"
+  },
+  "homepage.card.okhttp/conditional-requests.title": {
+    "message": "条件请求"
+  },
+  "homepage.card.okhttp/conditional-requests.desc": {
+    "message": "ETag / If-None-Match、Last-Modified / If-Modified-Since、304"
+  },
+  "homepage.card.okhttp/compression.title": {
+    "message": "压缩"
+  },
+  "homepage.card.okhttp/compression.desc": {
+    "message": "gzip 自动解压、请求体透明压缩与 Content-Encoding"
+  },
+  "homepage.card.okhttp/form-multipart-upload.title": {
+    "message": "表单与文件上传"
+  },
+  "homepage.card.okhttp/form-multipart-upload.desc": {
+    "message": "FormBody、MultipartBody、上传进度回调"
+  },
+  "homepage.card.okhttp/file-download.title": {
+    "message": "文件下载"
+  },
+  "homepage.card.okhttp/file-download.desc": {
+    "message": "ResponseBody.byteStream、Range 断点续传、写入磁盘"
+  },
+  "homepage.card.okhttp/redirects.title": {
+    "message": "重定向"
+  },
+  "homepage.card.okhttp/redirects.desc": {
+    "message": "followRedirects / followSslRedirects、自定义重定向策略"
+  },
+  "homepage.card.okhttp/websocket.title": {
+    "message": "WebSocket"
+  },
+  "homepage.card.okhttp/websocket.desc": {
+    "message": "newWebSocket、WebSocketListener、ping/pong 心跳与重连"
+  },
+  "homepage.card.okhttp/sse.title": {
+    "message": "SSE 流式响应"
+  },
+  "homepage.card.okhttp/sse.desc": {
+    "message": "okhttp-sse EventSource、服务端推送与断线恢复"
+  },
+  "homepage.card.okhttp/response-body-close.title": {
+    "message": "响应体必须关闭"
+  },
+  "homepage.card.okhttp/response-body-close.desc": {
+    "message": "use / close 释放连接，否则连接池耗尽"
+  },
+  "homepage.card.okhttp/exception-types.title": {
+    "message": "异常体系"
+  },
+  "homepage.card.okhttp/exception-types.desc": {
+    "message": "UnknownHostException、ConnectException、SocketTimeoutException"
+  },
+  "homepage.card.okhttp/event-listener.title": {
+    "message": "EventListener 监控"
+  },
+  "homepage.card.okhttp/event-listener.desc": {
+    "message": "采集 DNS / TCP / TLS / 首包耗时，用于网络质量分析"
+  },
+  "homepage.card.okhttp/dispatcher.title": {
+    "message": "Dispatcher 并发控制"
+  },
+  "homepage.card.okhttp/dispatcher.desc": {
+    "message": "maxRequests、maxRequestsPerHost 与请求排队"
+  },
+  "homepage.card.okhttp/mockwebserver.title": {
+    "message": "MockWebServer 测试"
+  },
+  "homepage.card.okhttp/mockwebserver.desc": {
+    "message": "本地模拟响应、超时、错误码，覆盖网络分支"
+  },
+  "homepage.card.okhttp/retrofit.title": {
+    "message": "Retrofit 集成"
+  },
+  "homepage.card.okhttp/retrofit.desc": {
+    "message": "Converter / CallAdapter、suspend 接口、动态代理原理"
+  },
+  "homepage.card.okhttp/serialization.title": {
+    "message": "序列化方案"
+  },
+  "homepage.card.okhttp/serialization.desc": {
+    "message": "Moshi、Gson、kotlinx.serialization 的 Converter 对接"
+  },
+  "homepage.card.okhttp/cleartext-security.title": {
+    "message": "明文流量与安全配置"
+  },
+  "homepage.card.okhttp/cleartext-security.desc": {
+    "message": "networkSecurityConfig、cleartextTrafficPermitted"
+  },
+  "homepage.card.okhttp/image-pipeline.title": {
+    "message": "图片加载链路"
+  },
+  "homepage.card.okhttp/image-pipeline.desc": {
+    "message": "Coil / Glide 底层复用 OkHttp 客户端与缓存"
+  },
+  "homepage.card.okhttp/weak-network-retry.title": {
+    "message": "弱网与重试策略"
+  },
+  "homepage.card.okhttp/weak-network-retry.desc": {
+    "message": "超时分层、指数退避、幂等性保证"
+  },
+  "homepage.card.okhttp/okhttp5-migration.title": {
+    "message": "OkHttp 4 → 5 迁移"
+  },
+  "homepage.card.okhttp/okhttp5-migration.desc": {
+    "message": "Kotlin 化 API、包结构变化与兼容性注意点"
+  },
+  "homepage.section.okhttp.title": {
+    "message": "OkHttp 网络层"
+  },
+  "homepage.section.okhttp.subtitle": {
+    "message": "请求模型、拦截器、缓存、安全、调试与集成"
+  },
+  "homepage.section.count": {
+    "message": "{count} 项"
+  }
+}

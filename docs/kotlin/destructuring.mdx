@@ -1,147 +1,147 @@
 ---
-title: "解构声明：componentN、Pair / Triple 与 lambda 参数解构"
+title: "Destructuring Declarations: componentN, Pair / Triple, and Lambda Parameter Destructuring"
 sidebar_position: 37
-sidebar_label: "解构声明"
-description: "讲清解构背后的 componentN 约定、data class 自动生成的规则、下划线占位符，以及 lambda 与 for 循环中的解构写法与顺序陷阱。"
+sidebar_label: "Destructuring Declarations"
+description: "Explains the componentN convention behind destructuring, the automatic generation rules for data classes, underscore placeholders, and destructuring syntax and ordering pitfalls in lambdas and for loops."
 ---
 
-# 解构声明
+# Destructuring Declarations
 
-> 首页条目：**解构声明 —— componentN、Pair / Triple、lambda 参数解构**
+> Home entry: **Destructuring Declarations — componentN, Pair / Triple, lambda parameter destructuring**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. 解构只是**语法糖**：`val (a, b) = x` 会被编译成 `val a = x.component1(); val b = x.component2()`，所以只要类型提供了带 `operator` 的 `componentN`，就能被解构。
-2. `data class` 会按**主构造器参数的声明顺序**自动生成 `component1()`…`componentN()`，这意味着往列表里插入一个字段，后面所有位置的语义都会跟着往后挪。
-3. lambda 参数解构（如 `map.forEach { (k, v) -> }`）依赖同一套约定；`Map.Entry` 的 `component1` / `component2` 是标准库提供的扩展函数，不是成员。
+1. Destructuring is just **syntactic sugar**: `val (a, b) = x` compiles to `val a = x.component1(); val b = x.component2()`, so any type that provides `componentN` functions marked with `operator` can be destructured.
+2. A `data class` automatically generates `component1()`…`componentN()` **in the declaration order of primary constructor parameters**, which means inserting a field into the list shifts the meaning of every position after it.
+3. Lambda parameter destructuring (such as `map.forEach { (k, v) -> }`) relies on the same convention; `Map.Entry`'s `component1` / `component2` are extension functions provided by the standard library, not members.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 1. 编译器实际生成的代码
+### 1. What the Compiler Actually Generates
 
 ```kotlin
 val (name, age) = Person("Tom", 18)
 ```
 
-等价于：
+is equivalent to:
 
 ```kotlin
 val name = person.component1()
 val age = person.component2()
 ```
 
-注意两点：`componentN` 必须带 `operator` 修饰符；如果只解构前两个，`component3` 不存在也没关系——编译器只解析你用到的编号。反过来，写了 `val (a, b, c) = pair` 就会报 `Unresolved reference: component3`。
+Two things to note: `componentN` must have the `operator` modifier; if you only destructure the first two, it does not matter that `component3` does not exist — the compiler only resolves the indices you use. Conversely, writing `val (a, b, c) = pair` produces `Unresolved reference: component3`.
 
-### 2. 各种类型能解构几项
+### 2. How Many Items Each Type Can Destructure
 
-| 类型 | 可解构项数 | componentN 来源 | 说明 |
+| Type | Destructurable items | Source of componentN | Notes |
 | --- | --- | --- | --- |
-| `data class` | 等于主构造器参数个数 | 编译器自动生成 | 只包含主构造器里的 `val` / `var` 参数，类体属性不参与 |
-| 普通 `class` | 取决于你手写的个数 | 需自行 `operator fun componentN()` | 手写才能解构，常用于包装类 |
-| `Pair` | 2 | 成员函数 | `component1` = first，`component2` = second |
-| `Triple` | 3 | 成员函数 | 依次是 first / second / third |
-| `Map.Entry` | 2 | 标准库扩展函数 | `key` → `component1`，`value` → `component2` |
-| `List` / `Array` | 5 | 标准库扩展函数 | `kotlin.collections` 只提供到 `component5` |
-| 自定义类型 | 任意 | 可写扩展函数 | 扩展函数加 `operator` 即可 |
+| `data class` | Equal to the number of primary constructor parameters | Generated automatically by the compiler | Only includes `val` / `var` parameters in the primary constructor; class-body properties are excluded |
+| Plain `class` | Depends on how many you hand-write | You must write `operator fun componentN()` yourself | Hand-written support is required, commonly used for wrapper classes |
+| `Pair` | 2 | Member functions | `component1` = first, `component2` = second |
+| `Triple` | 3 | Member functions | first / second / third in order |
+| `Map.Entry` | 2 | Standard library extension functions | `key` → `component1`, `value` → `component2` |
+| `List` / `Array` | 5 | Standard library extension functions | `kotlin.collections` only provides up to `component5` |
+| Custom types | Arbitrary | Extension functions allowed | Just add `operator` to the extension functions |
 
-`List` 只能解构到 5 项是一个容易踩的边界：`val (a, b, c, d, e, f) = listOf(1,2,3,4,5,6)` 会编译失败。
+That `List` can only destructure 5 items is an easy edge case to hit: `val (a, b, c, d, e, f) = listOf(1,2,3,4,5,6)` fails to compile.
 
-### 3. 下划线占位符
+### 3. Underscore Placeholders
 
-不需要的位可以用 `_` 跳过：`val (_, age) = person`。它避免了"为了拿到第二个值而给第一个值随便起名"的噪音。在 lambda 解构中同样可用：`map.forEach { (_, v) -> println(v) }`。
+Unneeded positions can be skipped with `_`: `val (_, age) = person`. This avoids the noise of "inventing a name for the first value just to get the second one". The same works in lambda destructuring: `map.forEach { (_, v) -> println(v) }`.
 
-### 4. lambda 解构的前提
+### 4. Prerequisites for Lambda Destructuring
 
-`{ (a, b) -> }` 这种写法要求参数类型有对应的 `componentN`。如果 lambda 只有一个参数且它是 `Pair`，可以直接写成 `map.map { (k, v) -> ... }`；如果 `map` 的 value 也是 `Pair`，就写成嵌套的 `(k, (x, y))`，编译器会逐层调用 `componentN`。
+The syntax `{ (a, b) -> }` requires the parameter type to have matching `componentN` functions. If the lambda has a single parameter and it is a `Pair`, you can write `map.map { (k, v) -> ... }` directly; if the value of `map` is also a `Pair`, write nested `(k, (x, y))`, and the compiler will call `componentN` layer by layer.
 
-## 三、执行流程图
+## 3. Execution Flowchart
 
 ```mermaid
 flowchart TD
-    A["源码: val a, b = obj"] --> B{"obj 的类型有 component1 吗"}
-    B -- "没有" --> C["编译错误: Unresolved reference component1"]
-    B -- "有" --> D{"component1 带 operator 修饰吗"}
-    D -- "没有" --> E["编译错误: 不能用于解构"]
-    D -- "有" --> F["生成 val a = obj.component1"]
-    F --> G{"还需要第二项吗"}
-    G -- "需要" --> H["生成 val b = obj.component2"]
-    G -- "不需要" --> I["只解构一项，后续忽略"]
-    H --> J["变量按声明顺序绑定，与名字无关"]
+    A["Source: val a, b = obj"] --> B{"Does obj's type have component1"}
+    B -- "No" --> C["Compile error: Unresolved reference component1"]
+    B -- "Yes" --> D{"Is component1 marked with operator"}
+    D -- "No" --> E["Compile error: cannot be used for destructuring"]
+    D -- "Yes" --> F["Generate val a = obj.component1"]
+    F --> G{"Is a second item needed"}
+    G -- "Yes" --> H["Generate val b = obj.component2"]
+    G -- "No" --> I["Destructure only one item, ignore the rest"]
+    H --> J["Variables bind in declaration order, independent of names"]
     I --> J
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-### 反例 1：用位置解构代替具名访问，顺序一改就出错
+### Counterexample 1: Using Positional Destructuring Instead of Named Access; Reordering Breaks It
 
 ```kotlin
 data class User(val id: Long, val name: String, val email: String)
 
-// 反例：只关心 email，却解构出三个变量，前两个毫无意义且容易看错位置
+// Counterexample: only email matters, yet three variables are destructured; the first two are meaningless and easy to misread
 fun sendMail(user: User) {
     val (a, b, c) = user
-    send(c)   // c 到底是 email 还是别的？改动字段顺序就会静默出错
+    send(c)   // Is c really email or something else? Reordering fields breaks it silently
 }
 ```
 
-### 反例 2：对普通类直接解构
+### Counterexample 2: Destructuring a Plain Class Directly
 
 ```kotlin
-// 反例：普通类没有 componentN，下面这行编译不过
+// Counterexample: a plain class has no componentN, so the following line does not compile
 class Point(val x: Int, val y: Int)
-// val (x, y) = Point(1, 2)   // 编译错误
+// val (x, y) = Point(1, 2)   // Compile error
 ```
 
-### 正例 1：用下划线跳过不需要的位
+### Good Example 1: Skip Unneeded Positions with Underscores
 
 ```kotlin
 data class User(val id: Long, val name: String, val email: String)
 
 fun sendMail(user: User) {
-    // 明确表达"只要 email"，其余位置用下划线丢弃
+    // Explicitly expresses "only email matters"; discard the other positions with underscores
     val (_, _, email) = user
     send(email)
 }
 ```
 
-更推荐的写法是直接具名访问 `user.email`——**解构只在"确实同时需要多个值"时才有可读性收益**。
+The more recommended style is direct named access `user.email` — **destructuring only pays off in readability when you genuinely need several values at once**.
 
-### 正例 2：函数返回多个值时用 Pair / Triple 并解构
+### Good Example 2: Return Multiple Values with Pair / Triple and Destructure
 
 ```kotlin
-// 返回两个相关结果，解构后语义清晰
+// Returning two related results; destructuring makes the semantics clear
 fun parseRange(raw: String): Pair<Int, Int> {
     val parts = raw.split("-")
     return parts[0].toInt() to parts[1].toInt()
 }
 
 val (start, end) = parseRange("10-20")
-println("$start 到 $end")
+println("$start to $end")
 ```
 
-超过 3 个返回值时建议定义一个 `data class`，而不是用嵌套 `Pair`——嵌套解构 `((a, b), c)` 的可读性会迅速恶化。
+When more than 3 values are returned, define a `data class` instead of using nested `Pair`s — nested destructuring like `((a, b), c)` quickly hurts readability.
 
-### 正例 3：遍历 Map 时解构
+### Good Example 3: Destructuring While Iterating a Map
 
 ```kotlin
 val scores = mapOf("Tom" to 90, "Amy" to 85)
 
-// Map.Entry 提供 component1 = key、component2 = value 的扩展
+// Map.Entry provides component1 = key and component2 = value as extensions
 for ((name, score) in scores) {
     println("$name => $score")
 }
 
-// lambda 参数解构，配合下划线忽略 value
+// Lambda parameter destructuring, using an underscore to ignore the value
 scores.forEach { (name, _) -> println(name) }
 ```
 
-### 正例 4：给普通类补 componentN 支持解构
+### Good Example 4: Add componentN to a Plain Class to Support Destructuring
 
 ```kotlin
 class Version(private val raw: String) {
     private val parts = raw.split(".")
 
-    // 手写 componentN 即可解构，不要求 data class
+    // Hand-written componentN enables destructuring without requiring a data class
     operator fun component1(): Int = parts.getOrNull(0)?.toIntOrNull() ?: 0
     operator fun component2(): Int = parts.getOrNull(1)?.toIntOrNull() ?: 0
 }
@@ -149,10 +149,10 @@ class Version(private val raw: String) {
 val (major, minor) = Version("2.6.1")   // major = 2, minor = 6
 ```
 
-### 正例 5：lambda 里嵌套解构
+### Good Example 5: Nested Destructuring in a Lambda
 
 ```kotlin
-// value 本身是 Pair，用嵌套解构一次取出三层信息
+// The value is itself a Pair; nested destructuring extracts three levels of information at once
 val data = mapOf("A" to (1 to "x"))
 data.forEach { (key, pair) ->
     val (num, label) = pair
@@ -160,24 +160,24 @@ data.forEach { (key, pair) ->
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| 解构按变量名匹配字段 | 完全按 `componentN` 的编号顺序绑定，变量名只是接收者，改名不影响取值 |
-| `data class` 类体里的属性也能解构 | 只有主构造器声明的参数才生成 `componentN` |
-| `List` 可以无限解构 | 标准库只为 `List` / `Array` 提供 `component1`…`component5` |
-| 解构声明只能用 `val` | `var (a, b) = pair` 同样合法，Kotlin 1.1 起支持 |
-| lambda 解构需要显式类型 | 只要类型有 `componentN` 就能解构；`Map.forEach` 里的 `(k, v)` 就是标准库扩展在起作用 |
-| 解构能提升可读性，越多越好 | 一口气解构 5 个位置参数，可读性反而低于具名访问；超过 3 个值应定义 `data class` |
+| Destructuring matches fields by variable name | Binding is entirely by the numeric order of `componentN`; variable names are just receivers, and renaming does not affect the value |
+| Properties in the class body of a `data class` can also be destructured | Only parameters declared in the primary constructor generate `componentN` |
+| `List` can be destructured without limit | The standard library only provides `component1`…`component5` for `List` / `Array` |
+| Destructuring declarations can only use `val` | `var (a, b) = pair` is also legal, supported since Kotlin 1.1 |
+| Lambda destructuring requires explicit types | Any type with `componentN` can be destructured; `(k, v)` in `Map.forEach` works through standard library extensions |
+| Destructuring improves readability the more you use it | Destructuring 5 positional parameters at once is less readable than named access; define a `data class` when more than 3 values are involved |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能写出 `val (a, b) = x` 展开后的两行等价代码，并说明 `operator` 的必要性。
-- [ ] 能说出 `data class` 生成 `componentN` 的范围，以及普通类如何支持解构。
-- [ ] 知道 `List` 最多能解构几项，以及超过时会报什么错。
-- [ ] 能判断一个场景该用解构还是具名访问，并说出理由。
+- [ ] Can write the two equivalent lines that `val (a, b) = x` expands into and explain why `operator` is necessary.
+- [ ] Can state the scope within which a `data class` generates `componentN`, and how a plain class can support destructuring.
+- [ ] Know the maximum number of items a `List` can destructure, and what error occurs when exceeded.
+- [ ] Can judge whether a scenario should use destructuring or named access, and explain why.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

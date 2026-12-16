@@ -1,0 +1,152 @@
+---
+title: "常用 Modifier：八个高频修饰符的语义与边界"
+sidebar_position: 16
+sidebar_label: "常用 Modifier"
+description: "逐个讲清 padding、size、fillMaxWidth、weight、offset、clip、background、border 的作用阶段、参数含义与常见误用。"
+---
+
+# 常用 Modifier
+
+> 首页条目：**常用 Modifier —— padding、size、fillMaxWidth、weight、offset、clip、background、border**
+
+## 一、核心结论
+
+1. 这八个里只有 `offset` 和 `weight` 有特殊语义：`offset` **不改变测量尺寸**、只移动摆放位置（相邻兄弟节点不会让位）；`weight` 只能在 `RowScope` / `ColumnScope` 内使用，按**剩余空间**分配。
+2. `size` 家族有四个变体：`size`、`width` / `height`、`sizeIn` / `sizeIn(minWidth, maxWidth, ...)`、`requiredSize`。前三者受父级约束限制，`requiredSize` 会**无视父级约束**强制生效，容易引发子节点溢出父容器。
+3. `clip` 与 `background` / `border` 是绘制阶段的事，顺序决定谁被谁盖住；圆角场景中必须先 `clip` 再 `background` 才能让背景真正被裁成圆角。
+
+## 二、原理拆解
+
+`Modifier` 家族按作用阶段可以分成三组，理解分组比记 API 更有效：
+
+| 分组 | API | 作用阶段 | 是否改变测量尺寸 | 关键参数 |
+| --- | --- | --- | --- | --- |
+| 尺寸约束 | `size` / `sizeIn` / `requiredSize` / `fillMaxWidth` / `fillMaxSize` | 布局 | 是 | `size: Dp`、`fraction: Float`、`minWidth` / `maxWidth` |
+| 空间分配 | `weight(weight: Float, fill: Boolean = true)` | 布局 | 是（占用剩余空间） | `fill = false` 时不自扩张，只占内容宽 |
+| 位置偏移 | `offset(x: Dp, y: Dp)`、`offset { IntOffset }` | 布局（摆放） | 否 | 摆放后平移，可能超出父容器边界 |
+| 绘制装饰 | `background(color, shape)`、`border(width, color, shape)`、`clip(shape)` | 绘制 | 否 | 默认 `shape = RectangleShape` |
+
+### size 家族的区别
+
+| 写法 | 行为 | 适用场景 |
+| --- | --- | --- |
+| `Modifier.size(48.dp)` | 同时固定宽高，受父级 `maxConstraints` 约束 | 图标、头像 |
+| `Modifier.sizeIn(minWidth = 48.dp, maxWidth = 120.dp)` | 只在区间内限制 | 自适应按钮 |
+| `Modifier.fillMaxWidth(0.5f)` | 占父级最大宽度的 50% | 分割线、半宽卡片 |
+| `Modifier.requiredSize(300.dp)` | 忽略父级约束，可能溢出 | 极少使用，慎用 |
+| `Modifier.wrapContentSize()` | 在父级给的尺寸内让内容靠某个方向对齐 | 与 `fillMaxSize` 配合做居中 |
+
+### weight 的本质
+
+`weight` 不是"按比例分宽度"，而是"**先减掉所有固定尺寸子节点占用的空间，再把剩余空间按权重分**"。所以同一行里既有固定宽度又有 `weight` 时，固定宽度的那部分会先被扣掉：
+
+| 子节点 | 写法 | 实际宽度（父宽 360dp） |
+| --- | --- | --- |
+| 头像 | `Modifier.size(40.dp)` | 40 |
+| 标题 | `Modifier.weight(1f)` | 剩余 320dp 全部 |
+| 图标 | `Modifier.size(24.dp)` | 24 |
+
+如果某个 `weight` 子节点的内容比分配到的空间还宽，它会溢出——`weight` 给的约束是 `minWidth = maxWidth = 分配值`，`Text` 默认不换行，就会画出边界。此时需要给 `Text` 加 `overflow = TextOverflow.Ellipsis` 或 `maxLines = 1`。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["Row 测量开始<br/>父级给出最大宽度 360"] --> B["先测量所有无 weight 的子节点"]
+    B --> C["累加固定尺寸 40 加 24 等于 64"]
+    C --> D["剩余空间 360 减 64 等于 296"]
+    D --> E["按 weight 分配剩余空间"]
+    E --> F["给带 weight 的子节点传固定约束<br/>minWidth 等于 maxWidth 等于分配值"]
+    F --> G["子节点内部再走自己的 size 与 padding 链"]
+    G --> H["摆放：offset 在此阶段平移<br/>不参与测量，不影响兄弟位置"]
+    H --> I["绘制：clip 裁剪后 background 与 border 依次落笔"]
+```
+
+注意测量与绘制的分工：`offset` 只影响第 H 步，所以它会与兄弟节点重叠；`clip` 只影响第 I 步，所以它裁剪不了比自己更外层的 `background`。
+
+## 四、代码：从问题写法到正确写法
+
+先看一个把 `weight` 用错的写法：外层 `Row` 里同时写了 `fillMaxWidth` 和固定宽度，`Text` 没有限制行数，长文本把右侧图标顶出屏幕。
+
+```kotlin
+// 反例：weight 分配的空间装不下文字，超出部分被画出边界
+@Composable
+fun BadRow(title: String) {
+    Row(modifier = Modifier.fillMaxWidth()) {
+        Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(40.dp))
+        Text(
+            text = title,
+            modifier = Modifier.weight(1f)   // 约束固定，但 Text 默认不换行也不省略
+        )
+        Icon(Icons.Default.MoreVert, contentDescription = null, modifier = Modifier.size(24.dp))
+    }
+}
+```
+
+正确写法是给 `weight` 内的文本补上 `maxLines` 与 `overflow`，让内容主动适配分配到的空间。
+
+```kotlin
+// 正例一：weight 内的文本主动省略，布局不会被内容撑破
+@Composable
+fun GoodRow(title: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(40.dp))
+        Text(
+            text = title,
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 12.dp),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Icon(Icons.Default.MoreVert, contentDescription = null, modifier = Modifier.size(24.dp))
+    }
+}
+```
+
+第二个正例把这八个 Modifier 用在一个卡片上，注意 `clip` 必须在 `background` 与 `border` 之前。
+
+```kotlin
+// 正例二：卡片式组合，clip 在前才能裁出圆角背景与描边
+@Composable
+fun GoodCard() {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(16.dp)
+            .clip(RoundedCornerShape(16.dp))          // 先裁剪
+            .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(16.dp))
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp))
+            .padding(16.dp)                            // 再内缩，背景仍铺满
+    ) {
+        Text(text = "圆角卡片", modifier = Modifier.offset(y = 2.dp))  // 微调不影响尺寸
+    }
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| `offset` 会把兄弟节点挤开 | 它只在摆放阶段平移，不参与测量，兄弟位置不变，可能重叠 |
+| `weight` 是相对父容器的百分比 | 是相对**扣掉固定尺寸后的剩余空间**，且只在 `RowScope` / `ColumnScope` 内可用 |
+| `background` 自带圆角 | 必须传 `shape` 参数，且要让 `clip` 位于其前面才能真正裁剪子内容 |
+| `requiredSize` 比 `size` 更"稳" | 它无视父级约束，会溢出不报错，只在确实需要覆盖约束时使用 |
+| `fillMaxWidth()` 与 `weight(1f)` 可以互换 | 在 `Row` 里 `fillMaxWidth` 会让第一个子节点就吃掉全部宽度 |
+| `border` 会占据布局空间 | 它属于绘制内容，不改变测量尺寸 |
+
+## 六、自测清单
+
+- [ ] 能说清 `size`、`sizeIn`、`requiredSize`、`fillMaxWidth` 四者的约束差异与适用场景。
+- [ ] 能解释 `weight` 的分配顺序，并说明为什么固定宽度子节点会影响结果。
+- [ ] 知道 `offset` 不改变测量尺寸，能举出它与 `padding` 语义不同的实例。
+- [ ] 能写出正确顺序的 `clip` + `background` + `border` 圆角卡片。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

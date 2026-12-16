@@ -1,71 +1,71 @@
 ---
-title: "自定义 Layout：用 Layout 与 MeasurePolicy 掌控测量与摆放"
+title: "Custom Layout: Mastering Measurement and Placement with Layout and MeasurePolicy"
 sidebar_position: 44
-sidebar_label: "自定义 Layout"
-description: "自定义 Layout 通过 MeasurePolicy 拿到子项测量权，SubcomposeLayout 则允许在测量阶段按需组合子内容，代价是失去跳过与缓存。"
+sidebar_label: "Custom Layout"
+description: "Custom Layout gains control over measuring children via MeasurePolicy, while SubcomposeLayout allows composing child content on demand during measurement, at the cost of losing skipping and caching."
 ---
 
-# 自定义 Layout
+# Custom Layout
 
-> 首页条目：**自定义 Layout —— Layout 加 MeasurePolicy 自己量自己摆，SubcomposeLayout 按需组合但更贵**
+> Home entry: **Custom Layout — Layout plus MeasurePolicy to measure and place yourself; SubcomposeLayout composes on demand but costs more**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. `Layout(content = {...}) { measurables, constraints -> ... }` 的尾随 lambda 就是 `MeasurePolicy`，它同时承担"测量子项"与"摆放子项"两件事：先 `measure(constraints)` 拿到 `Placeable`，再用 `layout(w, h) { ... }` 里的 `placeRelative(x, y)` 摆放。
-2. 测量阶段**不能**读写会影响组合的状态。测量是布局单趟流程，在其中触发重组会导致同一帧内二次测量，官方对这类写法不做保证（`SubcomposeLayout` 是唯一被允许在测量期组合的入口）。
-3. 能用 `Modifier.layout` 解决的单子项重排，不要写整棵 `Layout`；能用普通 `Layout` 解决的，不要用 `SubcomposeLayout`。后者的子内容在测量阶段才组合，无法享受跳过，也拿不到稳定的组合缓存。
+1. The trailing lambda of `Layout(content = {...}) { measurables, constraints -> ... }` is the `MeasurePolicy`, and it handles both "measuring children" and "placing children": first call `measure(constraints)` to obtain a `Placeable`, then use `placeRelative(x, y)` inside `layout(w, h) { ... }` to place it.
+2. During measurement you **cannot** read or write state that affects composition. Measurement is a single-pass layout flow; triggering recomposition inside it causes a second measurement in the same frame, and the official documentation makes no guarantees for such code (`SubcomposeLayout` is the only entry point permitted to compose during measurement).
+3. If `Modifier.layout` can solve a single-child rearrangement, do not write a whole `Layout`; if a plain `Layout` can solve it, do not use `SubcomposeLayout`. The latter's child content is only composed during measurement, so it cannot benefit from skipping or obtain a stable composition cache.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 三个阶段各自能做什么
+### 2.1 What each of the three phases can do
 
-| 阶段 | 入口 | 可读状态 | 可写布局 | 典型用途 |
+| Phase | Entry | Can read state | Can write layout | Typical use |
 | --- | --- | --- | --- | --- |
-| 组合 | `@Composable` 函数体 | 可读，读取即订阅 | 否 | 决定有哪些节点 |
-| 测量 | `MeasurePolicy.measure` | 只读快照，触发重组是错误用法 | 产出 `MeasureResult` | 分配尺寸、决定换行 |
-| 绘制 | `drawBehind`、`Canvas` | 可读快照，通过 `draw` lambda 延迟读 | 否 | 画装饰、阴影、分隔线 |
+| Composition | `@Composable` function body | Yes, reading subscribes | No | Decide which nodes exist |
+| Measurement | `MeasurePolicy.measure` | Read-only snapshot; triggering recomposition is incorrect | Produces `MeasureResult` | Allocate sizes, decide line breaks |
+| Draw | `drawBehind`, `Canvas` | Can read snapshot, deferred through the `draw` lambda | No | Draw decorations, shadows, dividers |
 
-`MeasureScope` 上可用的关键 API：`constraints`（父给的约束）、`measurables`（待量子项）、`layout(width, height, alignmentLines) { ... }`。摆放作用域 `Placeable.PlacementScope` 提供 `place(x, y)`、`placeRelative(x, y)`（RTL 自动镜像）、`placeWithLayer`（带图层与 `graphicsLayer` 参数）。
+Key APIs available on `MeasureScope`: `constraints` (constraints from the parent), `measurables` (children to be measured), and `layout(width, height, alignmentLines) { ... }`. The placement scope `Placeable.PlacementScope` provides `place(x, y)`, `placeRelative(x, y)` (automatic RTL mirroring), and `placeWithLayer` (with layer and `graphicsLayer` parameters).
 
-### 2.2 四种"自定义排布"手段的选择
+### 2.2 Choosing among four "custom arrangement" techniques
 
-| 手段 | 子项数量 | 是否在测量期组合 | 适用场景 | 代价 |
+| Technique | Number of children | Composes during measurement | Use case | Cost |
 | --- | --- | --- | --- | --- |
-| `Modifier.layout { measurable, constraints -> }` | 单个 | 否 | 给单个子项加内边距、偏移、尺寸修正 | 最低 |
-| `Layout` + `MeasurePolicy` | 任意 | 否 | 流式布局、等分、叠层、自定义间距 | 低 |
-| `SubcomposeLayout` | 任意 | 是 | 子项内容依赖测量结果（如按可用宽度决定放几列） | 高，丢失跳过 |
-| `BoxWithConstraints` | 任意 | 是 | 只是想读最大宽高做分支 | 中，内部即 `SubcomposeLayout` |
+| `Modifier.layout { measurable, constraints -> }` | Single | No | Add padding, offset, or size adjustment to a single child | Lowest |
+| `Layout` + `MeasurePolicy` | Any | No | Flow layouts, equal splits, stacking, custom spacing | Low |
+| `SubcomposeLayout` | Any | Yes | Child content depends on measurement results (e.g. how many columns fit the available width) | High; loses skipping |
+| `BoxWithConstraints` | Any | Yes | Just wants max width/height for branching | Medium; internally a `SubcomposeLayout` |
 
-### 2.3 为什么测量期组合代价高
+### 2.3 Why composing during measurement is expensive
 
-正常流程中，组合阶段产出可测量的节点树并缓存，测量只是遍历这棵缓存树。`SubcomposeLayout` 把组合推迟到测量内部，意味着：子内容每次测量都要重新走一遍组合与差分，无法复用上一次的跳过结果；且一旦子项尺寸反馈影响了布局高度，就可能在同一帧内多次执行测量，形成"组合—测量"抖动。`LazyColumn` 之所以值得承担这个代价，是因为它必须只为可见项组合。
+In the normal flow, the composition phase produces a measurable node tree and caches it; measurement only traverses that cached tree. `SubcomposeLayout` defers composition into measurement, which means child content must go through composition and diffing again on every measurement, unable to reuse the previous skip result; and once child size feedback affects layout height, measurement may run multiple times in the same frame, creating "composition–measurement" jitter. `LazyColumn` is worth this cost because it must compose only visible items.
 
-### 2.4 必须遵守的两条硬约束
+### 2.4 Two hard constraints you must obey
 
-一是**尺寸必须落在 `constraints` 内**，用 `constraints.constrainWidth(w)` / `constrainHeight(h)` 收口；二是**子项必须全部 measure 或明确放弃**，对不参与布局的 `Measurable` 不要调用 `measure`，避免无谓开销。
+First, **sizes must fall within `constraints`**, clamped with `constraints.constrainWidth(w)` / `constrainHeight(h)`; second, **every child must be measured or explicitly given up** — do not call `measure` on a `Measurable` that does not participate in layout, to avoid unnecessary overhead.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["父级传入 Constraints"] --> B["MeasurePolicy.measure 被调用"]
-    B --> C{"是 SubcomposeLayout 吗"}
-    C -- "否" --> D["直接遍历 measurables 逐个 measure"]
-    C -- "是" --> E["调用 subcompose 在测量期组合子内容"]
-    E --> F["得到 Measurable 列表后再 measure"]
-    D --> G["根据子项尺寸计算自身宽高"]
+    A["Parent passes Constraints"] --> B["MeasurePolicy.measure is called"]
+    B --> C{"Is it SubcomposeLayout?"}
+    C -- "No" --> D["Iterate measurables and measure each one directly"]
+    C -- "Yes" --> E["Call subcompose to compose child content during measurement"]
+    E --> F["Get the Measurable list, then measure"]
+    D --> G["Compute own width and height from child sizes"]
     F --> G
-    G --> H["用 constraints.constrain 收敛尺寸"]
-    H --> I["layout 分配尺寸，执行 place 摆放"]
-    I --> J["绘制阶段按最终坐标渲染"]
+    G --> H["Clamp sizes with constraints.constrain"]
+    H --> I["layout allocates size, then place positions children"]
+    I --> J["Draw phase renders at final coordinates"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-下面的反例用 `onGloballyPositioned` 回读尺寸再反向调整，触发同帧二次布局，既慢又不稳。
+The counterexample below reads back size through `onGloballyPositioned` and adjusts in reverse, triggering a second layout in the same frame — slow and unstable.
 
 ```kotlin
-// 反例：测量期靠回调回读尺寸，再写回状态，造成二次测量与抖动
+// Counterexample: reading size back via callback during measurement, then writing state, causing double measurement and jitter
 @Composable
 fun BadTagCloud(tags: List<String>) {
     var containerWidth by remember { mutableStateOf(0) }
@@ -73,17 +73,17 @@ fun BadTagCloud(tags: List<String>) {
     FlowRow(
         modifier = Modifier
             .fillMaxWidth()
-            .onGloballyPositioned { containerWidth = it.size.width }, // 尺寸变了就写状态
+            .onGloballyPositioned { containerWidth = it.size.width }, // Write state whenever size changes
     ) {
-        tags.forEach { TagChip(text = it, maxWidth = containerWidth / 3) } // 又依赖它
+        tags.forEach { TagChip(text = it, maxWidth = containerWidth / 3) } // Which depends on it again
     }
 }
 ```
 
-正例一：用 `Layout` + `MeasurePolicy` 实现定宽换行的标签流，一次测量完成。
+Correct example 1 uses `Layout` + `MeasurePolicy` to implement a fixed-width wrapping tag flow in a single measurement pass.
 
 ```kotlin
-// 正例 1：自己量自己摆，横向放不下就换行
+// Correct example 1: measure and place yourself; wrap to a new line when horizontal space runs out
 @Composable
 fun TagFlow(
     modifier: Modifier = Modifier,
@@ -96,14 +96,14 @@ fun TagFlow(
         val vGap = verticalGap.roundToPx()
         val maxWidth = constraints.maxWidth
 
-        // 按行分组：每行记录子项与行内 x 偏移，并单独记行高
+        // Group by row: each row records children with their x offsets, and row height is tracked separately
         val rows = mutableListOf<MutableList<Pair<Placeable, Int>>>()
         val rowHeights = mutableListOf<Int>()
         var rowWidth = 0
 
         measurables.forEach { measurable ->
             val placeable = measurable.measure(Constraints(maxWidth = maxWidth))
-            // 当前行放不下就收行，另起一行
+            // Close the current row and start a new one if it does not fit
             if (rowWidth > 0 && rowWidth + hGap + placeable.width > maxWidth) rowWidth = 0
             if (rowWidth == 0) {
                 rows += mutableListOf<Pair<Placeable, Int>>()
@@ -116,7 +116,7 @@ fun TagFlow(
 
         val totalHeight = rowHeights.sum() + vGap * (rows.size - 1).coerceAtLeast(0)
 
-        // 自身尺寸必须收敛到父级约束内
+        // Own size must be clamped within the parent constraints
         layout(
             width = constraints.constrainWidth(maxWidth),
             height = constraints.constrainHeight(totalHeight),
@@ -131,10 +131,10 @@ fun TagFlow(
 }
 ```
 
-正例二：只给单个子项做尺寸修正时，用 `Modifier.layout` 就够，不必引入整棵 `Layout`。
+Correct example 2 shows that for size adjustment of a single child, `Modifier.layout` is enough; there is no need to introduce a whole `Layout`.
 
 ```kotlin
-// 正例 2：单子项 wrap —— 宽度按比例收窄，同时上报真实尺寸
+// Correct example 2: single-child wrap — narrow the width proportionally while reporting the real size
 fun Modifier.narrowTo(percent: Float) = layout { measurable, constraints ->
     val target = (constraints.maxWidth * percent).toInt()
     val placeable = measurable.measure(
@@ -146,10 +146,10 @@ fun Modifier.narrowTo(percent: Float) = layout { measurable, constraints ->
 }
 ```
 
-正例三：子内容必须依赖测量结果时才用 `SubcomposeLayout`，并显式接收 `@OptIn(ExperimentalSubcomposeLayoutApi::class)` 之外的稳定 API。
+Correct example 3 uses `SubcomposeLayout` only when child content must depend on measurement results, and sticks to stable APIs that do not require `@OptIn(ExperimentalSubcomposeLayoutApi::class)`.
 
 ```kotlin
-// 正例 3：列数由可用宽度决定 —— 这类需求只能靠测量期组合
+// Correct example 3: column count determined by available width — this kind of requirement can only use measurement-time composition
 @Composable
 fun AdaptiveGrid(
     modifier: Modifier = Modifier,
@@ -161,7 +161,7 @@ fun AdaptiveGrid(
         val columns = (constraints.maxWidth / minPx).coerceAtLeast(1)
         val itemWidth = constraints.maxWidth / columns
 
-        // slotId 决定子内容缓存键，同一 id 复用同一段组合
+        // slotId determines the child content cache key; the same id reuses the same composition
         val measurables = subcompose(slotId = "grid") {
             content()
         }
@@ -191,24 +191,24 @@ fun AdaptiveGrid(
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| "在 `measure` 里读状态做分支很方便" | 测量期读写会触发同帧重组与二次测量，应把决策提前到组合阶段或用 `SubcomposeLayout` |
-| "尺寸随便写，父级会兜住" | 超出 `constraints` 的尺寸会导致裁切或 `IllegalStateException`，必须用 `constrainWidth/Height` 收敛 |
-| "`place` 和 `placeRelative` 一样" | RTL 语言下 `place` 不镜像，需要方向自适应时必须用 `placeRelative` |
-| "`SubcomposeLayout` 只是慢一点点" | 子内容每次测量都重新组合，列表滚动场景会成倍放大开销，能用 `Layout` 就别用 |
-| "`onGloballyPositioned` 可以当测量钩子" | 它在布局完成后回调，写状态会开启下一帧布局，形成抖动与闪烁 |
-| "`BoxWithConstraints` 无副作用" | 内部同样是 `SubcomposeLayout`，频繁变动约束下成本不低，仅适合少量静态分支 |
+| "Reading state in `measure` for branching is very convenient" | Reading/writing during measurement triggers same-frame recomposition and double measurement; move the decision to composition or use `SubcomposeLayout` |
+| "Any size will do; the parent will contain it" | Sizes outside `constraints` cause clipping or `IllegalStateException`; clamp with `constrainWidth/Height` |
+| "`place` and `placeRelative` are the same" | Under RTL languages `place` does not mirror; use `placeRelative` when direction adaptation is needed |
+| "`SubcomposeLayout` is only slightly slower" | Child content recomposes on every measurement; list scrolling multiplies the cost, so use `Layout` whenever possible |
+| "`onGloballyPositioned` can serve as a measurement hook" | It callbacks after layout completes; writing state starts the next frame's layout, causing jitter and flicker |
+| "`BoxWithConstraints` has no side effects" | Internally it is also a `SubcomposeLayout`; frequently changing constraints are not cheap, so it suits only a few static branches |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能写出 `MeasurePolicy` 的两个关键动作：`measurable.measure(constraints)` 与 `layout(w, h) { place }`。
-- [ ] 能说明为什么测量阶段不应该读写会引发重组的状态。
-- [ ] 面对一个"按宽度决定列数"的需求，能判断该用 `SubcomposeLayout` 还是 `BoxWithConstraints`，并说出代价差异。
-- [ ] 能写出一个 `Modifier.layout` 的单子项尺寸修正，并解释 `constraints.copy` 的作用。
+- [ ] You can write the two key actions of `MeasurePolicy`: `measurable.measure(constraints)` and `layout(w, h) { place }`.
+- [ ] You can explain why the measurement phase should not read or write state that triggers recomposition.
+- [ ] Given a "column count based on width" requirement, you can decide whether to use `SubcomposeLayout` or `BoxWithConstraints`, and state the cost difference.
+- [ ] You can write a `Modifier.layout` single-child size adjustment and explain the role of `constraints.copy`.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

@@ -1,119 +1,119 @@
 ---
-title: "Scaffold 骨架：一份正确的页面装配模板"
+title: "Scaffold: A Correct Page Assembly Template"
 sidebar_position: 22
-sidebar_label: "Scaffold 骨架"
-description: "讲清 Scaffold 各插槽的职责、innerPadding 为什么必须消费，以及 Snackbar 与 FAB 的标准协作方式。"
+sidebar_label: "Scaffold"
+description: "Explains the responsibilities of each Scaffold slot, why innerPadding must be consumed, and the standard way Snackbar and FAB work together."
 ---
 
-# Scaffold 骨架
+# Scaffold
 
-> 首页条目：**Scaffold 骨架 —— topBar / bottomBar / floatingActionButton / snackbarHost**
+> Home entry: **Scaffold — topBar / bottomBar / floatingActionButton / snackbarHost**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. `Scaffold` 只负责**摆放插槽**并计算内容区的可用内边距 `PaddingValues`，它不替你处理遮挡。`content` lambda 收到的 `innerPadding` 必须被消费（传给 `Modifier.padding` 或列表的 `contentPadding`），否则内容会被 `topBar` / `bottomBar` 盖住。
-2. 列表页要区分两种消费方式：用 `Modifier.padding(innerPadding)` 会**裁剪滚动区域**（内容不会滚到顶栏下面）；用 `contentPadding = innerPadding` 则让内容可以滚到顶栏下方，视觉更现代。二者选其一，不要叠加。
-3. `Snackbar` 由 `SnackbarHostState.showSnackbar()` 驱动，是**挂起函数**，必须在协程作用域里调用；`Scaffold` 只负责把 `snackbarHost` 放在正确位置，不负责管理状态。
+1. `Scaffold` only **places the slots** and computes the available padding `PaddingValues` for the content area; it does not handle overlapping for you. The `innerPadding` passed to the `content` lambda must be consumed (passed to `Modifier.padding` or the list's `contentPadding`), otherwise the content will be covered by the `topBar` / `bottomBar`.
+2. For list screens, distinguish between two ways of consuming it: using `Modifier.padding(innerPadding)` **clips the scroll area** (content does not scroll under the top bar); using `contentPadding = innerPadding` lets content scroll beneath the top bar, which looks more modern. Choose one, do not combine both.
+3. `Snackbar` is driven by `SnackbarHostState.showSnackbar()`, which is a **suspend function** and must be called within a coroutine scope; `Scaffold` only places `snackbarHost` in the right position and is not responsible for managing state.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 主要参数
+### Main Parameters
 
-| 参数 | 类型 | 说明 |
+| Parameter | Type | Description |
 | --- | --- | --- |
-| `topBar` | `@Composable () -> Unit` | 顶部栏，通常传 `TopAppBar` |
-| `bottomBar` | `@Composable () -> Unit` | 底部栏，`NavigationBar` 或 `BottomAppBar` |
-| `floatingActionButton` | `@Composable () -> Unit` | FAB，位置由 `floatingActionButtonPosition` 决定 |
-| `snackbarHost` | `@Composable () -> Unit` | 通常传 `SnackbarHost(hostState)` |
-| `containerColor` / `contentColor` | `Color` | 页面底色与默认内容色，默认取 `MaterialTheme.colorScheme.background` |
-| `contentWindowInsets` | `WindowInsets` | 内容区默认消费的系统栏 insets，默认 `ScaffoldDefaults.contentWindowInsets` |
-| `content` | `@Composable (PaddingValues) -> Unit` | 页面主体，参数就是 `innerPadding` |
+| `topBar` | `@Composable () -> Unit` | Top bar, usually `TopAppBar` |
+| `bottomBar` | `@Composable () -> Unit` | Bottom bar, `NavigationBar` or `BottomAppBar` |
+| `floatingActionButton` | `@Composable () -> Unit` | FAB, positioned by `floatingActionButtonPosition` |
+| `snackbarHost` | `@Composable () -> Unit` | Usually `SnackbarHost(hostState)` |
+| `containerColor` / `contentColor` | `Color` | Page background and default content color, defaulting to `MaterialTheme.colorScheme.background` |
+| `contentWindowInsets` | `WindowInsets` | System bar insets consumed by the content area by default, defaulting to `ScaffoldDefaults.contentWindowInsets` |
+| `content` | `@Composable (PaddingValues) -> Unit` | Page body; its parameter is `innerPadding` |
 
-### innerPadding 是怎么算出来的
+### How innerPadding Is Calculated
 
-Scaffold 会取 `topBar` 与 `bottomBar` 的**实测高度**，加上 `contentWindowInsets` 提供的系统栏高度，合并成一个 `PaddingValues`。这意味着：
+Scaffold takes the **measured heights** of `topBar` and `bottomBar`, adds the system bar heights provided by `contentWindowInsets`, and merges them into a `PaddingValues`. This means:
 
-| 情况 | innerPadding |
+| Case | innerPadding |
 | --- | --- |
-| 只有 `topBar` | top = topBar 高度 + 状态栏高度 |
-| 只有 `bottomBar` | bottom = bottomBar 高度 + 导航栏高度 |
-| 两者都没有 | 只有系统栏 insets |
-| `topBar` 高度为 0（未显示） | 不含 topBar 部分，但可能仍含状态栏 |
+| Only `topBar` | top = topBar height + status bar height |
+| Only `bottomBar` | bottom = bottomBar height + navigation bar height |
+| Neither | Only system bar insets |
+| `topBar` height is 0 (not shown) | No topBar portion, but may still include the status bar |
 
-因为高度是运行时测出来的，`innerPadding` 的值会**随顶栏折叠、横竖屏切换而变化**，所以不能缓存成常量。
+Because the heights are measured at runtime, the value of `innerPadding` **changes as the top bar collapses or the screen rotates**, so it must not be cached as a constant.
 
-### 内容区两种消费方式对比
+### Comparing the Two Ways to Consume Padding in Content
 
-| 方式 | 写法 | 滚动表现 | 适用 |
+| Approach | Code | Scroll Behavior | Use Case |
 | --- | --- | --- | --- |
-| 外套 padding | `Modifier.padding(innerPadding)` | 内容被限制在顶栏下方，滚动时不会经过顶栏 | 表单、设置页 |
-| 列表内边距 | `contentPadding = innerPadding` | 内容可滚到顶栏下方，顶栏需半透明或用 `TopAppBarScrollBehavior` | 信息流、图片列表 |
+| Outer padding | `Modifier.padding(innerPadding)` | Content is confined below the top bar and does not pass under it while scrolling | Forms, settings pages |
+| List padding | `contentPadding = innerPadding` | Content can scroll beneath the top bar; the top bar needs to be translucent or use `TopAppBarScrollBehavior` | Feeds, image lists |
 
-如果两种都写，内容会被**双重内缩**，出现明显的大空白。
+If you write both, the content is **double-indented**, producing an obvious large blank space.
 
-### Snackbar 的协作关系
+### How Snackbar Cooperates
 
-`SnackbarHostState` 持有队列与当前展示项；`showSnackbar` 是挂起函数，返回 `SnackbarResult`（`ActionPerformed` 或 `Dismissed`）。常见做法是把 `SnackbarHostState` 放在屏幕级 composable 里，把"显示错误"的意图通过 `SharedFlow` / `Channel` 从 ViewModel 上报，用 `LaunchedEffect` 消费。
+`SnackbarHostState` holds the queue and the currently displayed item; `showSnackbar` is a suspend function that returns `SnackbarResult` (`ActionPerformed` or `Dismissed`). A common pattern is to keep `SnackbarHostState` in a screen-level composable, report the intent to "show an error" from the ViewModel via `SharedFlow` / `Channel`, and consume it with `LaunchedEffect`.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["Scaffold 进入组合"] --> B["组合 topBar 与 bottomBar 插槽"]
-    B --> C["测量插槽高度"]
-    C --> D["合并 contentWindowInsets 得到 innerPadding"]
-    D --> E["用 innerPadding 调用 content lambda"]
-    E --> F{"content 如何消费 padding"}
-    F -- "Modifier.padding" --> G["内容区被裁剪，滚动不经过顶栏"]
-    F -- "列表 contentPadding" --> H["内容可滚到顶栏下方"]
-    F -- "不消费" --> I["内容被顶栏遮挡，首行不可见"]
-    G --> J["绘制 floatingActionButton 与 snackbarHost"]
+    A["Scaffold enters composition"] --> B["Compose the topBar and bottomBar slots"]
+    B --> C["Measure slot heights"]
+    C --> D["Merge with contentWindowInsets to obtain innerPadding"]
+    D --> E["Invoke the content lambda with innerPadding"]
+    E --> F{"How does content consume padding?"}
+    F -- "Modifier.padding" --> G["Content area is clipped, scrolling does not pass under the top bar"]
+    F -- "List contentPadding" --> H["Content can scroll beneath the top bar"]
+    F -- "Not consumed" --> I["Content is covered by the top bar, the first row is hidden"]
+    G --> J["Draw floatingActionButton and snackbarHost"]
     H --> J
     I --> J
-    J --> K{"是否调用 showSnackbar"}
-    K -- "是" --> L["挂起直到 Snackbar 展示完成<br/>返回 ActionPerformed 或 Dismissed"]
-    K -- "否" --> M["等待下一次组合"]
+    J --> K{"Is showSnackbar called?"}
+    K -- "Yes" --> L["Suspends until the Snackbar finishes<br/>Returns ActionPerformed or Dismissed"]
+    K -- "No" --> M["Wait for the next composition"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Bad to Good
 
-反例忽略了 `innerPadding`，也把 `ScaffoldState` 这种旧 API 拿来当 Snackbar 控制器。
+The bad example ignores `innerPadding` and also treats the legacy `ScaffoldState` API as a Snackbar controller.
 
 ```kotlin
-// 反例：不消费 innerPadding，首行内容被顶栏压住
+// Bad example: innerPadding is not consumed, so the first row is covered by the top bar
 @Composable
 fun BadScreen() {
     Scaffold(
-        topBar = { TopAppBar(title = { Text("消息") }) }
+        topBar = { TopAppBar(title = { Text("Messages") }) }
     ) { _ ->
-        LazyColumn {                       // 完全忽略 innerPadding
+        LazyColumn {                       // completely ignores innerPadding
             items(50) { index ->
-                Text("第 $index 行", modifier = Modifier.padding(16.dp))
+                Text("Row $index", modifier = Modifier.padding(16.dp))
             }
         }
     }
 }
 ```
 
-正例一把 `innerPadding` 交给列表的 `contentPadding`，同时把 Snackbar 状态与协程作用域接好。
+Good example 1 hands `innerPadding` to the list's `contentPadding` and also wires up the Snackbar state and coroutine scope.
 
 ```kotlin
-// 正例一：完整页面骨架，列表用 contentPadding 消费内边距
-@OptIn(ExperimentalMaterial3Api::class)   // TopAppBar 在 Material3 中仍是实验性 API
+// Good example 1: a complete page scaffold, with the list consuming padding via contentPadding
+@OptIn(ExperimentalMaterial3Api::class)   // TopAppBar is still an experimental API in Material3
 @Composable
 fun GoodScreen(messages: List<String>, onAction: () -> Unit) {
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
     Scaffold(
-        topBar = { TopAppBar(title = { Text("消息") }) },
+        topBar = { TopAppBar(title = { Text("Messages") }) },
         bottomBar = {
             NavigationBar {
                 NavigationBarItem(
                     selected = true,
                     onClick = { },
                     icon = { Icon(Icons.Default.Home, contentDescription = null) },
-                    label = { Text("首页") }
+                    label = { Text("Home") }
                 )
             }
         },
@@ -121,33 +121,33 @@ fun GoodScreen(messages: List<String>, onAction: () -> Unit) {
             FloatingActionButton(onClick = {
                 scope.launch {
                     val result = snackbarHostState.showSnackbar(
-                        message = "已删除一条消息",
-                        actionLabel = "撤销",
+                        message = "A message was deleted",
+                        actionLabel = "Undo",
                         withDismissAction = true
                     )
                     if (result == SnackbarResult.ActionPerformed) onAction()
                 }
-            }) { Icon(Icons.Default.Delete, contentDescription = "删除") }
+            }) { Icon(Icons.Default.Delete, contentDescription = "Delete") }
         },
         snackbarHost = { SnackbarHost(snackbarHostState) }
     ) { innerPadding ->
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = innerPadding,          // 只在这里消费一次
+            contentPadding = innerPadding,          // consumed only here, once
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             items(messages.size) { index ->
-                Text("第 $index 行", modifier = Modifier.padding(horizontal = 16.dp))
+                Text("Row $index", modifier = Modifier.padding(horizontal = 16.dp))
             }
         }
     }
 }
 ```
 
-正例二处理"页面级一次性错误提示"：状态由 ViewModel 上报，`LaunchedEffect` 消费，避免在点击回调里到处写 `launch`。
+Good example 2 handles "page-level one-off error prompts": state is reported by the ViewModel and consumed by `LaunchedEffect`, avoiding scattering `launch` calls throughout click callbacks.
 
 ```kotlin
-// 正例二：事件流驱动 Snackbar，UI 只负责展示
+// Good example 2: event stream drives the Snackbar, the UI only displays it
 @Composable
 fun EventDrivenScreen(viewModel: MessageViewModel) {
     val snackbarHostState = remember { SnackbarHostState() }
@@ -162,31 +162,31 @@ fun EventDrivenScreen(viewModel: MessageViewModel) {
 
     Scaffold(snackbarHost = { SnackbarHost(snackbarHostState) }) { innerPadding ->
         MessageList(
-            modifier = Modifier.padding(innerPadding),   // 表单式页面用外套 padding
+            modifier = Modifier.padding(innerPadding),   // form-style pages use outer padding
             content = viewModel.messages
         )
     }
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| `innerPadding` 可以忽略，反正内容会自动避让 | 不消费就会被顶栏或底栏遮挡，`Scaffold` 不会替你撑开 |
-| 同时用 `Modifier.padding(innerPadding)` 和 `contentPadding` | 会双重内缩，出现异常大留白 |
-| `rememberScaffoldState()` 是 Snackbar 的标准入口 | 已是过时 API，新代码用 `SnackbarHostState` + `snackbarHost` |
-| `showSnackbar` 是普通函数，直接调用即可 | 它是挂起函数，必须在协程作用域内调用 |
-| `contentWindowInsets` 与 `innerPadding` 是两回事，可以不管 | insets 会被合并进 `innerPadding`，配合 edge-to-edge 时必须正确设置 |
-| 多个页面各建一个 `SnackbarHostState` 没问题 | 一次只应有一个活跃的 host，否则提示会互相遮挡 |
+| `innerPadding` can be ignored; content will avoid the bars automatically anyway | Without consuming it, content is covered by the top or bottom bar; `Scaffold` will not make room for you |
+| Using both `Modifier.padding(innerPadding)` and `contentPadding` | Causes double indentation and abnormally large blank margins |
+| `rememberScaffoldState()` is the standard entry point for Snackbar | It is a deprecated API; new code uses `SnackbarHostState` + `snackbarHost` |
+| `showSnackbar` is an ordinary function and can be called directly | It is a suspend function and must be called within a coroutine scope |
+| `contentWindowInsets` and `innerPadding` are unrelated and can be ignored | Insets are merged into `innerPadding` and must be set correctly with edge-to-edge |
+| Creating one `SnackbarHostState` per page is fine | There should be only one active host at a time; otherwise prompts overlap each other |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能说明 `innerPadding` 是怎么由 `topBar`、`bottomBar` 与 insets 计算出来的。
-- [ ] 能区分"外套 padding"和"列表 contentPadding"两种消费方式，并说出各自适用页面。
-- [ ] 能写出 `SnackbarHostState.showSnackbar` 的完整调用与结果判断。
-- [ ] 知道 `Scaffold` 各插槽职责，能搭出一个含顶栏、底栏、FAB、Snackbar 的完整页面。
+- [ ] Can explain how `innerPadding` is computed from `topBar`, `bottomBar`, and insets.
+- [ ] Can distinguish "outer padding" and "list contentPadding", and state which pages each fits.
+- [ ] Can write the complete call to `SnackbarHostState.showSnackbar` and handle its result.
+- [ ] Know the responsibility of each `Scaffold` slot and can assemble a complete page with top bar, bottom bar, FAB, and Snackbar.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

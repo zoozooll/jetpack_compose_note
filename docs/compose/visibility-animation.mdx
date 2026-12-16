@@ -1,107 +1,107 @@
 ---
-title: "显示/隐藏动画：AnimatedVisibility 与 Crossfade"
+title: "Show/Hide Animations: AnimatedVisibility and Crossfade"
 sidebar_position: 31
-sidebar_label: "显示/隐藏动画"
-description: "讲清 AnimatedVisibility 的进入/退出过渡组合、Crossfade 的适用边界，以及 MutableTransitionState 驱动首次入场动画。"
+sidebar_label: "Show/Hide Animations"
+description: "Explains how AnimatedVisibility combines enter/exit transitions, the boundaries of Crossfade, and how MutableTransitionState drives the initial enter animation."
 ---
 
-# 显示/隐藏动画
+# Show/Hide Animations
 
-> 首页条目：**显示/隐藏动画 —— AnimatedVisibility、Crossfade、fadeIn / slideIn 过渡**
+> Overview entry: **Show/Hide Animations — AnimatedVisibility, Crossfade, fadeIn / slideIn transitions**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. `AnimatedVisibility(visible = ...)` 是"有/无"语义的动画容器，`false` 时它**不参与布局**（不是 `alpha = 0`），进入与退出分别由 `enter` / `exit` 两个 `EnterTransition` / `ExitTransition` 控制，两者可以用 `+` 组合。
-2. `Crossfade` 是"两个内容互斥且都常驻"的动画，用于 `Loading / Success / Error` 这类状态切换；它没有"无"的概念，任何时刻都在组合且只显示其中一份，因此**不适合做显隐**。
-3. 首次进入页面时 `visible` 从 `true` 开始，`AnimatedVisibility` 不会播放动画；要播入场动画必须用 `MutableTransitionState(true)` 作为 `visibleState` 参数，否则页面会"直接出现"。
+1. `AnimatedVisibility(visible = ...)` is an animation container with "present / absent" semantics; when `false` it **does not participate in layout** (it's not `alpha = 0`). Entering and exiting are controlled by the `enter` / `exit` parameters of type `EnterTransition` / `ExitTransition`, and the two can be combined with `+`.
+2. `Crossfade` animates "two pieces of content that are mutually exclusive and both always present", used for state switches like `Loading / Success / Error`; it has no notion of "absent" — at any moment it composes and shows only one of them — so it's **not suitable for show/hide**.
+3. When a screen first enters and `visible` starts as `true`, `AnimatedVisibility` won't play an animation; to play an enter animation you must pass `MutableTransitionState(true)` as the `visibleState` parameter, otherwise the screen just "appears directly".
 
-## 二、原理拆解
+## 2. How It Works
 
-### 三者的定位差异
+### How the three differ in positioning
 
-| 维度 | `AnimatedVisibility` | `Crossfade` | `AnimatedContent` |
+| Dimension | `AnimatedVisibility` | `Crossfade` | `AnimatedContent` |
 | --- | --- | --- | --- |
-| 语义 | 有 / 无 | A 与 B 互斥但都存在 | 状态 A → 状态 B 的整体切换 |
-| 是否需要目标内容 | 不需要（隐藏时什么都不组合） | 需要，`target` 为非空值 | 需要，`targetState` 驱动 `content` |
-| 默认过渡 | `fadeIn() + expandIn()` / `shrinkOut() + fadeOut()` | `fadeIn` / `fadeOut` 同 `tween(300)` | `fadeIn` 与 `fadeOut` 交叉 |
-| 尺寸行为 | 隐藏时让出空间，影响兄弟节点布局 | 取两种内容尺寸的较大者，会撑开父容器 | 由 `SizeTransform` 控制 |
-| 典型场景 | 展开更多、错误提示条、悬浮按钮 | 加载中 / 成功 / 失败三态 | 页面内步骤切换、数字滚动 |
+| Semantics | Present / absent | A and B are mutually exclusive but both exist | Overall switch from state A → state B |
+| Needs target content | No (nothing is composed when hidden) | Yes, `target` is a non-null value | Yes, `targetState` drives `content` |
+| Default transition | `fadeIn() + expandIn()` / `shrinkOut() + fadeOut()` | `fadeIn` / `fadeOut` both `tween(300)` | `fadeIn` and `fadeOut` cross-fade |
+| Size behavior | Gives up space when hidden, affecting sibling layout | Takes the larger of the two content sizes, stretching the parent container | Controlled by `SizeTransform` |
+| Typical scenarios | Expand more, error banner, floating action button | Loading / success / failure tri-state | In-page step switching, number rolling |
 
-`AnimatedVisibility` 有 `RowScope` 与 `ColumnScope` 扩展版本，这两个版本额外提供 `expandHorizontally()` / `expandVertically()`（按主轴方向展开），在 `Row`/`Column` 里应该用扩展版而不是通用版，否则展开方向要自己算。
+`AnimatedVisibility` has `RowScope` and `ColumnScope` extension variants; these two provide extra `expandHorizontally()` / `expandVertically()` (expanding along the main axis), so inside `Row`/`Column` you should use the extension version rather than the generic one, otherwise you have to compute the expansion direction yourself.
 
-### 过渡 API 速查
+### Transition API quick reference
 
-| 构造器 | 关键参数 | 效果 |
+| Constructor | Key parameters | Effect |
 | --- | --- | --- |
-| `fadeIn` | `animationSpec = tween(300)`、`initialAlpha = 0f` | 透明度淡入 |
-| `fadeOut` | `animationSpec`、`targetAlpha = 0f` | 透明度淡出 |
-| `slideInVertically` | `initialOffsetY: (fullHeight: Int) -> Int` | 竖向滑入，常写 `{ it }` 表示从下方进入 |
-| `slideInHorizontally` | `initialOffsetX: (fullWidth: Int) -> Int` | 横向滑入，常写 `{ it }` 或 `{ -it }` |
-| `expandVertically` | `expandFrom = Alignment.Top`、`clip = true` | 高度从 0 展开 |
-| `expandIn` / `shrinkOut` | `expandFrom`、`shrinkTowards`、`clip` | 双向展开 / 收缩 |
-| `scaleIn` / `scaleOut` | `initialScale`、`transformOrigin` | 缩放出现 |
+| `fadeIn` | `animationSpec = tween(300)`, `initialAlpha = 0f` | Fade in by alpha |
+| `fadeOut` | `animationSpec`, `targetAlpha = 0f` | Fade out by alpha |
+| `slideInVertically` | `initialOffsetY: (fullHeight: Int) -> Int` | Slide in vertically; usually `{ it }` to enter from below |
+| `slideInHorizontally` | `initialOffsetX: (fullWidth: Int) -> Int` | Slide in horizontally; usually `{ it }` or `{ -it }` |
+| `expandVertically` | `expandFrom = Alignment.Top`, `clip = true` | Expand height from 0 |
+| `expandIn` / `shrinkOut` | `expandFrom`, `shrinkTowards`, `clip` | Expand / shrink in both directions |
+| `scaleIn` / `scaleOut` | `initialScale`, `transformOrigin` | Appear with scaling |
 
-组合规则：`fadeIn() + slideInVertically { it / 2 }` 是常见搭配；`+` 只是把多个过渡并成一个，作用在同一个节点上，**不是串联**（串联要用 `AnimationSpec` 的 `delayMillis`）。
+Combining rules: `fadeIn() + slideInVertically { it / 2 }` is a common pairing; `+` merely merges multiple transitions into one applied to the same node — it is **not sequential** (for sequencing, use `delayMillis` in the `AnimationSpec`).
 
-### 用 MutableTransitionState 播放首帧动画
+### Playing a first-frame animation with MutableTransitionState
 
-| 构造 | `visible` 初值 | 首帧是否播动画 | 说明 |
+| Setup | Initial `visible` | Plays animation on first frame? | Notes |
 | --- | --- | --- | --- |
-| `visible = true` | `true` | 否 | 组合时就直接终态，等价于没有入场 |
-| `visibleState = remember { MutableTransitionState(false) }` 再 `targetState = true` | `false` | 是 | 首帧后立刻切换，播放入场过渡 |
-| 读 `visibleState.isIdle && visibleState.currentState` | — | — | 判断"动画结束且已可见"，可用于触发一次性的其他动画 |
+| `visible = true` | `true` | No | Lands directly on the final state at composition, equivalent to no enter animation |
+| `visibleState = remember { MutableTransitionState(false) }` then `targetState = true` | `false` | Yes | Switches immediately after the first frame, playing the enter transition |
+| Reading `visibleState.isIdle && visibleState.currentState` | — | — | Detects "animation finished and now visible", useful for triggering other one-off animations |
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["visible 参数或 visibleState 发生变化"] --> B{"目标状态是 true 吗"}
-    B -- "是" --> C{"此前是否在组合中"}
-    C -- "是" --> D["在 Transition 上追加 enter 过渡"]
-    C -- "否" --> E["首次进入 按 enter 过渡从初始态播放"]
-    B -- "否" --> F["在 Transition 上追加 exit 过渡"]
-    D --> G["Transition 逐帧推进 相关 State 更新"]
+    A["visible parameter or visibleState changes"] --> B{"Is the target state true?"}
+    B -- "Yes" --> C{"Was it previously in composition?"}
+    C -- "Yes" --> D["Append an enter transition to the Transition"]
+    C -- "No" --> E["First entry: play the enter transition from the initial state"]
+    B -- "No" --> F["Append an exit transition to the Transition"]
+    D --> G["Transition advances frame by frame, related State updates"]
     E --> G
     F --> G
-    G --> H{"当前处于 exit 过渡中吗"}
-    H -- "是" --> I["保留节点并让出最小空间 直到过渡结束"]
-    H -- "否" --> J["正常参与测量与布局"]
-    I --> K{"exit 过渡结束"}
+    G --> H{"Is it currently in the exit transition?"}
+    H -- "Yes" --> I["Keep the node and give up minimal space until the transition ends"]
+    H -- "No" --> J["Participate in measurement and layout normally"]
+    I --> K{"Exit transition finished?"}
     J --> K
-    K --> L{"最终状态是 false 吗"}
-    L -- "是" --> M["从组合树移除子内容 不再占用布局"]
-    L -- "否" --> N["保持稳定显示 动画停止"]
+    K --> L{"Is the final state false?"}
+    L -- "Yes" --> M["Remove child content from the composition tree; no longer takes up layout"]
+    L -- "No" --> N["Stay stably visible, animation stops"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例用 `alpha = 0` 假装隐藏，既没有语义也没有让出空间，还把 `Crossfade` 当成显隐开关用。
+The counter-example fakes hiding with `alpha = 0`, which has neither semantics nor frees up space, and also uses `Crossfade` as a show/hide toggle.
 
 ```kotlin
-// 反例：用 alpha 假装隐藏，内容仍参与布局且对读屏不可见却仍占位
+// Counter-example: faking hide with alpha; content still participates in layout and still takes up space for screen readers
 @Composable
 fun BadExpandable(expanded: Boolean) {
     Column {
-        Text("标题")
+        Text("Title")
         Column(
-            modifier = Modifier.alpha(if (expanded) 1f else 0f)   // 高度依然占着
+            modifier = Modifier.alpha(if (expanded) 1f else 0f)   // The height is still occupied
         ) {
-            Text("详情内容")
-            Text("更多说明")
+            Text("Details")
+            Text("More information")
         }
-        // Crossfade 的 target 是布尔值时会把两份内容都组合，
-        // 且尺寸取二者较大者，布局会被撑开
+        // When Crossfade's target is a Boolean it composes both pieces of content,
+        // and its size takes the larger of the two, stretching the layout
         Crossfade(targetState = expanded, label = "expand") { show ->
-            if (show) Text("详情内容") else Text("更多说明")
+            if (show) Text("Details") else Text("More information")
         }
     }
 }
 ```
 
-正例一用 `AnimatedVisibility` 做真正的显隐，并在 `Column` 里用作用域版本获得竖向展开。
+Correct example 1 uses `AnimatedVisibility` for true show/hide, and uses the scoped variant inside `Column` to get vertical expansion.
 
 ```kotlin
-// 正例一：真正的显隐，退出完成后不占布局空间
+// Correct example 1: real show/hide; after exit completes it takes up no layout space
 @Composable
 fun ExpandableSection(title: String, body: String) {
     var expanded by rememberSaveable { mutableStateOf(false) }
@@ -117,11 +117,11 @@ fun ExpandableSection(title: String, body: String) {
             Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
             Icon(
                 imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                contentDescription = if (expanded) "收起" else "展开"
+                contentDescription = if (expanded) "Collapse" else "Expand"
             )
         }
 
-        // ColumnScope 版本，额外提供 expandVertically 的默认方向
+        // The ColumnScope variant provides the default direction for expandVertically
         AnimatedVisibility(
             visible = expanded,
             enter = expandVertically(
@@ -137,13 +137,13 @@ fun ExpandableSection(title: String, body: String) {
 }
 ```
 
-正例二用 `MutableTransitionState` 播放入场动画，并用 `Crossfade` 处理真正的互斥状态切换。
+Correct example 2 plays an enter animation with `MutableTransitionState`, and uses `Crossfade` for genuinely mutually exclusive state switches.
 
 ```kotlin
-// 正例二：首次组合就播放入场动画
+// Correct example 2: play an enter animation on first composition
 @Composable
 fun BannerWithIntro(text: String) {
-    // 初值 false，组合时立刻切到 true，从而触发 enter 过渡
+    // Initial value false, switched to true immediately at composition, triggering the enter transition
     val visibleState = remember { MutableTransitionState(false) }
     visibleState.targetState = true
 
@@ -159,7 +159,7 @@ fun BannerWithIntro(text: String) {
     }
 }
 
-// 互斥状态切换用 Crossfade：三份内容都在组合，只交叉淡入淡出
+// Use Crossfade for mutually exclusive state switches: all three contents are composed, only cross-faded
 @Composable
 fun LoadingSwitch(state: UiState, onRetry: () -> Unit) {
     Crossfade(
@@ -170,30 +170,30 @@ fun LoadingSwitch(state: UiState, onRetry: () -> Unit) {
         when (current) {
             UiState.Loading -> CircularProgressIndicator()
             is UiState.Success -> Text(current.value)
-            UiState.Error -> Button(onClick = onRetry) { Text("重试") }
+            UiState.Error -> Button(onClick = onRetry) { Text("Retry") }
         }
     }
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| `alpha = 0` 与 `AnimatedVisibility(false)` 等价 | 前者仍占布局空间且仍被读屏遍历，后者退出后彻底移出组合 |
-| `visible = true` 初值也会播放进入动画 | 首次组合时直接落在终态，要播入场必须用 `MutableTransitionState(false)` |
-| `enter = fadeIn() + slideIn()` 是"先淡入再滑动" | `+` 是并行叠加，要串行得靠 `animationSpec` 里的 `delayMillis` |
-| `Crossfade` 是显隐动画的好选择 | 它要求 target 永远非空、内容始终在组合中，显隐请用 `AnimatedVisibility` |
-| `AnimatedVisibility` 里放 `LazyColumn` 也没问题 | 展开过程中高度为 0 的瞬间，懒加载容器会收到非法约束，需固定高度或改用 `Column` |
-| 隐藏时用 `LaunchedEffect` 做清理很自然 | 应在 `Transition` 的 `finishedListener` 或退出完成后处理，`LaunchedEffect` 与动画时机无关 |
+| `alpha = 0` is equivalent to `AnimatedVisibility(false)` | The former still occupies layout space and is still traversed by screen readers; the latter is removed from composition entirely after exit |
+| An initial `visible = true` will also play an enter animation | On first composition it lands directly on the final state; to play an enter animation you must use `MutableTransitionState(false)` |
+| `enter = fadeIn() + slideIn()` means "fade in then slide" | `+` composes in parallel; for sequential behavior use `delayMillis` in the `animationSpec` |
+| `Crossfade` is a good choice for show/hide animations | It requires a never-null target and content that's always composed; for show/hide use `AnimatedVisibility` |
+| Putting a `LazyColumn` inside `AnimatedVisibility` is fine | During expansion, at the moment height is 0 the lazy container receives invalid constraints; fix a height or use a `Column` |
+| Using `LaunchedEffect` for cleanup on hide feels natural | Clean up in the `Transition`'s `finishedListener` or after exit completes; `LaunchedEffect` has nothing to do with animation timing |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能说出 `AnimatedVisibility` 隐藏时子内容是否仍在组合树中、是否仍占用布局。
-- [ ] 能按场景区分 `AnimatedVisibility`、`Crossfade`、`AnimatedContent` 三者的选型。
-- [ ] 会用 `MutableTransitionState(false)` 实现首帧入场动画，并能判断动画是否已结束。
-- [ ] 能写出 `enter = expandVertically() + fadeIn()` 并用 `label` 标注动画便于调试。
+- [ ] Can state whether child content of `AnimatedVisibility` stays in the composition tree and still occupies layout when hidden.
+- [ ] Can choose among `AnimatedVisibility`, `Crossfade`, and `AnimatedContent` based on the scenario.
+- [ ] Can implement a first-frame enter animation with `MutableTransitionState(false)`, and determine whether the animation has finished.
+- [ ] Can write `enter = expandVertically() + fadeIn()` and annotate animations with `label` for easier debugging.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

@@ -1,0 +1,42 @@
+{
+  "version.label": {
+    "message": "Next",
+    "description": "The label for version current"
+  },
+  "sidebar.tutorialSidebar.category.Kotlin Basics": {
+    "message": "Kotlin 语言基础",
+    "description": "The label for category 'Kotlin Basics' in sidebar 'tutorialSidebar'"
+  },
+  "sidebar.tutorialSidebar.category.Kotlin Basics.link.generated-index.title": {
+    "message": "Kotlin 语言基础",
+    "description": "The generated-index page title for category 'Kotlin Basics' in sidebar 'tutorialSidebar'"
+  },
+  "sidebar.tutorialSidebar.category.Kotlin Basics.link.generated-index.description": {
+    "message": "46 个知识点的分项索引：语法、类型系统、集合、协程与工程实践。",
+    "description": "The generated-index page description for category 'Kotlin Basics' in sidebar 'tutorialSidebar'"
+  },
+  "sidebar.tutorialSidebar.category.Jetpack Compose": {
+    "message": "Jetpack Compose",
+    "description": "The label for category 'Jetpack Compose' in sidebar 'tutorialSidebar'"
+  },
+  "sidebar.tutorialSidebar.category.Jetpack Compose.link.generated-index.title": {
+    "message": "Jetpack Compose",
+    "description": "The generated-index page title for category 'Jetpack Compose' in sidebar 'tutorialSidebar'"
+  },
+  "sidebar.tutorialSidebar.category.Jetpack Compose.link.generated-index.description": {
+    "message": "54 个知识点的分项索引：声明式 UI、状态、布局、动画、性能与测试。",
+    "description": "The generated-index page description for category 'Jetpack Compose' in sidebar 'tutorialSidebar'"
+  },
+  "sidebar.tutorialSidebar.category.OkHttp Networking": {
+    "message": "OkHttp 网络层",
+    "description": "The label for category 'OkHttp Networking' in sidebar 'tutorialSidebar'"
+  },
+  "sidebar.tutorialSidebar.category.OkHttp Networking.link.generated-index.title": {
+    "message": "OkHttp 网络层",
+    "description": "The generated-index page title for category 'OkHttp Networking' in sidebar 'tutorialSidebar'"
+  },
+  "sidebar.tutorialSidebar.category.OkHttp Networking.link.generated-index.description": {
+    "message": "38 个知识点的分项索引：请求模型、拦截器、缓存、安全、调试与集成。",
+    "description": "The generated-index page description for category 'OkHttp Networking' in sidebar 'tutorialSidebar'"
+  }
+}

@@ -1,66 +1,66 @@
 ---
-title: "请求取消：Call.cancel 与页面生命周期绑定"
+title: "Cancelling Requests: Call.cancel and Binding to the Screen Lifecycle"
 sidebar_position: 6
-sidebar_label: "请求取消"
-description: "讲清 Call.cancel 的真实行为、取消后回调与异常的表现，以及页面销毁、协程取消时如何可靠地中断请求。"
+sidebar_label: "Cancelling Requests"
+description: "Explains the true behavior of Call.cancel, how callbacks and exceptions look after cancellation, and how to reliably abort requests on screen destruction or coroutine cancellation."
 ---
 
-# 请求取消
+# Cancelling Requests
 
-> 首页条目：**请求取消 —— Call.cancel()、页面销毁时取消，避免回调到已销毁页面**
+> Home entry: **Cancelling Requests — Call.cancel(), cancel when the screen is destroyed, avoid calling back into a destroyed screen**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. `Call.cancel()` 是**幂等且线程安全**的，可以随时调用；取消后正在进行中的请求会被立刻中断，底层 socket 被关闭，且这个连接**不会被归还连接池**。
-2. 取消后的表现因调用方式而异：`enqueue` 会触发 `onFailure(call, IOException("Canceled"))`，`execute` 会抛 `IOException("Canceled")`；因此回调里必须区分"取消"与"真实网络失败"。
-3. `withContext(Dispatchers.IO)` 包裹 `execute()` 时，**协程取消并不会打断阻塞的 execute**，必须额外调用 `call.cancel()` 或改用 `enqueue` 包装，否则页面已经销毁、请求还在后台跑。
+1. `Call.cancel()` is **idempotent and thread-safe** and can be called at any time; once cancelled, an in-flight request is interrupted immediately, the underlying socket is closed, and that connection **is not returned to the connection pool**.
+2. The behavior after cancellation depends on how the call was made: `enqueue` triggers `onFailure(call, IOException("Canceled"))`, while `execute` throws `IOException("Canceled")`. Your callback must therefore distinguish "cancelled" from a "real network failure".
+3. When `execute()` is wrapped in `withContext(Dispatchers.IO)`, **coroutine cancellation does not interrupt the blocking execute**; you must additionally call `call.cancel()` or wrap `enqueue` instead. Otherwise the screen is already destroyed while the request keeps running in the background.
 
-## 二、原理拆解
+## 2. How It Works
 
-取消在 OkHttp 内部是由 `RetryAndFollowUpInterceptor` 与 `RealCall` 共同实现的：`cancel()` 会把 `RealCall` 标记为已取消，关闭当前连接的 socket，并让后续拦截器在 `proceed` 时立刻抛异常。
+Internally, cancellation is implemented jointly by `RetryAndFollowUpInterceptor` and `RealCall`: `cancel()` marks the `RealCall` as cancelled, closes the current connection's socket, and makes downstream interceptors throw immediately at `proceed`.
 
-| 场景 | 取消方式 | 表现 |
+| Scenario | How to cancel | Behavior |
 | --- | --- | --- |
-| 异步请求进行中 | `call.cancel()` | `onFailure` 收到 `IOException("Canceled")` |
-| 同步请求阻塞中 | 另一个线程调用 `call.cancel()` | 阻塞的 `execute()` 抛 `IOException("Canceled")` |
-| 请求还在队列中未开始 | `call.cancel()` | 该 `Call` 直接出队，永不执行，回调也会被调用 |
-| 响应体正在读取 | `call.cancel()` | 读取流抛异常，连接被关闭 |
-| 需要超时取消 | `call.timeout().timeout(...)` | 到点自动取消，抛 `InterruptedIOException` |
+| Async request in flight | `call.cancel()` | `onFailure` receives `IOException("Canceled")` |
+| Sync request blocked | Another thread calls `call.cancel()` | The blocked `execute()` throws `IOException("Canceled")` |
+| Request still queued and not started | `call.cancel()` | The `Call` is dequeued immediately, never runs, and the callback is still invoked |
+| Response body being read | `call.cancel()` | Reading the stream throws; the connection is closed |
+| Timeout-based cancellation | `call.timeout().timeout(...)` | Automatically cancelled when time is up, throwing `InterruptedIOException` |
 
-几个容易被忽略的约束：
+A few easily overlooked constraints:
 
-- 取消**不可逆**，被取消的 `Call` 不能复用，需要重发必须 `call.clone()` 得到新的 `Call`。
-- 取消发生在请求已发出之后时，服务端可能已经处理完业务，客户端却看不到结果——写操作的取消要配合服务端幂等或补偿。
-- 取消的判定要用 `call.isCanceled()`，而不是在回调里判断 `IOException` 的 message，后者依赖字符串常量，不稳定。
-- `Dispatcher` 层面的并发与取消无关：取消一个正在排队的 `Call` 不会释放并发名额的语义问题——它会立刻出队，名额自然释放。
+- Cancellation is **irreversible**: a cancelled `Call` cannot be reused. To resend, you must call `call.clone()` to get a new `Call`.
+- If cancellation happens after the request has been sent, the server may already have completed the operation while the client never sees the result — cancelling write operations needs to be paired with server-side idempotency or compensation.
+- To check whether a call was cancelled, use `call.isCanceled()` rather than inspecting the `IOException` message in the callback; the latter relies on string constants and is unstable.
+- Concurrency at the `Dispatcher` level is unrelated to cancellation: cancelling a queued `Call` immediately removes it from the queue, so its slot is naturally released.
 
-页面销毁时的正确姿势是"生命周期绑定"：`ViewModel` 里的请求应随 `viewModelScope` 一起取消；`Callback` 不建议直接持有 `Activity`/`Fragment` 的强引用。历史上 OkHttp 3.x 的 `Call` 在 OkHttp 4.x 已改为 Kotlin 实现，`cancel()` 的语义没有变化，但 `Call.timeout()` 提供了比手写 `Handler.postDelayed { cancel() }` 更可靠的超时取消。
+The right approach on screen destruction is "lifecycle binding": requests in a `ViewModel` should be cancelled together with `viewModelScope`, and a `Callback` should not hold a strong reference to an `Activity`/`Fragment`. Historically OkHttp 3.x's `Call` was rewritten in Kotlin in OkHttp 4.x; the semantics of `cancel()` did not change, but `Call.timeout()` provides more reliable timeout cancellation than a hand-written `Handler.postDelayed { cancel() }`.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 sequenceDiagram
-    participant P as "页面 ViewModel"
+    participant P as "Screen ViewModel"
     participant C as "Call"
-    participant D as "Dispatcher 线程"
-    participant N as "网络层"
-    P->>C: "发起 enqueue 并保存 call 引用"
-    C->>D: "提交任务开始执行"
-    D->>N: "写出请求 等待响应"
-    P->>P: "页面销毁 或 scope 被取消"
-    P->>C: "调用 cancel"
-    C->>N: "关闭 socket 中断读取"
-    N-->>D: "抛出 IOException Canceled"
-    D-->>P: "onFailure 收到已取消"
-    P->>P: "isCanceled 为 true 直接忽略 不更新界面"
+    participant D as "Dispatcher thread"
+    participant N as "Network layer"
+    P->>C: "Start enqueue and keep the call reference"
+    C->>D: "Submit task for execution"
+    D->>N: "Write request and wait for response"
+    P->>P: "Screen destroyed or scope cancelled"
+    P->>C: "Call cancel"
+    C->>N: "Close socket to interrupt reading"
+    N-->>D: "Throw IOException Canceled"
+    D-->>P: "onFailure receives cancelled"
+    P->>P: "isCanceled is true, ignore and do not update UI"
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From the Problematic Version to the Correct Version
 
-反例：只在 `onDestroy` 里置空引用，请求照跑，回调仍然打到已销毁的页面。
+Anti-pattern: only nulling out the reference in `onDestroy`; the request keeps running and the callback still reaches the destroyed screen.
 
 ```kotlin
-// 反例：取消时机不对，也没有判断是否被取消
+// Anti-pattern: wrong cancellation timing and no check for cancellation
 class DetailActivity : Activity() {
     private var call: Call? = null
     private var textView: TextView? = null
@@ -69,28 +69,28 @@ class DetailActivity : Activity() {
         call = client.newCall(request)
         call?.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                // 页面已销毁时这里会 NPE，或者把异常弹到已关闭的界面
-                textView?.text = "失败"
+                // If the screen is destroyed this throws NPE, or shows an error on a closed UI
+                textView?.text = "Failed"
             }
 
             override fun onResponse(call: Call, response: Response) {
-                // 没有 use，连接泄漏；也没有判断 call.isCanceled()
+                // No use block, so the connection leaks; also no call.isCanceled() check
                 textView?.text = response.body?.string()
             }
         })
     }
 
     override fun onDestroy() {
-        textView = null      // 只是置空，请求还在跑，流量和电量照耗
+        textView = null      // Only nulls the reference; the request keeps running, wasting data and battery
         super.onDestroy()
     }
 }
 ```
 
-正例一：请求与作用域绑定，销毁时统一取消，回调里先判 `isCanceled()`。
+Correct version 1: bind the request to a scope, cancel it uniformly on destruction, and check `isCanceled()` first in the callback.
 
 ```kotlin
-// 正例一：把 Call 交给 ViewModel，随 viewModelScope 一起取消
+// Correct version 1: hand the Call to the ViewModel so it is cancelled with viewModelScope
 class DetailViewModel : ViewModel() {
 
     private val uiState = MutableStateFlow<String?>(null)
@@ -101,21 +101,21 @@ class DetailViewModel : ViewModel() {
             .build()
         val call = client.newCall(request)
 
-        // onCleared 时自动取消所有子协程；这里再把 Call 一并取消
+        // All child coroutines are cancelled automatically in onCleared; cancel the Call here as well
         viewModelScope.launch {
             try {
                 val text = call.awaitText()
                 uiState.value = text
             } catch (e: IOException) {
-                if (!call.isCanceled()) {     // 被取消不是错误，不上报给 UI
-                    uiState.value = "加载失败：${e.message}"
+                if (!call.isCanceled()) {     // Being cancelled is not an error; don't report it to the UI
+                    uiState.value = "Failed to load: ${e.message}"
                 }
             }
         }
     }
 }
 
-// 把 enqueue 包成挂起函数，取消协程时同步取消 Call
+// Wrap enqueue in a suspending function so cancelling the coroutine also cancels the Call
 private suspend fun Call.awaitText(): String = suspendCancellableCoroutine { cont ->
     enqueue(object : Callback {
         override fun onFailure(call: Call, e: IOException) {
@@ -128,18 +128,18 @@ private suspend fun Call.awaitText(): String = suspendCancellableCoroutine { con
             }
         }
     })
-    // 协程取消时中断网络请求，避免页面销毁后继续传输
+    // Interrupt the network request when the coroutine is cancelled, avoiding transfer after the screen is destroyed
     cont.invokeOnCancellation { cancel() }
 }
 ```
 
-正例二：给请求加一个硬性截止时间，超时自动取消。
+Correct version 2: give the request a hard deadline that cancels it automatically on timeout.
 
 ```kotlin
-// 正例二：不用手写 Handler.postDelayed，直接用 Call 自带的 timeout
+// Correct version 2: no hand-written Handler.postDelayed; use Call's built-in timeout directly
 fun loadWithDeadline(callback: (Result<String>) -> Unit) {
     val call = client.newCall(request)
-    // 5 秒内没结果就自动取消，回调里会收到 Canceled
+    // If there is no result within 5 seconds, the call is cancelled automatically and the callback receives Canceled
     call.timeout().timeout(5, TimeUnit.SECONDS)
     call.enqueue(object : Callback {
         override fun onFailure(call: Call, e: IOException) {
@@ -153,24 +153,24 @@ fun loadWithDeadline(callback: (Result<String>) -> Unit) {
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| 页面销毁只要把引用置空就够了 | 请求仍在传输，回调仍会触发，必须显式 `cancel()` |
-| 协程取消会自动中断 `execute()` | 阻塞调用不响应协程取消，必须 `call.cancel()` 或改用 `enqueue` 包装 |
-| `cancel()` 之后连接还能复用 | 取消会关闭 socket，该连接直接作废 |
-| 被取消的 `Call` 可以重发 | 取消不可逆，重发要用 `call.clone()` 创建新的 `Call` |
-| 通过 `IOException` 的 message 判断是否取消 | 应使用 `call.isCanceled()`，字符串依赖内部常量，版本升级可能变化 |
-| 取消写请求没有副作用 | 请求可能已到达服务端并处理成功，取消只影响客户端等待 |
+| Nulling out references is enough when a screen is destroyed | The request is still in flight and the callback still fires; you must explicitly `cancel()` |
+| Coroutine cancellation automatically interrupts `execute()` | Blocking calls don't respond to coroutine cancellation; you must `call.cancel()` or wrap `enqueue` instead |
+| The connection can be reused after `cancel()` | Cancellation closes the socket, so that connection is discarded |
+| A cancelled `Call` can be resent | Cancellation is irreversible; use `call.clone()` to create a new `Call` |
+| Detecting cancellation via the `IOException` message | Use `call.isCanceled()`; the string depends on internal constants that may change across versions |
+| Cancelling write requests has no side effects | The request may have already reached the server and succeeded; cancellation only affects how long the client waits |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能说出 `cancel()` 在 `enqueue` 与 `execute` 两种方式下的不同表现。
-- [ ] 能解释为什么取消后的连接不会回到连接池。
-- [ ] 能写出用 `suspendCancellableCoroutine` + `invokeOnCancellation` 把取消传导到 `Call` 的代码。
-- [ ] 知道为什么回调里要先判断 `isCanceled()` 再决定是否提示错误。
+- [ ] Can describe how `cancel()` behaves differently under `enqueue` and `execute`.
+- [ ] Can explain why a cancelled connection does not return to the connection pool.
+- [ ] Can write code using `suspendCancellableCoroutine` + `invokeOnCancellation` to propagate cancellation to the `Call`.
+- [ ] Know why the callback should check `isCanceled()` before deciding whether to report an error.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

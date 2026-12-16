@@ -1,153 +1,153 @@
 ---
-title: "调度器 Dispatchers：Main、IO、Default 与线程切换"
+title: "Dispatchers: Main, IO, Default, and Switching Threads"
 sidebar_position: 29
-sidebar_label: "调度器 Dispatchers"
-description: "讲清四种调度器的线程池行为与容量差异，以及 withContext 切换调度器的成本与正确用法。"
+sidebar_label: "Dispatchers"
+description: "Explains the thread-pool behavior and capacity differences of the four dispatchers, and the cost and correct usage of switching dispatchers with withContext."
 ---
 
-# 调度器 Dispatchers
+# Dispatchers
 
-> 首页条目：**调度器 Dispatchers —— Main / IO / Default、withContext 切换线程**
+> Home entry: **Dispatchers — Main / IO / Default, switching threads with withContext**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. `Dispatchers.Main` 把协程投递到主线程消息队列（Android 上是 `Looper.getMainLooper()`），只适合轻量的 UI 操作，任何阻塞都会直接卡帧。
-2. `Dispatchers.IO` 与 `Dispatchers.Default` **共享同一批线程**，`IO` 通过 `limitedParallelism` 控制并发上限（默认 64 或 CPU 核数取较大者），`Default` 的并行度等于 CPU 核数（最少 2）。
-3. `withContext` 是唯一推荐的切换方式：它挂起当前协程、在新调度器上执行、返回结果后**切回原调度器**，全程不阻塞线程；`launch(Dispatchers.IO)` 则是另起一个协程，不会切回来。
+1. `Dispatchers.Main` posts coroutines to the main-thread message queue (on Android, `Looper.getMainLooper()`); it is only suitable for lightweight UI work, and any blocking directly drops frames.
+2. `Dispatchers.IO` and `Dispatchers.Default` **share the same set of threads**; `IO` controls its concurrency limit through `limitedParallelism` (64 by default, or the larger of 64 and the CPU core count), while `Default`'s parallelism equals the CPU core count (minimum 2).
+3. `withContext` is the only recommended way to switch: it suspends the current coroutine, runs on the new dispatcher, and **switches back to the original dispatcher** when returning the result, never blocking a thread; `launch(Dispatchers.IO)` instead starts a separate coroutine and does not switch back.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 四种调度器
+### The Four Dispatchers
 
-| 调度器 | 背后线程 | 并行度 | 适用任务 |
+| Dispatcher | Backing threads | Parallelism | Suitable tasks |
 | --- | --- | --- | --- |
-| `Dispatchers.Main` | 主线程 / UI 线程 | 1 | 更新 UI、操作 View |
-| `Dispatchers.IO` | 共享池中的 IO 线程 | 默认 64 或核数较大者 | 磁盘、网络、数据库等阻塞 IO |
-| `Dispatchers.Default` | 共享池中的计算线程 | CPU 核数，最少 2 | 排序、解析、加解密等 CPU 密集 |
-| `Dispatchers.Unconfined` | 不限定，恢复在调用者线程 | 无 | 测试、少数需要「就地执行」的场景 |
+| `Dispatchers.Main` | Main / UI thread | 1 | Updating UI, manipulating Views |
+| `Dispatchers.IO` | IO threads in the shared pool | 64 by default, or core count if larger | Blocking IO such as disk, network, database |
+| `Dispatchers.Default` | Computational threads in the shared pool | CPU core count, minimum 2 | CPU-intensive work such as sorting, parsing, encryption |
+| `Dispatchers.Unconfined` | Unconfined; resumes on the caller's thread | None | Tests and the rare cases needing "execute in place" |
 
-`IO` 与 `Default` 的线程是**同一批**（`DefaultScheduler` 的 `CoroutineScheduler`），只是 `IO` 使用不同的任务队列与并发限制。这意味着把 CPU 密集任务丢进 `IO` 并不会获得更多算力，只会占满 IO 的并发名额。
+The threads of `IO` and `Default` are **the same set** (the `CoroutineScheduler` of `DefaultScheduler`); `IO` just uses a different task queue and concurrency limit. This means dumping CPU-intensive tasks into `IO` does not give you more computing power, it only fills up IO's concurrency slots.
 
-### 为什么 IO 需要弹性
+### Why IO Needs Elasticity
 
-阻塞 IO 的线程大部分时间在等待，所以并行度可以远高于核数；但如果无限制膨胀，线程上下文切换本身会成为瓶颈。Kotlin 1.6 起可以用 `Dispatchers.IO.limitedParallelism(n)` 给数据库、文件等特定资源单独划出配额，避免「一类慢 IO 拖垮所有 IO 任务」。
+Blocking IO threads mostly spend their time waiting, so parallelism can be much higher than the core count; but if it grows without limit, thread context switching itself becomes a bottleneck. Since Kotlin 1.6 you can use `Dispatchers.IO.limitedParallelism(n)` to carve out a separate quota for specific resources such as databases or files, preventing "one kind of slow IO from dragging down all IO tasks".
 
-### withContext 与 launch 的差别
+### The Difference Between withContext and launch
 
-| 写法 | 是否新协程 | 是否切回原调度器 | 是否阻塞 | 异常传播 |
+| Syntax | New coroutine? | Switches back to original dispatcher? | Blocking? | Exception propagation |
 | --- | --- | --- | --- | --- |
-| `withContext(IO) { }` | 否，同一协程内 | 是，自动切回 | 挂起而非阻塞 | 直接抛给调用方 |
-| `launch(IO) { }` | 是，子协程 | 否 | 不阻塞 | 走父协程传播 |
-| `GlobalScope.launch(IO) { }` | 是，游离协程 | 否 | 不阻塞 | 无人接管 |
+| `withContext(IO) { }` | No, within the same coroutine | Yes, switches back automatically | Suspends rather than blocks | Thrown directly to the caller |
+| `launch(IO) { }` | Yes, a child coroutine | No | Non-blocking | Propagates through the parent coroutine |
+| `GlobalScope.launch(IO) { }` | Yes, a detached coroutine | No | Non-blocking | Nobody handles it |
 
-所以「拿到结果再更新 UI」必须用 `withContext`；只需要「发出去就不管」才用 `launch`。
+Therefore, "get the result and then update the UI" must use `withContext`; use `launch` only when you "fire and forget".
 
-### 调度器不该硬编码
+### Dispatchers Should Not Be Hardcoded
 
-直接写 `Dispatchers.IO` 会让单元测试无法替换成 `TestDispatcher`。工程上应把调度器作为构造参数注入（`private val io: CoroutineDispatcher = Dispatchers.IO`），测试时传入 `StandardTestDispatcher` 就能让虚拟时间生效。
+Writing `Dispatchers.IO` directly makes it impossible to substitute a `TestDispatcher` in unit tests. In production code, inject dispatchers as constructor parameters (`private val io: CoroutineDispatcher = Dispatchers.IO`); passing `StandardTestDispatcher` in tests makes virtual time work.
 
-## 三、执行流程图
+## 3. Execution Flowchart
 
 ```mermaid
 sequenceDiagram
-    participant Main as "主线程 Main"
-    participant IO as "IO 线程池"
-    participant Default as "CPU 线程池"
-    Main->>Main: "launch 在主线程启动协程"
-    Main->>IO: "withContext IO 挂起并投递任务"
-    IO->>IO: "执行文件读写，线程阻塞"
-    IO-->>Main: "任务完成，调度回原上下文 Main"
-    Main->>Default: "withContext Default 投递计算任务"
-    Default->>Default: "执行 JSON 解析，CPU 密集"
-    Default-->>Main: "返回结果，继续在主线程更新 UI"
+    participant Main as "Main thread"
+    participant IO as "IO thread pool"
+    participant Default as "CPU thread pool"
+    Main->>Main: "launch starts the coroutine on the main thread"
+    Main->>IO: "withContext IO suspends and posts the task"
+    IO->>IO: "Perform file read/write, thread blocks"
+    IO-->>Main: "Task done, dispatch back to original context Main"
+    Main->>Default: "withContext Default posts the compute task"
+    Default->>Default: "Perform JSON parsing, CPU intensive"
+    Default-->>Main: "Return result, continue updating UI on the main thread"
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例：主线程直接做文件读写，或者在 IO 里做 CPU 密集计算再回主线程。
+Counterexamples: doing file read/write directly on the main thread, or doing CPU-intensive computation in IO and then returning to the main thread.
 
 ```kotlin
-// 反例一：主线程阻塞读文件，直接 ANR 风险
+// Counterexample 1: blocking file read on the main thread, direct ANR risk
 fun loadConfig(): String {
-    return File("config.json").readText()   // 主线程做磁盘 IO
+    return File("config.json").readText()   // Disk IO on the main thread
 }
 
-// 反例二：用回调地狱的方式手动切线程，容易漏掉切回主线程
+// Counterexample 2: manually switching threads callback-hell style, easy to forget switching back to the main thread
 fun loadAsync(callback: (String) -> Unit) {
     Thread {
         val text = File("config.json").readText()
-        // 仍在子线程，直接更新 UI 会抛 CalledFromWrongThreadException
+        // Still on a background thread; updating UI here throws CalledFromWrongThreadException
         callback(text)
     }.start()
 }
 ```
 
-正例一：`withContext(IO)` 执行阻塞 IO 并自动切回，`Default` 承担解析计算。
+Good example 1: `withContext(IO)` performs blocking IO and switches back automatically, while `Default` handles parsing computation.
 
 ```kotlin
 class ConfigRepository(
-    // 调度器注入，测试时可替换为 TestDispatcher
+    // Injected dispatchers, replaceable with TestDispatcher in tests
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val cpu: CoroutineDispatcher = Dispatchers.Default,
 ) {
     suspend fun load(): Config = withContext(io) {
-        // 这里是 IO 线程，可以放心阻塞
+        // This is an IO thread, safe to block here
         val raw = File("config.json").readText()
-        // 解析属于 CPU 密集，再切到 Default
+        // Parsing is CPU intensive, switch to Default
         withContext(cpu) {
             json.decodeFromString<Config>(raw)
         }
-    }   // 退出时自动切回调用方的调度器
+    }   // Automatically switches back to the caller's dispatcher on exit
 }
 
 fun loadInUi(scope: CoroutineScope, repo: ConfigRepository) {
-    scope.launch {                 // 默认继承 scope 的调度器，通常已是 Main
-        val config = repo.load()   // 挂起，不阻塞主线程
-        textView.text = config.name  // 回到主线程，可以安全更新 UI
+    scope.launch {                 // Inherits the scope's dispatcher by default, usually already Main
+        val config = repo.load()   // Suspends, does not block the main thread
+        textView.text = config.name  // Back on the main thread, safe to update UI
     }
 }
 ```
 
-正例二：给特定资源单独限流，避免某类慢 IO 打满整个 IO 池。
+Good example 2: throttle a specific resource separately to prevent one kind of slow IO from saturating the whole IO pool.
 
 ```kotlin
-// 数据库操作单独限制并发为 4，避免大文件上传把连接池占满
+// Limit database operations to 4 concurrent tasks, so large file uploads do not exhaust the connection pool
 private val dbDispatcher = Dispatchers.IO.limitedParallelism(4)
 
 suspend fun queryUsers(): List<User> = withContext(dbDispatcher) {
-    database.userDao().getAll()      // 阻塞调用，运行在受限的 IO 线程上
+    database.userDao().getAll()      // Blocking call running on the limited IO threads
 }
 
-// 网络请求用普通 IO
+// Network requests use plain IO
 suspend fun fetchRemote(): List<User> = withContext(Dispatchers.IO) {
     api.users()
 }
 
-// 需要并行跑多个独立任务时，用 Default 提高 CPU 利用率
+// When multiple independent tasks need to run in parallel, use Default to raise CPU utilization
 suspend fun preprocess(images: List<ByteArray>): List<ByteArray> =
     withContext(Dispatchers.Default) {
-        images.map { it.compress() }   // CPU 密集，可用核数级并行
+        images.map { it.compress() }   // CPU intensive, can use core-count-level parallelism
     }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| `Dispatchers.IO` 与 `Default` 是两套独立线程池 | 共享同一批线程，只是队列与并发限制不同；CPU 密集任务丢进 IO 不会更快 |
-| `withContext` 会阻塞当前线程直到任务完成 | 它是挂起函数，释放线程；阻塞的只有真正执行 IO 的那个线程 |
-| 在 IO 里更新 UI 只要快就没问题 | View 操作必须在主线程，跨线程更新会抛 `CalledFromWrongThreadException`（Android 校验） |
-| `Dispatchers.Main` 在任何环境都可用 | 非 Android/未引入 `kotlinx-coroutines-android` 时会抛 `IllegalStateException`，单测里应替换为 `TestDispatcher` |
-| 硬编码 `Dispatchers.IO` 便于阅读 | 难以测试，无法注入虚拟时间；应作为构造参数提供默认值 |
-| 协程里调 `Thread.sleep` 等价于 `delay` | `Thread.sleep` 阻塞线程，`delay` 只挂起协程并释放线程，前者会耗尽 IO 池 |
+| `Dispatchers.IO` and `Default` are two independent thread pools | They share the same set of threads, differing only in queues and concurrency limits; CPU-intensive tasks are not faster in IO |
+| `withContext` blocks the current thread until the task completes | It is a suspending function that releases the thread; only the thread actually performing IO blocks |
+| Updating UI inside IO is fine as long as it is fast | View operations must be on the main thread; cross-thread updates throw `CalledFromWrongThreadException` (Android check) |
+| `Dispatchers.Main` is available in any environment | Throws `IllegalStateException` outside Android or without `kotlinx-coroutines-android`; replace it with `TestDispatcher` in unit tests |
+| Hardcoding `Dispatchers.IO` is more readable | Hard to test, cannot inject virtual time; provide it as a constructor parameter with a default value |
+| Calling `Thread.sleep` in a coroutine is equivalent to `delay` | `Thread.sleep` blocks the thread, while `delay` only suspends the coroutine and frees the thread; the former can exhaust the IO pool |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能说出 `IO` 与 `Default` 的并行度数量级，以及为什么 IO 可以远大于核数。
-- [ ] 能区分 `withContext` 与 `launch(dispatcher)` 在「是否切回」上的行为差异。
-- [ ] 能写出「IO 读文件 → Default 解析 → 回主线程更新」的三段式代码。
-- [ ] 能解释为什么调度器要作为构造参数注入，以及测试时如何替换。
+- [ ] Can state the order of magnitude of parallelism for `IO` and `Default`, and why IO can be much larger than the core count.
+- [ ] Can distinguish the behavior of `withContext` and `launch(dispatcher)` regarding "switching back".
+- [ ] Can write the three-stage code "IO reads file → Default parses → back to main thread to update".
+- [ ] Can explain why dispatchers should be injected as constructor parameters, and how to substitute them in tests.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

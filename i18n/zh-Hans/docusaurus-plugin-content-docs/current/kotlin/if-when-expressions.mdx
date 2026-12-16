@@ -1,0 +1,165 @@
+---
+title: "if / when 表达式：把分支当值来用"
+sidebar_position: 7
+sidebar_label: "if / when 表达式"
+description: "讲清 if 与 when 作为表达式时的返回类型、when 的四种分支形式、无参 when 的多条件写法，以及穷尽性检查在不同 Kotlin 版本下的差异。"
+---
+
+# if / when 表达式
+
+> 首页条目：**if / when 表达式 —— 有返回值；`when` 支持无参形式当作多分支条件**
+
+## 一、核心结论
+
+1. Kotlin 的 `if` 是**表达式**，`val x = if (c) a else b` 合法，因此语言里没有 Java 的三元运算符 `? :`；`if` 没有 `else` 时结果类型是 `Unit`。
+2. `when` 同时是语句与表达式：放在赋值、`return`、参数位置时**必须穷尽**（有 `else` 或覆盖全部子类型），作为纯语句时自 Kotlin 1.7 起对 `sealed`、枚举、`Boolean`、`Unit` 的非穷尽写法会报错（1.6 只是警告）。
+3. 无参形式 `when { cond1 -> ...; else -> ... }` 每个分支是一个布尔表达式，按书写顺序求值、命中即止，适合替代多层 `if-else if` 链，可读性与「不会漏掉 else」的强制检查都更好。
+
+## 二、原理拆解
+
+### 2.1 表达式位置 vs 语句位置
+
+| 位置 | 例子 | 是否必须穷尽 | 结果类型 |
+| --- | --- | --- | --- |
+| 赋值 | `val x = when (v) { ... }` | 必须 | 各分支的公共上界 |
+| 函数体（表达式体） | `fun f() = if (c) 1 else 2` | 必须 | 同上 |
+| 作为实参 | `println(when (v) { ... })` | 必须 | 同上 |
+| 单独一行语句 | `when (v) { ... }` | 1.7 起对 sealed / 枚举 / Boolean 报错 | `Unit` |
+| `if` 无 else | `if (c) doX()` | 不适用 | `Unit` |
+
+分支的结果类型取**公共上界**：`when { ... -> 1; ... -> "s" }` 得到 `Any`；某分支是 `null` 或 `throw` 时，上界分别变可空或忽略该分支（`Nothing` 是所有类型的子类型）。
+
+### 2.2 when 的四种分支条件
+
+| 分支形式 | 写法示例 | 说明 |
+| --- | --- | --- |
+| 常量 | `0, 1 ->` | 多个值用逗号合并，等价于命中任一 |
+| 任意表达式 | `someExpr ->` | 每个分支可以是函数调用，按顺序求值 |
+| 区间 / 集合包含 | `in 1..10 ->`、`in valid ->` | 语法上就是 `contains`，区间用 `in` 前缀 |
+| 类型检查 | `is String ->` | 配合智能转换，`!is` 也可用 |
+
+`when` 的 subject 也可以是一个声明：`when (val n = parse(input)) { ... }`（Kotlin 1.3 起），`n` 在分支内可见，省掉一次临时变量并能触发智能转换。
+
+### 2.3 求值顺序与副作用
+
+`when` 分支自上而下匹配，**命中第一个就停止**，不存在 C 语言的 fallthrough。因此：
+
+- 有副作用的 subject 表达式只求值一次（`when (nextToken())` 只调用一次）。
+- 分支条件本身是表达式时也不一定全部求值：只有前面的分支都没命中才会继续求值后面的条件。
+- `else` 必须放在最后一行，否则编译报错。
+
+### 2.4 加上 else 会吃掉穷尽性检查
+
+对 `sealed` 类型写 `when`，正确的做法是**不写 `else`**：这样新增子类型时编译器会在每个 `when` 处报「when expression must be exhaustive」，逼你处理新分支。一旦顺手加了 `else -> Unit`，这个保护就彻底失效，新状态被静默吞掉——这是 Android 里 UI 状态丢失的常见根因。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["进入 if 或 when"] --> B{"是 if 吗"}
+    B -- "是" --> C{"条件为真吗"}
+    C -- "真" --> D["取 then 分支的值"]
+    C -- "假" --> E{"存在 else 分支吗"}
+    E -- "存在" --> F["取 else 的值"]
+    E -- "不存在" --> G["整体类型为 Unit"]
+    B -- "否" --> H["求值 when 的 subject"]
+    H --> I["按书写顺序匹配分支条件"]
+    I --> J{"命中某个分支吗"}
+    J -- "是" --> K["取该分支的值 停止匹配"]
+    J -- "否" --> L{"有 else 分支吗"}
+    L -- "有" --> M["取 else 的值"]
+    L -- "没有" --> N{"处于表达式位置"}
+    N -- "是" --> O["编译错误 when must be exhaustive"]
+    N -- "否" --> P["1.7 起对 sealed 与枚举报错"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例：多层 `if-else` 嵌套、用 `var` 承接结果、对 sealed 类型随手加 `else`。
+
+```kotlin
+sealed interface OrderState {
+    object Created : OrderState
+    data class Paid(val amount: Double) : OrderState
+    data class Failed(val reason: String) : OrderState
+}
+
+fun describeBad(state: OrderState): String {
+    var text = ""
+    // 反例 1：重复判断同一个值，嵌套层级随分支增加
+    if (state is OrderState.Paid) {
+        if (state.amount > 0) {
+            text = "已支付 ${state.amount}"
+        } else {
+            text = "金额异常"
+        }
+    } else if (state is OrderState.Failed) {
+        text = "失败 ${state.reason}"
+    } else if (state is OrderState.Created) {
+        text = "已创建"
+    } else {
+        // 反例 2：else 吃掉穷尽性检查，新增子类型时这里静默返回空串
+        text = ""
+    }
+    return text
+}
+```
+
+正例一：用 `when` 表达式 + 无 `else`，让编译器保证穷尽。
+
+```kotlin
+fun describe(state: OrderState): String = when (state) {
+    OrderState.Created -> "已创建"                       // object 子类型直接写名字
+    is OrderState.Paid -> if (state.amount > 0) "已支付 ${state.amount}" else "金额异常"
+    is OrderState.Failed -> "失败 ${state.reason}"
+    // 不写 else：新增 OrderState 子类型时，编译器会在这里报非穷尽
+}
+```
+
+正例二：无参 `when` 当作多条件守卫，比 `if-else if` 链更整齐，也强制处理兜底。
+
+```kotlin
+fun shippingFee(total: Double, vip: Boolean, remote: Boolean): Double = when {
+    total >= 99.0 -> 0.0                                  // 满额包邮，最先命中
+    vip && !remote -> 0.0                                 // VIP 且非偏远
+    remote -> 15.0
+    else -> 8.0                                           // 无参 when 作为表达式时 else 必须写
+}
+```
+
+正例三：把 `try` 与 `when` 组合，把解析失败也表达成值而不是异常流。
+
+```kotlin
+fun parseLevel(raw: String?): Int {
+    // when 的 subject 可以直接带声明，n 在分支内可用且已智能转换
+    return when (val n = raw?.trim()?.toIntOrNull()) {
+        null -> 0
+        in Int.MIN_VALUE..0 -> 0                          // 负数与 0 归为 0
+        in 1..5 -> n
+        else -> 5                                          // 超出范围封顶
+    }
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| Kotlin 有三元运算符 | 没有，`? :` 不合法，用 `if (c) a else b` 表达 |
+| `when` 是语句不能用返回值 | 它同时是表达式，可直接赋值、作为实参、直接 `return` |
+| 给 sealed 的 `when` 加 `else` 更安全 | 恰恰相反，`else` 会让新增子类型时不再报错，状态被静默吞掉 |
+| 无参 `when` 可以不写 `else` | 作为表达式时必须写 `else`，否则编译失败 |
+| 分支里的常量可以重复 | 重复常量会报错或产生不可达警告，父子类型分支顺序写反则会静默走错 |
+| 分支会自动往下穿透 | Kotlin 没有 fallthrough，命中即止；需要共享逻辑要显式合并条件或抽函数 |
+
+## 六、自测清单
+
+- [ ] 能说明 `if` 没有 `else` 时的结果类型，以及它为什么不能赋给非 `Unit` 变量。
+- [ ] 能写出 `when` 的四种分支形式各一个例子，并指出哪种能触发智能转换。
+- [ ] 能解释为什么对 `sealed` 类型的 `when` 不应该写 `else`。
+- [ ] 知道 Kotlin 1.7 起非穷尽 `when` 语句的行为变化，以及它影响哪些类型。
+
+## 延伸阅读
+
+- 返回分区索引 [Kotlin 语言基础](/docs/kotlin)
+- 返回首页总览 [知识清单](/)

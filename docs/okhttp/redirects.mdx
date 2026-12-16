@@ -1,97 +1,97 @@
 ---
-title: "重定向：followRedirects 的默认行为与自定义策略"
+title: "Redirects: followRedirects Default Behavior and Custom Policies"
 sidebar_position: 25
-sidebar_label: "重定向"
-description: "讲清 OkHttp 自动跟随重定向的规则、上限与跨域处理，以及关闭自动跟随后的自定义策略写法。"
+sidebar_label: "Redirects"
+description: "Explains OkHttp's rules for automatically following redirects, the limit and cross-origin handling, and how to write a custom policy after turning off automatic following."
 ---
 
-# 重定向
+# Redirects
 
-> 首页条目：**重定向 —— followRedirects / followSslRedirects、自定义重定向策略**
+> Home entry: **Redirects — followRedirects / followSslRedirects, custom redirect policies**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. `OkHttpClient.Builder.followRedirects(true)` 与 `followSslRedirects(true)` **默认都是开启**，OkHttp 会自动跟随 3xx 并帮你读取 `Location`；跟随链由 `RetryAndFollowUpInterceptor` 统一管理，上限是 `MAX_FOLLOW_UPS = 21`，超限抛 `ProtocolException: Too many follow-up requests`。
-2. `followRedirects` 控制是否跟随 **3xx**；`followSslRedirects` 单独控制 **HTTPS ↔ HTTP 跨协议跳转**。后者关掉后，HTTPS 站点的 302 跳到 HTTP 不会被自动跟随（防降级）。
-3. 301/302/303 会把非 GET 请求**改写成 GET 并丢弃请求体**，只有 307/308 才保持原方法与 body；如果 body 是 `isOneShot()` 的一次性流，跟随 307/308 会直接抛 `ProtocolException`。
+1. `OkHttpClient.Builder.followRedirects(true)` and `followSslRedirects(true)` are **both enabled by default**. OkHttp automatically follows 3xx responses and reads `Location` for you; the follow-up chain is managed centrally by `RetryAndFollowUpInterceptor`, with a limit of `MAX_FOLLOW_UPS = 21`; exceeding it throws `ProtocolException: Too many follow-up requests`.
+2. `followRedirects` controls whether to follow **3xx**; `followSslRedirects` separately controls **HTTPS ↔ HTTP cross-protocol jumps**. When the latter is off, a 302 from an HTTPS site to HTTP is not followed automatically (preventing downgrade).
+3. 301/302/303 **rewrite non-GET requests to GET and discard the request body**; only 307/308 preserve the original method and body. If the body is a one-shot stream with `isOneShot()`, following 307/308 throws `ProtocolException` directly.
 
-## 二、原理拆解
+## 2. How It Works
 
 ```kotlin
-fun followRedirects(followRedirects: Boolean): Builder      // 默认 true
-fun followSslRedirects(followRedirects: Boolean): Builder   // 默认 true
+fun followRedirects(followRedirects: Boolean): Builder      // default true
+fun followSslRedirects(followRedirects: Boolean): Builder   // default true
 ```
 
-`RetryAndFollowUpInterceptor.followUpRequest()` 对 3xx 的处理规则：
+How `RetryAndFollowUpInterceptor.followUpRequest()` handles 3xx:
 
-| 状态码 | 语义 | OkHttp 的跟随行为 |
+| Status Code | Meaning | OkHttp Follow Behavior |
 | --- | --- | --- |
-| 300 | Multiple Choices | 有 `Location` 时跟随，语义模糊，实际很少用 |
-| 301 | Moved Permanently | 跟随；非 GET/HEAD 改写为 GET 并丢弃 body |
-| 302 | Found | 同上，POST 登录后跳转变 GET 是最常见的"参数丢失"来源 |
-| 303 | See Other | 强制改写为 GET，用于 POST 后跳转结果页 |
-| 307 | Temporary Redirect | 保持原方法与 body，要求 body 可重复写 |
-| 308 | Permanent Redirect | 同 307，但语义为永久 |
-| 304 | Not Modified | **不是重定向**，属于缓存协商，不进这段逻辑 |
+| 300 | Multiple Choices | Follows when `Location` is present; semantics are ambiguous and rarely used in practice |
+| 301 | Moved Permanently | Follows; non-GET/HEAD is rewritten to GET and the body is discarded |
+| 302 | Found | Same as above; a POST login redirecting as GET is the most common source of "missing parameters" |
+| 303 | See Other | Forcibly rewritten to GET, used to redirect to a result page after POST |
+| 307 | Temporary Redirect | Preserves the original method and body; requires the body to be repeatable |
+| 308 | Permanent Redirect | Same as 307, but with permanent semantics |
+| 304 | Not Modified | **Not a redirect**; it belongs to cache negotiation and does not enter this logic |
 
-跟随过程中的几个隐含行为：
+A few implicit behaviors during following:
 
-| 行为 | 说明 |
+| Behavior | Description |
 | --- | --- |
-| `Location` 解析 | 用 `request.url.resolve(location)`，支持相对路径 `../v2/user` |
-| 跨主机时删除鉴权头 | 主机变化时 OkHttp 会移除 `Authorization`，避免凭证泄漏到第三方域 |
-| 应用拦截器只执行一次 | 重定向发生在应用拦截器**之内**，网络拦截器则会执行多次 |
-| 中间响应自动关闭 | 每次跟随前 OkHttp 会 `closeQuietly(response.body)`，无需手动关 |
-| 请求体复用限制 | 307/308 需要重新发送 body，一次性流会抛 `ProtocolException` |
+| `Location` parsing | Uses `request.url.resolve(location)`, supporting relative paths like `../v2/user` |
+| Removing auth headers across hosts | When the host changes, OkHttp removes `Authorization` to avoid leaking credentials to third-party domains |
+| Application interceptors run only once | Redirects happen **inside** application interceptors, while network interceptors run multiple times |
+| Intermediate responses are closed automatically | Before each follow, OkHttp calls `closeQuietly(response.body)`; no manual close needed |
+| Request body reuse limits | 307/308 need to resend the body; a one-shot stream throws `ProtocolException` |
 
-## 三、执行流程图
+## 3. Execution Flow Diagram
 
 ```mermaid
 flowchart TD
-    A["发起请求"] --> B["收到响应"]
-    B --> C{"状态码是否 3xx"}
-    C -->|"否"| D["正常返回响应"]
-    C -->|"是"| E{"followRedirects 是否开启"}
-    E -->|"否"| F["原样返回 3xx 给业务层"]
-    E -->|"是"| G{"Location 是否存在"}
-    G -->|"否"| D
-    G -->|"是"| H["resolve 得到绝对 URL"]
-    H --> I{"跨 HTTPS 与 HTTP 且未开启 followSslRedirects"}
-    I -->|"是"| F
-    I -->|"否"| J["followUpCount 是否超过 21"]
-    J -->|"是"| K["抛 ProtocolException"]
-    J -->|"否"| L{"状态码是否为 301 302 303"}
-    L -->|"是"| M["改写为 GET 并丢弃 body"]
-    L -->|"否"| N["保持原方法与 body"]
-    M --> O["主机变化时移除 Authorization 后重发"]
+    A["Send request"] --> B["Receive response"]
+    B --> C{"Is the status code 3xx?"}
+    C -->|"No"| D["Return response normally"]
+    C -->|"Yes"| E{"Is followRedirects enabled?"}
+    E -->|"No"| F["Return 3xx as-is to the business layer"]
+    E -->|"Yes"| G{"Does Location exist?"}
+    G -->|"No"| D
+    G -->|"Yes"| H["resolve to get the absolute URL"]
+    H --> I{"Crosses HTTPS and HTTP with followSslRedirects off"}
+    I -->|"Yes"| F
+    I -->|"No"| J{"Does followUpCount exceed 21?"}
+    J -->|"Yes"| K["Throw ProtocolException"]
+    J -->|"No"| L{"Is the status code 301 302 303?"}
+    L -->|"Yes"| M["Rewrite to GET and discard body"]
+    L -->|"No"| N["Keep original method and body"]
+    M --> O["Remove Authorization if host changed, then resend"]
     N --> O
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例：默认跟随 + POST 表单，结果服务端回 302 后请求变成 GET，参数全部丢失，还以为是服务端 bug。
+Bad example: default following plus a POST form. After the server responds with 302, the request turns into a GET, all parameters are lost, and you might think it's a server bug.
 
 ```kotlin
-// 反例：依赖默认重定向，POST 被 302 改写成 GET
+// Bad example: relying on default redirects; POST is rewritten to GET by 302
 fun submit(form: FormBody) {
     val request = Request.Builder()
-        .url("$BASE/submit")     // 服务端配置了 302 跳转到 /submit/result
+        .url("$BASE/submit")     // the server is configured to 302 redirect to /submit/result
         .post(form)
         .build()
     client.newCall(request).execute().use { response ->
-        // 服务端实际收到的是 GET，body 为空，业务上表现为"参数丢失"
+        // The server actually receives a GET with an empty body, which manifests as "missing parameters"
         log("final url = ${response.request.url}, method = ${response.request.method}")
     }
 }
 ```
 
-正例一：关闭自动跟随，手动控制跳转次数与请求方法，跨域时主动丢弃鉴权头。
+Good example 1: turn off automatic following, manually control the hop count and request method, and actively drop auth headers across origins.
 
 ```kotlin
-// 正例一：显式控制重定向
+// Good example 1: explicit control of redirects
 val noRedirectClient = OkHttpClient.Builder()
-    .followRedirects(false)        // 3xx 原样返回，由调用方决策
-    .followSslRedirects(false)     // 不允许 HTTPS 降级到 HTTP
+    .followRedirects(false)        // 3xx returned as-is, leaving the decision to the caller
+    .followSslRedirects(false)     // do not allow HTTPS downgrade to HTTP
     .build()
 
 fun executeFollowing(request: Request, maxHops: Int = 5): Response {
@@ -104,33 +104,33 @@ fun executeFollowing(request: Request, maxHops: Int = 5): Response {
         val location = response.header("Location") ?: return response
         if (++hops > maxHops) {
             response.close()
-            throw ProtocolException("重定向次数超过 $maxHops")
+            throw ProtocolException("Redirect count exceeded $maxHops")
         }
 
         val next = current.url.resolve(location) ?: return response
 
         val keepMethod = response.code == 307 || response.code == 308
         current = if (keepMethod) {
-            current.newBuilder().url(next).build()          // 保持方法与 body
+            current.newBuilder().url(next).build()          // keep method and body
         } else {
-            current.newBuilder().url(next).get().build()    // 301/302/303 转 GET
+            current.newBuilder().url(next).get().build()    // 301/302/303 become GET
         }
-        response.close()   // 中间响应必须关闭
+        response.close()   // intermediate responses must be closed
     }
 }
 ```
 
-正例二：保留自动跟随，但加一道"只允许同域"的守卫，防止被跳到非预期域名。
+Good example 2: keep automatic following but add a "same host only" guard to prevent being redirected to an unexpected domain.
 
 ```kotlin
-// 正例二：同域守卫 + 禁止 HTTPS 降级
+// Good example 2: same-host guard + forbid HTTPS downgrade
 class SameHostGuard(private val allowedHost: String) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val response = chain.proceed(chain.request())
         val finalHost = response.request.url.host
         if (finalHost != allowedHost) {
-            response.close()   // 关闭后再抛，避免连接泄漏
-            throw IOException("拒绝跨域重定向到 $finalHost")
+            response.close()   // close before throwing to avoid connection leaks
+            throw IOException("Refusing cross-origin redirect to $finalHost")
         }
         return response
     }
@@ -138,29 +138,29 @@ class SameHostGuard(private val allowedHost: String) : Interceptor {
 
 val client = OkHttpClient.Builder()
     .followRedirects(true)
-    .followSslRedirects(false)                 // HTTPS 站点不会被跳到 HTTP
+    .followSslRedirects(false)                 // HTTPS sites will not be redirected to HTTP
     .addInterceptor(SameHostGuard("api.example.com"))
     .build()
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Fact |
 | --- | --- |
-| 以为 `followRedirects(false)` 能通过拦截器改回来 | 是否跟随由 client 配置决定，拦截器里改不了，必须 `client.newBuilder().followRedirects(false)` |
-| 认为 302 会保留 POST body | 301/302/303 一律改写为 GET；要保留方法与 body 只有 307/308 |
-| 用一次性流 body 跟随 307 | OkHttp 需要重发 body，`isOneShot()` 的 body 会抛 `ProtocolException` |
-| 以为重定向会保留 `Authorization` | 跨主机时会移除该头，需要自己在新请求里补回 |
-| 手写重定向却忘了关闭中间响应 | 不 `close()` 会占满连接池，最终表现为"跳转几次后请求挂起" |
-| 以为 `followSslRedirects` 控制所有 HTTP/HTTPS 混用 | 它只管重定向过程中的协议切换；请求本身的明文访问还受 `ConnectionSpec.CLEARTEXT` 约束 |
+| Thinking `followRedirects(false)` can be reverted via an interceptor | Whether to follow is determined by client configuration and cannot be changed in an interceptor; use `client.newBuilder().followRedirects(false)` |
+| Thinking 302 preserves the POST body | 301/302/303 are always rewritten to GET; only 307/308 preserve the method and body |
+| Following 307 with a one-shot stream body | OkHttp needs to resend the body; an `isOneShot()` body throws `ProtocolException` |
+| Thinking redirects preserve `Authorization` | The header is removed across hosts; you need to add it back in the new request yourself |
+| Hand-writing redirects but forgetting to close intermediate responses | Not calling `close()` exhausts the connection pool, eventually showing up as "requests hang after a few redirects" |
+| Thinking `followSslRedirects` controls all HTTP/HTTPS mixing | It only governs protocol switches during redirects; cleartext access for the request itself is still constrained by `ConnectionSpec.CLEARTEXT` |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能说出 `followRedirects` 与 `followSslRedirects` 的默认值及各自负责的范围。
-- [ ] 能列出 301/302/303 与 307/308 在请求方法、body 上的差异。
-- [ ] 知道 `MAX_FOLLOW_UPS = 21` 与 `ProtocolException: Too many follow-up requests` 的关系。
-- [ ] 能手写一个带跳转上限、跨域丢弃鉴权头、关闭中间响应的重定向循环。
+- [ ] Can state the default values of `followRedirects` and `followSslRedirects` and what each governs.
+- [ ] Can list the differences between 301/302/303 and 307/308 in request method and body.
+- [ ] Knows the relationship between `MAX_FOLLOW_UPS = 21` and `ProtocolException: Too many follow-up requests`.
+- [ ] Can hand-write a redirect loop with a hop limit, auth-header removal across origins, and closing of intermediate responses.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

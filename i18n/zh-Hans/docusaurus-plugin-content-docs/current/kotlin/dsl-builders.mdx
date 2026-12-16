@@ -1,0 +1,216 @@
+---
+title: "DSL 与类型安全构建器：@DslMarker、带接收者 lambda 与 invoke 约定"
+sidebar_position: 43
+sidebar_label: "DSL 与类型安全构建器"
+description: "讲清带接收者 lambda 如何形成隐式接收者作用域、@DslMarker 如何阻止跨层误调用，以及 invoke 约定如何让配置块最后一步落地成对象。"
+---
+
+# DSL 与类型安全构建器
+
+> 首页条目：**DSL 与类型安全构建器 —— @DslMarker、带接收者 lambda、invoke 约定**
+
+## 一、核心结论
+
+1. 带接收者 lambda（`T.() -> Unit`）把接收者变成**隐式 this**，于是内部不用写 `this.` 就能访问方法——这是所有 Kotlin DSL 的语法基础。
+2. `@DslMarker` 是一个"注解的注解"，标注后同一 DSL 层级内的**外层接收者不可隐式访问**，从而避免 `table { tr { td { } } }` 中误在外层作用域调用 `td`。
+3. 构建器通常用一个接收者类收集配置、再通过 `invoke` 约定或 `apply` 返回最终对象；`@DslMarker` 只限制隐式访问，**显式写 `this@Outer` 仍然可以穿透**。
+
+## 二、原理拆解
+
+### 1. 带接收者 lambda 与普通 lambda 的差别
+
+| 写法 | 类型 | 内部如何访问成员 | 典型用途 |
+| --- | --- | --- | --- |
+| 普通 lambda | `(T) -> Unit` | 参数名，如 `it.name` | `forEach`、`map` |
+| 带接收者 lambda | `T.() -> Unit` | 隐式 this，直接 `name` | DSL 配置块、`apply`、`with` |
+| 带参 + 带接收者 | `T.(A) -> Unit` | `this` 是 T，参数是 A | 事件回调需要上下文 |
+| 多接收者 | 不支持 | 只能嵌套 | 用 `@DslMarker` 管理层级 |
+
+编译后两者都是 `Function1<T, Unit>`，区别只在**编译器如何生成 this 的绑定**。所以在 Kotlin 内部 `T.() -> Unit` 与 `(T) -> Unit` 可以互相转换，但源码层面不能混用。
+
+### 2. @DslMarker 的作用机制
+
+`@DslMarker` 只能标注**注解类**，被它标注的注解再贴到 DSL 接收者类上：
+
+```kotlin
+@DslMarker
+@Target(AnnotationTarget.CLASS, AnnotationTarget.TYPE)
+@Retention(AnnotationRetention.BINARY)
+annotation class HtmlDsl
+
+@HtmlDsl class Table { fun tr(block: Tr.() -> Unit) { } }
+@HtmlDsl class Tr { fun td(block: Td.() -> Unit) { } }
+@HtmlDsl class Td { fun text(s: String) { } }
+```
+
+效果是：在 `td { }` 内部，隐式接收者是 `Td`，而 `Tr` 与 `Table` 的成员**不会再被优先解析**。如果不加 `@DslMarker`，当 `Table`、`Tr` 都有 `text` 方法时，内层没定义的成员会自动回退到外层，写出 `table { tr { td { text("x") } } }` 看起来没问题，实际可能调到了 `Tr.text`，这是极其隐蔽的 bug。
+
+### 3. invoke 与构建器返回
+
+构建器有两种收尾方式：
+
+| 方式 | 形态 | 特点 |
+| --- | --- | --- |
+| `apply` 风格 | `fun table(block: Table.() -> Unit): Table = Table().apply(block)` | 直接返回接收者，最简单 |
+| `invoke` 约定 | `operator fun invoke(block: Table.() -> Unit): Table` | 让一个"工厂对象"可调用，如 `Router() { }` |
+| 分阶段构建 | `fun head(block: Head.() -> Unit)` 后再 `fun body(...)` | 能强制顺序，防止漏配必填项 |
+
+分阶段构建能做到"**漏写必填项就编译不过**"，这是类型安全 DSL 的最高形态：把"必填"编码成"只有调用了 `head()` 才能调用 `body()`"。代价是类数量增加、实现复杂。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["调用 table 函数"] --> B["创建 Table 实例作为接收者"]
+    B --> C["传入带接收者 lambda"]
+    C --> D{"lambda 内调用某个方法"}
+    D --> E{"当前接收者 Table 有该方法吗"}
+    E -- "有" --> F["解析到 Table 的成员并执行"]
+    E -- "没有" --> G{"@DslMarker 允许外层接收者回退吗"}
+    G -- "未标注 DslMarker" --> H["回退到外层接收者，可能调用错方法"]
+    G -- "已标注 DslMarker" --> I["外层接收者被隐藏，编译报错"]
+    F --> J["配置写入接收者内部状态"]
+    H --> J
+    J --> K{"配置块执行完毕"}
+    K --> L["apply 返回接收者或 invoke 构造最终对象"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+### 反例 1：手写链式 setter，可选参数爆炸
+
+```kotlin
+// 反例：参数一多就要靠 Builder 或大量命名参数，可读性差且容易漏配
+val request = HttpRequest(
+    url = "https://api.example.com/users",
+    method = "POST",
+    headers = mapOf("Content-Type" to "application/json"),
+    timeout = 30_000,
+    retry = 3,
+    body = null,
+    followRedirect = true
+)
+```
+
+### 反例 2：没有 @DslMarker，方法解析悄悄跑到外层
+
+```kotlin
+// 反例：Tr 与方法冲突，内层没定义时回退到 Table，行为与预期不符
+class Table {
+    fun text(s: String) = println("Table.text: $s")
+    fun tr(block: Tr.() -> Unit) = Tr().block()
+}
+
+class Tr {
+    fun td(block: () -> Unit) = block()
+}
+
+// 这里本意是打印 Tr 的内容，实际调到了 Table.text
+fun html(block: Table.() -> Unit) = Table().block()
+```
+
+### 正例 1：带接收者 lambda + @DslMarker
+
+```kotlin
+// 统一的 DSL 标记注解，BINARY 保留即可，运行时不需要读
+@DslMarker
+@Target(AnnotationTarget.CLASS, AnnotationTarget.TYPE)
+@Retention(AnnotationRetention.BINARY)
+annotation class HtmlDsl
+
+@HtmlDsl
+class Table {
+    private val rows = mutableListOf<Tr>()
+
+    fun tr(block: Tr.() -> Unit) {
+        val row = Tr()
+        row.block()          // 在 Tr 的接收者作用域里执行
+        rows.add(row)
+    }
+
+    fun render() = "<table>${rows.joinToString("") { it.render() }}</table>"
+}
+
+@HtmlDsl
+class Tr {
+    private val cells = mutableListOf<Td>()
+
+    fun td(block: Td.() -> Unit) {
+        val cell = Td()
+        cell.block()
+        cells.add(cell)
+    }
+
+    fun render() = "<tr>${cells.joinToString("") { it.render() }}</tr>"
+}
+
+@HtmlDsl
+class Td {
+    private var content = ""
+    fun text(s: String) { content = s }
+    fun render() = "<td>$content</td>"
+}
+
+// 顶层入口：apply 返回构建好的对象
+fun table(block: Table.() -> Unit): Table = Table().apply(block)
+```
+
+使用时的层级非常清晰，且由于 `@DslMarker`，在 `td { }` 里直接写 `tr { }` 会编译报错，必须退回到外层作用域：
+
+```kotlin
+val html = table {
+    tr {
+        td { text("第一格") }
+        td { text("第二格") }   // 这里调不到 Table.tr，层级被严格控制
+    }
+}.render()
+```
+
+### 正例 2：用 invoke 约定让工厂对象可调用
+
+```kotlin
+class Router {
+    private val routes = mutableMapOf<String, String>()
+
+    // 内部的配置接收者
+    class RouteBuilder {
+        var handler: String = ""
+    }
+
+    // operator invoke 让 Router 实例可以像函数一样接收配置块
+    operator fun invoke(block: Router.() -> Unit): Router = apply(block)
+
+    fun get(path: String, block: RouteBuilder.() -> Unit) {
+        routes[path] = RouteBuilder().apply(block).handler
+    }
+}
+
+val router = Router() {
+    get("/home") { handler = "HomeHandler" }
+    get("/detail") { handler = "DetailHandler" }
+}
+```
+
+另有一条实践原则：**DSL 适合表达"可选配置"，必填项应当留在普通函数参数里**（例如 `httpRequest(url: String) { ... }`），否则只能靠运行时 `require` 校验，丢掉了编译期保证。
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| `@DslMarker` 能阻止所有跨层访问 | 它只隐藏隐式接收者；显式写 `this@Outer.foo()` 依然可以调用 |
+| `@DslMarker` 可以直接标在普通类上 | 它只能标注注解类，普通类要通过被标注的注解间接生效 |
+| 带接收者 lambda 与普通 lambda 完全等价 | 字节码类型相似，但源码层面 this 绑定不同，不能互相传参 |
+| 递归调用一次就能拿到结果 | DSL 的接收者实例在配置块执行完才有完整状态，必须 `apply` 后再使用 |
+| 用了 DSL 就不需要文档 | DSL 的隐式作用域提高了书写效率，也提高了理解成本；复杂层级应补充示例 |
+| 构建器里可以放心做 IO | 配置块可能被多次执行或复用，IO 应放在构建完成后的显式方法里 |
+
+## 六、自测清单
+
+- [ ] 能写出一个带接收者 lambda 的签名，并解释它与 `(T) -> Unit` 的区别。
+- [ ] 能说明 `@DslMarker` 的正确标注方式（注解类 + `@Target` / `@Retention`）与它的生效范围。
+- [ ] 能举出没有 `@DslMarker` 时方法解析跑到外层的具体例子。
+- [ ] 能判断一个需求哪些字段该做成 DSL 配置项、哪些该做成必填参数。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

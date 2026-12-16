@@ -1,23 +1,23 @@
 ---
-title: "TLS 与证书：SSLSocketFactory、X509TrustManager 与自签名证书"
+title: "TLS & Certificates: SSLSocketFactory, X509TrustManager, and Self-Signed Certificates"
 sidebar_position: 17
-sidebar_label: "TLS 与证书"
-description: "讲清 OkHttp 的 TLS 配置入口、信任链校验流程，以及自签名证书与企业内网证书的正确处理方式。"
+sidebar_label: "TLS & Certificates"
+description: "Explains OkHttp's TLS configuration entry points, the trust-chain verification flow, and how to properly handle self-signed certificates and enterprise internal CA certificates."
 ---
 
-# TLS 与证书
+# TLS & Certificates
 
-> 首页条目：**TLS 与证书 —— SSLSocketFactory、X509TrustManager、自签名证书处理**
+> Home entry: **TLS & Certificates — SSLSocketFactory, X509TrustManager, and self-signed certificate handling**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. OkHttp 默认使用平台默认的 `SSLSocketFactory` 与 `X509TrustManager`（Android 上是系统根证书库），**不需要也不应该**手动配置；只有自签名、企业内网 CA、双向认证（mTLS）才需要替换。
-2. `sslSocketFactory(factory, trustManager)` 的两个参数**必须成对出现**：只换 SocketFactory 不传 TrustManager，OkHttp 4 会抛 `IllegalArgumentException`。原因是要用 TrustManager 去做 SNI 之外的主机名/证书链校验扩展。
-3. 自签名证书的正确做法是**把 CA 证书塞进自定义 `KeyStore`**（或 Android 的 `networkSecurityConfig`），而不是让 `checkServerTrusted` 空实现——后者等于把 HTTPS 降级成 HTTP。
+1. By default OkHttp uses the platform's default `SSLSocketFactory` and `X509TrustManager` (on Android, the system root certificate store); you **don't need to and shouldn't** configure them manually. Only self-signed certificates, enterprise internal CAs, and mutual TLS (mTLS) require replacement.
+2. The two parameters of `sslSocketFactory(factory, trustManager)` **must come as a pair**: replacing only the SocketFactory without passing a TrustManager makes OkHttp 4 throw `IllegalArgumentException`, because the TrustManager is used for hostname/certificate-chain verification extensions beyond SNI.
+3. The right way to handle self-signed certificates is to **put the CA certificate into a custom `KeyStore`** (or Android's `networkSecurityConfig`), not to leave `checkServerTrusted` empty — the latter downgrades HTTPS to HTTP.
 
-## 二、原理拆解
+## 2. How It Works
 
-TLS 在 OkHttp 里由 `ConnectionSpec` + `SSLSocketFactory` + `X509TrustManager` 三者共同决定，配置入口在 `OkHttpClient.Builder`：
+In OkHttp, TLS is jointly determined by `ConnectionSpec` + `SSLSocketFactory` + `X509TrustManager`, configured through `OkHttpClient.Builder`:
 
 ```kotlin
 fun sslSocketFactory(
@@ -25,108 +25,108 @@ fun sslSocketFactory(
   trustManager: X509TrustManager,
 ): Builder
 
-fun connectionSpecs(connectionSpecs: List<ConnectionSpec>): Builder   // 默认 MODERN_TLS + CLEARTEXT
+fun connectionSpecs(connectionSpecs: List<ConnectionSpec>): Builder   // Defaults to MODERN_TLS + CLEARTEXT
 ```
 
-握手时的校验顺序由 JSSE 与 OkHttp 共同完成：
+The verification order during the handshake is handled jointly by JSSE and OkHttp:
 
-| 阶段 | 执行者 | 失败表现 |
+| Stage | Performed by | Failure symptom |
 | --- | --- | --- |
-| 选择协议与套件 | `ConnectionSpec`（默认 `MODERN_TLS`：TLS 1.2+） | `SSLHandshakeException: Protocol ... is not supported` |
-| 证书链校验 | `X509TrustManager.checkServerTrusted(chain, authType)` | `SSLHandshakeException: Trust anchor for certification path not found` |
-| 主机名校验 | `OkHostnameVerifier`（除非设置 `hostnameVerifier`） | `SSLPeerUnverifiedException: Hostname ... not verified` |
-| 公钥固定校验 | `CertificatePinner`（可选） | `SSLPeerUnverifiedException: Certificate pinning failure` |
-| 双向认证 | 服务端要求 client certificate | `SSLHandshakeException: Received fatal alert: certificate_required` |
+| Selecting protocol and cipher suites | `ConnectionSpec` (defaults to `MODERN_TLS`: TLS 1.2+) | `SSLHandshakeException: Protocol ... is not supported` |
+| Certificate chain verification | `X509TrustManager.checkServerTrusted(chain, authType)` | `SSLHandshakeException: Trust anchor for certification path not found` |
+| Hostname verification | `OkHostnameVerifier` (unless a `hostnameVerifier` is set) | `SSLPeerUnverifiedException: Hostname ... not verified` |
+| Public key pinning | `CertificatePinner` (optional) | `SSLPeerUnverifiedException: Certificate pinning failure` |
+| Mutual TLS | Server requests a client certificate | `SSLHandshakeException: Received fatal alert: certificate_required` |
 
-`X509TrustManager` 三个方法的职责：
+Responsibilities of the three `X509TrustManager` methods:
 
-| 方法 | 调用时机 | 注意事项 |
+| Method | When it's called | Notes |
 | --- | --- | --- |
-| `checkServerTrusted(chain, authType)` | 每次握手校验服务端证书链 | 校验失败必须抛 `CertificateException`，空实现即"信任一切" |
-| `checkClientTrusted(chain, authType)` | 服务端校验客户端证书时 | 客户端侧通常不会被调用，但接口必须实现 |
-| `getAcceptedIssuers()` | JSSE 构建信任锚列表 | 返回 `emptyArray()` 在某些 TLS 实现下会导致握手中断 |
+| `checkServerTrusted(chain, authType)` | On every handshake to verify the server certificate chain | Must throw `CertificateException` on failure; an empty implementation means "trust everything" |
+| `checkClientTrusted(chain, authType)` | When the server verifies the client certificate | Usually not called on the client side, but the interface must still be implemented |
+| `getAcceptedIssuers()` | JSSE builds the list of trust anchors | Returning `emptyArray()` can abort the handshake under some TLS implementations |
 
-信任来源的四种选择：
+Four choices for trust sources:
 
-| 方案 | 信任范围 | 改动成本 | 适用场景 |
+| Option | Trust scope | Effort | Good for |
 | --- | --- | --- | --- |
-| 平台默认（不配置） | 系统根证书库 | 无 | 全部公网 HTTPS，**默认应选它** |
-| 自定义 `KeyStore` + `TrustManagerFactory` | 只有你放进去的 CA | 中，需要打包证书 | 企业内网、自建 CA |
-| Android `networkSecurityConfig` | 按域配置，可只对 debug 生效 | 低，纯 XML | Android 7+ 推荐做法 |
-| 信任所有证书（`checkServerTrusted` 空实现） | 任意证书 | 低 | **禁止**，会被任意中间人劫持 |
+| Platform default (no configuration) | System root store | None | All public HTTPS; **should be the default choice** |
+| Custom `KeyStore` + `TrustManagerFactory` | Only the CAs you add | Medium; must bundle certificates | Enterprise intranet, self-hosted CA |
+| Android `networkSecurityConfig` | Per-domain, can apply to debug only | Low; pure XML | Recommended approach on Android 7+ |
+| Trust all certificates (empty `checkServerTrusted`) | Any certificate | Low | **Forbidden**; vulnerable to interception by any man-in-the-middle |
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["发起 HTTPS 请求"] --> B["建立 TCP 连接"]
-    B --> C["SSLContext 创建 SSLSocket"]
-    C --> D["TLS 握手 使用 SNI 填入域名"]
-    D --> E["服务端返回证书链"]
-    E --> F["X509TrustManager 校验证书链"]
-    F --> G{"是否由受信 CA 签发"}
-    G -->|"否"| H["抛 SSLHandshakeException"]
-    G -->|"是"| I["OkHostnameVerifier 校验域名"]
-    I --> J{"域名是否匹配"}
-    J -->|"否"| K["抛 SSLPeerUnverifiedException"]
-    J -->|"是"| L["可选 CertificatePinner 校验公钥"]
-    L --> M["握手完成 开始发送请求"]
+    A["Initiate HTTPS request"] --> B["Establish TCP connection"]
+    B --> C["SSLContext creates SSLSocket"]
+    C --> D["TLS handshake, fills in domain via SNI"]
+    D --> E["Server returns certificate chain"]
+    E --> F["X509TrustManager verifies certificate chain"]
+    F --> G{"Issued by a trusted CA"}
+    G -->|"No"| H["Throw SSLHandshakeException"]
+    G -->|"Yes"| I["OkHostnameVerifier verifies domain"]
+    I --> J{"Domain matches"}
+    J -->|"No"| K["Throw SSLPeerUnverifiedException"]
+    J -->|"Yes"| L["Optional CertificatePinner verifies public key"]
+    L --> M["Handshake complete, start sending requests"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From the Problematic Version to the Correct Version
 
-反例：握手失败后不是补齐信任链，而是把请求降级成明文——这类"绕过去"的改法在代码评审里最常出现。
+Counter-example: when the handshake fails, instead of completing the trust chain, the request is downgraded to cleartext — this kind of "workaround" is the most common change seen in code review.
 
 ```kotlin
-// 反例：自签名证书握手失败后，直接允许明文连接
+// Counter-example: after a self-signed certificate handshake fails, allow cleartext connections
 val badClient = OkHttpClient.Builder()
-    .connectionSpecs(listOf(ConnectionSpec.CLEARTEXT))   // 只允许明文，等于放弃 TLS
+    .connectionSpecs(listOf(ConnectionSpec.CLEARTEXT))   // Cleartext only, which gives up TLS entirely
     .build()
-// 另一种更常见的"绕过去"是自定义 X509TrustManager 让 checkServerTrusted 永不抛异常，
-// 再配 hostnameVerifier { _, _ -> true }。这两种写法效果相同：中间人可解密并篡改全部流量。
+// Another, even more common "workaround" is a custom X509TrustManager whose checkServerTrusted never throws,
+// combined with hostnameVerifier { _, _ -> true }. Both have the same effect: a man-in-the-middle can decrypt and tamper with all traffic.
 ```
 
-正例一：把 CA 证书放进自定义 `KeyStore`，只信任这一张 CA，其他一律校验收紧。
+Good example 1: put the CA certificate into a custom `KeyStore` and trust only that one CA, keeping all other verification strict.
 
 ```kotlin
-// 正例一：只信任打包进 App 的内网 CA
+// Good example 1: trust only the internal CA bundled in the app
 fun createClient(context: Context): OkHttpClient {
-    // 1. 读取证书，支持 X.509 PEM / DER
+    // 1. Load the certificate; supports X.509 PEM / DER
     val certificateFactory = CertificateFactory.getInstance("X.509")
     val ca = context.resources.openRawResource(R.raw.internal_ca).use {
         certificateFactory.generateCertificate(it) as X509Certificate
     }
 
-    // 2. 放进空的 KeyStore，作为唯一信任锚
+    // 2. Put it into an empty KeyStore as the only trust anchor
     val keyStore = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null) }
     keyStore.setCertificateEntry("internal-ca", ca)
 
-    // 3. TrustManagerFactory 用默认算法 PKIX 构建 TrustManager
+    // 3. TrustManagerFactory builds a TrustManager using the default PKIX algorithm
     val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
     tmf.init(keyStore)
-    // trustManagers 里可能混有其它实现，必须过滤出 X509TrustManager
+    // trustManagers may include other implementations, so filter out X509TrustManager
     val trustManager = tmf.trustManagers.filterIsInstance<X509TrustManager>().first()
 
-    // 4. SSLContext 用同一个 TrustManager 初始化，保证两端一致
+    // 4. Initialize SSLContext with the same TrustManager so both sides stay consistent
     val sslContext = SSLContext.getInstance("TLS").apply {
         init(null, arrayOf<TrustManager>(trustManager), SecureRandom())
     }
 
     return OkHttpClient.Builder()
-        .sslSocketFactory(sslContext.socketFactory, trustManager)   // 两者必须成对传入
+        .sslSocketFactory(sslContext.socketFactory, trustManager)   // Both must be passed as a pair
         .build()
 }
 ```
 
-正例二：用 `okhttp-tls` 的 `HandshakeCertificates` 组装，代码更短且不易把 SocketFactory 与 TrustManager 配错。
+Good example 2: use `okhttp-tls`'s `HandshakeCertificates` to assemble it; the code is shorter and less error-prone when pairing SocketFactory with TrustManager.
 
 ```kotlin
-// 正例二：okhttp-tls 封装，依赖 com.squareup.okhttp3:okhttp-tls
-val ca: X509Certificate = loadCaCertificate(context)   // 从 assets / raw 读取
+// Good example 2: okhttp-tls wrapper, depends on com.squareup.okhttp3:okhttp-tls
+val ca: X509Certificate = loadCaCertificate(context)   // Read from assets / raw
 
 val handshakeCertificates = HandshakeCertificates.Builder()
-    .addTrustedCertificate(ca)        // 只信任这张自签 CA
-    // 需要同时信任公网证书时，再加 .addPlatformTrustedCertificates()
+    .addTrustedCertificate(ca)        // Trust only this self-signed CA
+    // Add .addPlatformTrustedCertificates() too if you also need to trust public certificates
     .build()
 
 val client = OkHttpClient.Builder()
@@ -137,26 +137,26 @@ val client = OkHttpClient.Builder()
     .build()
 ```
 
-如果目标是"只让 debug 包信任用户安装的代理证书"，Android 7+ 用 XML 更合适：在 `res/xml/network_security_config.xml` 中写 `debug-overrides` 与 `<certificates src="user" />`，然后用 `android:networkSecurityConfig` 引用。这种方式不需要改任何 Kotlin 代码，也不会泄漏到 release 包。
+If the goal is "only let debug builds trust the user-installed proxy certificate", XML is a better fit on Android 7+: in `res/xml/network_security_config.xml`, write `debug-overrides` and `<certificates src="user" />`, then reference it with `android:networkSecurityConfig`. This approach requires no Kotlin code changes and does not leak into release builds.
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| 只调 `sslSocketFactory(factory)` | OkHttp 4 移除了单参重载，必须同时传 `X509TrustManager`，否则抛 `IllegalArgumentException` |
-| 把 `trustManagers[0]` 强转成 `X509TrustManager` | 数组里可能混入非 X.509 实现，强转会 `ClassCastException`，要用 `filterIsInstance` |
-| 自签名证书只放一张叶子证书 | 服务端换证书后立刻全部失败；应该信任签发它的 CA，而不是某一张叶子证书 |
-| 在 release 包里保留 `hostnameVerifier { _, _ -> true }` | 主机名校验被关闭后，任何持有合法证书的域名都能冒充你的服务 |
-| 用 debug 的 trust-all 配置打包上线 | 这类配置通常伴随 `BuildConfig.DEBUG` 分支，务必确认 release 走平台默认信任链 |
-| 忘记 Android 7+ 不再信任用户证书 | 抓包或内网测试时需 `networkSecurityConfig` 的 `debug-overrides`，否则 `Trust anchor not found` |
+| Calling only `sslSocketFactory(factory)` | OkHttp 4 removed the single-argument overload; you must also pass `X509TrustManager`, otherwise it throws `IllegalArgumentException` |
+| Casting `trustManagers[0]` to `X509TrustManager` | The array may contain non-X.509 implementations, so the cast can throw `ClassCastException`; use `filterIsInstance` |
+| Putting only a single leaf certificate for a self-signed cert | Everything fails as soon as the server rotates its certificate; trust the CA that issued it, not one leaf certificate |
+| Leaving `hostnameVerifier { _, _ -> true }` in release builds | With hostname verification disabled, any domain holding a valid certificate can impersonate your service |
+| Shipping debug trust-all configuration | Such config usually sits behind a `BuildConfig.DEBUG` branch; make sure release uses the platform default trust chain |
+| Forgetting Android 7+ no longer trusts user certificates | For packet capture or intranet testing you need `debug-overrides` in `networkSecurityConfig`, otherwise you get `Trust anchor not found` |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能写出 `sslSocketFactory(SSLSocketFactory, X509TrustManager)` 的签名并解释为什么必须成对传入。
-- [ ] 能说明证书链校验（TrustManager）与主机名校验（HostnameVerifier）是两个独立环节。
-- [ ] 能用 `CertificateFactory` + `KeyStore` + `TrustManagerFactory` 实现只信任自签 CA 的 client。
-- [ ] 知道"信任所有证书"的实现为何被禁止，以及 Android `networkSecurityConfig` 是其正确替代。
+- [ ] Be able to write the signature of `sslSocketFactory(SSLSocketFactory, X509TrustManager)` and explain why they must be passed as a pair.
+- [ ] Be able to explain that certificate chain verification (TrustManager) and hostname verification (HostnameVerifier) are two independent stages.
+- [ ] Be able to implement a client that trusts only a self-signed CA using `CertificateFactory` + `KeyStore` + `TrustManagerFactory`.
+- [ ] Know why "trust all certificates" is forbidden and why Android's `networkSecurityConfig` is the right replacement.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

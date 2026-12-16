@@ -1,131 +1,131 @@
 ---
-title: "窗口适配：WindowInsets 与 edge-to-edge 的正确接法"
+title: "Window Adaptation: The Right Way to Wire Up WindowInsets and Edge-to-Edge"
 sidebar_position: 46
-sidebar_label: "窗口适配"
-description: "从 setDecorFitsSystemWindows 到 enableEdgeToEdge，用 safeDrawingPadding、imePadding 与 consumeWindowInsets 处理状态栏、导航栏、键盘和折叠屏。"
+sidebar_label: "Window Insets"
+description: "From setDecorFitsSystemWindows to enableEdgeToEdge, handling status bars, navigation bars, the keyboard, and foldables with safeDrawingPadding, imePadding, and consumeWindowInsets."
 ---
 
-# 窗口适配
+# Window Insets
 
-> 首页条目：**窗口适配 —— WindowInsets、safeDrawingPadding、edge-to-edge 与折叠屏避让**
+> Overview entry: **Window Insets — WindowInsets, safeDrawingPadding, edge-to-edge, and foldable avoidance**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. edge-to-edge 是默认趋势（Android 15 / targetSdk 35 起强制），布局会铺到状态栏与导航栏下方，**必须**自己用 `WindowInsets` 把内容让开。入口是 `enableEdgeToEdge()`，不是手写 `systemUiVisibility`。
-2. 让开的位置决定用哪个修饰符：整块安全区用 `Modifier.safeDrawingPadding()`；只让状态栏用 `statusBarsPadding()`；只让键盘用 `imePadding()`。**同一层内不要叠加多个 insets 修饰符**，否则内边距会累加。
-3. Insets 会被 `consumeWindowInsets` 标记为已消费，子级再 `windowInsetsPadding` 就不会重复让位。`Scaffold` 的 `contentWindowInsets` 参数就是在做这件事，理解它才能避免"多出一截空白"。
+1. Edge-to-edge is the default direction (mandatory from Android 15 / targetSdk 35), and layouts extend beneath the status bar and navigation bar, so you **must** inset your content yourself with `WindowInsets`. The entry point is `enableEdgeToEdge()`, not hand-written `systemUiVisibility`.
+2. Which modifier to use depends on where you need to inset: for the whole safe area use `Modifier.safeDrawingPadding()`; for the status bar only use `statusBarsPadding()`; for the keyboard only use `imePadding()`. **Don't stack multiple insets modifiers on the same layer**, or the padding will accumulate.
+3. Insets marked as consumed with `consumeWindowInsets` won't cause children to inset again when they call `windowInsetsPadding`. `Scaffold`'s `contentWindowInsets` parameter does exactly this; understanding it is how you avoid "an extra strip of blank space".
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 系统栏、安全区与键盘的关系
+### 2.1 Relationship between system bars, the safe area, and the keyboard
 
-| Insets 类型 | 覆盖范围 | 典型用途 |
+| Insets type | Coverage | Typical use |
 | --- | --- | --- |
-| `statusBars` | 顶部状态栏 | 顶栏内容下移 |
-| `navigationBars` | 底部或侧边导航栏 | 底栏、悬浮按钮避让 |
-| `systemBars` | 状态栏 + 导航栏 | 常规页面留白 |
-| `safeDrawing` | `systemBars` + `ime` + `displayCutout` | 内容必须可见可点的区域 |
-| `displayCutout` | 挖孔、刘海 | 横屏全屏页避让 |
-| `ime` | 软键盘高度 | 输入页顶起内容 |
-| `systemGestures` | 系统手势热区 | 侧滑抽屉边缘留白 |
-| `tappableElement` | 系统可点击元素区 | 少数三键导航场景 |
-| `safeContent` | `safeDrawing` 去掉手势区 | 阅读型内容 |
+| `statusBars` | Top status bar | Shift top bar content down |
+| `navigationBars` | Bottom or side navigation bar | Avoidance for bottom bars and floating buttons |
+| `systemBars` | Status bar + navigation bar | Padding for regular screens |
+| `safeDrawing` | `systemBars` + `ime` + `displayCutout` | The area where content must be visible and tappable |
+| `displayCutout` | Punch holes, notches | Avoidance on landscape full-screen pages |
+| `ime` | Soft keyboard height | Push content up on input screens |
+| `systemGestures` | System gesture hot zones | Edge padding for side drawers |
+| `tappableElement` | System tappable element area | A few three-button navigation scenarios |
+| `safeContent` | `safeDrawing` minus gesture areas | Reading-oriented content |
 
-记忆方式：`safeDrawing` 管"看得见又点得到"，`safeContent` 更保守地避开手势热区，`systemBars` 只管系统栏本身。
+How to remember it: `safeDrawing` ensures "visible and tappable", `safeContent` more conservatively avoids gesture hot zones, and `systemBars` covers only the system bars themselves.
 
-### 2.2 修饰符与消费语义
+### 2.2 Modifiers and consumption semantics
 
-| API | 作用 | 是否消费 |
+| API | Purpose | Consumes? |
 | --- | --- | --- |
-| `Modifier.windowInsetsPadding(insets)` | 按指定 insets 加内边距 | 是 |
-| `Modifier.safeDrawingPadding()` | 等价于 `windowInsetsPadding(WindowInsets.safeDrawing)` | 是 |
-| `Modifier.statusBarsPadding()` / `navigationBarsPadding()` / `imePadding()` | 单项快捷方法 | 是 |
-| `Modifier.consumeWindowInsets(insets)` | 只标记消费，不加内边距 | 是 |
-| `WindowInsets.asPaddingValues()` | 转成 `PaddingValues` 给列表内容偏移 | 否 |
-| `Scaffold(contentWindowInsets = ...)` | 决定 Scaffold 内部消费哪些 insets | 是 |
+| `Modifier.windowInsetsPadding(insets)` | Adds padding for the specified insets | Yes |
+| `Modifier.safeDrawingPadding()` | Equivalent to `windowInsetsPadding(WindowInsets.safeDrawing)` | Yes |
+| `Modifier.statusBarsPadding()` / `navigationBarsPadding()` / `imePadding()` | Single-item shortcuts | Yes |
+| `Modifier.consumeWindowInsets(insets)` | Marks as consumed only, adds no padding | Yes |
+| `WindowInsets.asPaddingValues()` | Converts to `PaddingValues` for list content offset | No |
+| `Scaffold(contentWindowInsets = ...)` | Decides which insets Scaffold consumes internally | Yes |
 
-`asPaddingValues()` 不消费，这点很关键：`LazyColumn(contentPadding = insets.asPaddingValues())` 会让内容滚到底后仍留出空间，而不会影响背景铺满。
+`asPaddingValues()` doesn't consume, which is crucial: `LazyColumn(contentPadding = insets.asPaddingValues())` leaves space after the content scrolls to the bottom without affecting the background filling the screen.
 
-### 2.3 为什么会出现"多一层空白"
+### 2.3 Why an "extra layer of blank space" appears
 
-`Scaffold` 默认 `contentWindowInsets = ScaffoldDefaults.contentWindowInsets`（等于 `safeDrawing`）。如果你在 `content` 里又给根容器加了 `safeDrawingPadding()`，两处都让位，视觉上就多出一个状态栏高度。正确做法是二选一：要么靠 Scaffold，要么在 content 里先 `consumeWindowInsets(paddingValues)` 再自行处理。
+`Scaffold` defaults to `contentWindowInsets = ScaffoldDefaults.contentWindowInsets` (equal to `safeDrawing`). If you also add `safeDrawingPadding()` to the root container inside `content`, both places inset, and visually you get an extra status-bar's worth of space. The right approach is to pick one: either rely on Scaffold, or call `consumeWindowInsets(paddingValues)` inside content before handling it yourself.
 
-### 2.4 折叠屏的额外一维
+### 2.4 The extra dimension on foldables
 
-折叠屏不只是"哪里不能放"的问题，还有"哪条缝不能跨"。Jetpack WindowManager 的 `FoldingFeature` 提供 `orientation`、`state`、`isSeparating`：`HALF_OPENED` 且 `isSeparating` 时应当把内容拆成上下或左右两栏；`FLAT` 时按普通平板处理。常见实现是收集 `WindowLayoutInfo`，把 `FoldingFeature.bounds` 转成布局里的避让区域。
+Foldables aren't just about "where you can't place content", but also "which seam you can't cross". Jetpack WindowManager's `FoldingFeature` provides `orientation`, `state`, and `isSeparating`: when `HALF_OPENED` and `isSeparating`, content should be split into top/bottom or left/right panes; when `FLAT`, treat it as a normal tablet. A common implementation is collecting `WindowLayoutInfo` and converting `FoldingFeature.bounds` into avoidance areas in the layout.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["Activity 启动，调用 enableEdgeToEdge"] --> B["窗口铺满，内容延伸到系统栏下方"]
-    B --> C["Compose 根布局收到 WindowInsets 值"]
-    C --> D{"Scaffold 是否已消费 insets"}
-    D -- "是" --> E["content 拿到 PaddingValues，背景可铺满"]
-    D -- "否" --> F["自行调用 safeDrawingPadding 等方法"]
-    E --> G{"键盘是否弹出"}
+    A["Activity starts, calls enableEdgeToEdge"] --> B["Window fills the screen, content extends beneath the system bars"]
+    B --> C["Compose root layout receives WindowInsets values"]
+    C --> D{"Has Scaffold already consumed the insets?"}
+    D -- "Yes" --> E["content gets PaddingValues; the background can extend under the bars"]
+    D -- "No" --> F["Call safeDrawingPadding and similar methods yourself"]
+    E --> G{"Is the keyboard shown?"}
     F --> G
-    G -- "是" --> H["imePadding 让内容上移，或 imeNestedScroll 参与嵌套滚动"]
-    G -- "否" --> I["保持当前布局"]
-    H --> J{"是否存在分离型折叠缝"}
+    G -- "Yes" --> H["imePadding moves content up, or imeNestedScroll participates in nested scrolling"]
+    G -- "No" --> I["Keep the current layout"]
+    H --> J{"Is there a separating fold hinge?"}
     I --> J
-    J -- "是" --> K["按 FoldingFeature.bounds 拆分布局"]
-    J -- "否" --> L["按单栏布局渲染"]
+    J -- "Yes" --> K["Split the layout by FoldingFeature.bounds"]
+    J -- "No" --> L["Render a single-column layout"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例用硬编码的状态栏高度和 `fitsSystemWindows`，换设备就错位，且键盘弹出时输入框被遮住。
+The counter-example uses a hard-coded status bar height and `fitsSystemWindows`, which misaligns on other devices, and the input field is covered when the keyboard appears.
 
 ```kotlin
-// 反例：硬编码高度 + 多层 insets 叠加
+// Counter-example: hard-coded height + stacked insets on multiple layers
 @Composable
 fun BadLoginScreen() {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(top = 24.dp)          // 猜的状态栏高度，刘海屏直接错位
-            .safeDrawingPadding()          // 与上一行叠加，又多一份留白
-            .imePadding(),                 // 外层已让位，内层再让一次
+            .padding(top = 24.dp)          // Guessed status bar height; misaligned on notched screens
+            .safeDrawingPadding()          // Stacks with the line above, adding yet more blank space
+            .imePadding(),                 // Outer layer insets, inner layer insets again
     ) {
         TextField(value = "", onValueChange = {})
         Spacer(Modifier.height(200.dp))
-        Button(onClick = {}) { Text("登录") } // 键盘弹出时被完全遮住
+        Button(onClick = {}) { Text("Sign in") } // Completely covered when the keyboard appears
     }
 }
 ```
 
-正例一：交给 Scaffold 统一消费 insets，输入区单独处理键盘。
+Correct example 1 lets Scaffold consume the insets uniformly, with the input area handling the keyboard separately.
 
 ```kotlin
-// 正例 1：Scaffold 负责系统栏，内容区只处理键盘
+// Correct example 1: Scaffold handles the system bars; the content area only handles the keyboard
 @Composable
 fun LoginScreen() {
     Scaffold(
-        // 明确声明由 Scaffold 消费安全区，content 里不必再重复让位
+        // Explicitly declare that Scaffold consumes the safe area, so content doesn't inset again
         contentWindowInsets = WindowInsets.safeDrawing,
-        topBar = { TopAppBar(title = { Text("登录") }) },
+        topBar = { TopAppBar(title = { Text("Sign in") }) },
     ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)     // 已包含状态栏与导航栏
-                .consumeWindowInsets(innerPadding) // 标记已消费，子级不再让位
-                .imePadding()              // 只剩键盘需要处理
+                .padding(innerPadding)     // Already includes status bar and navigation bar
+                .consumeWindowInsets(innerPadding) // Mark as consumed so children don't inset again
+                .imePadding()              // Only the keyboard is left to handle
                 .verticalScroll(rememberScrollState()),
         ) {
             TextField(value = "", onValueChange = {})
             Spacer(Modifier.height(120.dp))
-            Button(onClick = {}) { Text("登录") }
+            Button(onClick = {}) { Text("Sign in") }
         }
     }
 }
 ```
 
-正例二：只让内容避让、背景铺满，用 `asPaddingValues()` 而不消费。
+Correct example 2 insets only the content while letting the background fill the screen, using `asPaddingValues()` without consuming.
 
 ```kotlin
-// 正例 2：背景铺满全屏，列表内容自己留出安全区
+// Correct example 2: background fills the screen, list content leaves room for the safe area itself
 @Composable
 fun FeedScreen(items: List<String>) {
     val insets = WindowInsets.safeDrawing
@@ -133,9 +133,9 @@ fun FeedScreen(items: List<String>) {
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background) // 背景顶到屏幕边缘
+            .background(MaterialTheme.colorScheme.background) // Background reaches the screen edges
             .consumeWindowInsets(insets),
-        // 用 PaddingValues 做内容偏移，滚到底部时仍然留白且不裁切
+        // Use PaddingValues for content offset; when scrolled to the bottom it still leaves space and isn't clipped
         contentPadding = insets.asPaddingValues(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -144,15 +144,15 @@ fun FeedScreen(items: List<String>) {
 }
 ```
 
-正例三：折叠屏读取 `FoldingFeature`，按分离缝切布局。
+Correct example 3 reads `FoldingFeature` on a foldable and splits the layout along the separating hinge.
 
 ```kotlin
-// 正例 3：折叠屏避让 —— 分离型折叠缝拆成两栏
+// Correct example 3: foldable avoidance — split at the separating fold into two panes
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun FoldAwareContent(activity: Activity, left: @Composable () -> Unit, right: @Composable () -> Unit) {
     val context = LocalContext.current
-    // 收集窗口布局信息，配置变化时自动重新发射
+    // Collect window layout info; automatically re-emits on configuration changes
     val layoutInfo by remember(activity) {
         WindowInfoTracker.getOrCreate(context).windowLayoutInfo(activity)
     }.collectAsState(initial = WindowLayoutInfo(emptyList()))
@@ -173,24 +173,24 @@ fun FoldAwareContent(activity: Activity, left: @Composable () -> Unit, right: @C
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| "写死 `padding(top = 24.dp)` 就够" | 状态栏高度随机型、方向、刘海变化，必须用 `statusBarsPadding()` 等动态值 |
-| "多个 insets 修饰符叠加更保险" | 内边距会累加，出现多出一截空白；同层只用一个，或先 `consumeWindowInsets` |
-| "`Scaffold` 已经处理了 insets" | 它只处理自己声明的 `contentWindowInsets`，且只对 `content` lambda 生效，`topBar` 内部仍要自己让位 |
-| "`imePadding` 能解决键盘遮挡" | 只有当容器位于键盘之上且未参与嵌套滚动时才有效，滚动列表更该用 `imeNestedScroll()` |
-| "`asPaddingValues` 会消费 insets" | 它只做转换，不消费；需要避免子级重复让位时应显式 `consumeWindowInsets` |
-| "targetSdk 35 也能关掉 edge-to-edge" | Android 15 起对大屏与 targetSdk 35 应用强制生效，靠 `setDecorFitsSystemWindows` 回退并不可靠 |
+| "Hard-coding `padding(top = 24.dp)` is enough" | Status bar height varies with model, orientation, and notch; use dynamic values like `statusBarsPadding()` |
+| "Stacking multiple insets modifiers is safer" | Padding accumulates and produces an extra strip of blank space; use one per layer, or call `consumeWindowInsets` first |
+| "`Scaffold` already handles insets" | It only handles the `contentWindowInsets` it declares, and only for the `content` lambda; `topBar` still needs to inset itself |
+| "`imePadding` solves keyboard occlusion" | It only works when the container sits above the keyboard and doesn't participate in nested scrolling; scrollable lists should use `imeNestedScroll()` instead |
+| "`asPaddingValues` consumes insets" | It only converts, it doesn't consume; to avoid children insetting again, call `consumeWindowInsets` explicitly |
+| "targetSdk 35 can still opt out of edge-to-edge" | Since Android 15 it's enforced for large screens and targetSdk 35 apps; falling back via `setDecorFitsSystemWindows` isn't reliable |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能说出 `systemBars`、`safeDrawing`、`safeContent` 三者的覆盖差异与选用场景。
-- [ ] 能解释为什么在 `Scaffold` 的 content 里再加 `safeDrawingPadding()` 会产生多余空白。
-- [ ] 能写出"背景铺满、内容避让"的列表写法，并说明为什么不消费 insets。
-- [ ] 知道折叠屏要用 `FoldingFeature.isSeparating` 判断是否拆分布局。
+- [ ] Can explain the coverage differences among `systemBars`, `safeDrawing`, and `safeContent`, and when to use each.
+- [ ] Can explain why adding `safeDrawingPadding()` inside `Scaffold`'s content produces extra blank space.
+- [ ] Can write the "background fills the screen, content insets" list pattern, and explain why the insets aren't consumed.
+- [ ] Know that foldables use `FoldingFeature.isSeparating` to decide whether to split the layout.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

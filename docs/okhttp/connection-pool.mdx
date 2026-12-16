@@ -1,98 +1,98 @@
 ---
-title: "连接池 ConnectionPool：keep-alive 复用与空闲连接清理"
+title: "ConnectionPool: keep-alive Reuse and Idle Connection Cleanup"
 sidebar_position: 8
-sidebar_label: "连接池 ConnectionPool"
-description: "拆解 ConnectionPool 的默认 5 个空闲连接与 5 分钟存活策略，讲清 keep-alive 复用的收益与调参方法。"
+sidebar_label: "ConnectionPool"
+description: "Breaks down ConnectionPool's default 5 idle connections and 5-minute lifetime policy, and explains the benefits of keep-alive reuse and how to tune it."
 ---
 
-# 连接池 ConnectionPool
+# ConnectionPool
 
-> 首页条目：**连接池 ConnectionPool —— keep-alive 复用、最大空闲连接数与存活时间**
+> Home entry: **ConnectionPool — keep-alive reuse, maximum idle connections, and keep-alive duration**
 
-## 一、核心结论
+## 1. Core Takeaways
 
-1. `ConnectionPool` 的默认构造是 `ConnectionPool(5, 5, TimeUnit.MINUTES)`：池中最多保留 **5 个空闲连接**，每个空闲连接最长存活 **5 分钟**，超限或超时后由清理任务回收。
-2. 复用的是**整个连接**，包含 TCP 三次握手与 TLS 握手；移动网络下一次完整握手可能几百毫秒到数秒，所以复用率是首字节耗时最直接的杠杆。
-3. `maxIdleConnections` 是**全池共享的总量**，不是每个域名 5 个；而同一 `Address`（同 host、port、代理、TLS 配置）内还会受"每地址最多保留一个连接或按 HTTP/2 多路复用"的约束。
+1. The default `ConnectionPool` constructor is `ConnectionPool(5, 5, TimeUnit.MINUTES)`: the pool keeps at most **5 idle connections**, and each idle connection lives for at most **5 minutes**; anything beyond the limit or the timeout is reclaimed by the cleanup task.
+2. What gets reused is the **entire connection**, including the TCP three-way handshake and the TLS handshake. On mobile networks a full handshake can take hundreds of milliseconds to several seconds, so the reuse rate is the most direct lever on time to first byte.
+3. `maxIdleConnections` is **a total shared across the whole pool**, not 5 per domain; within the same `Address` (same host, port, proxy, and TLS configuration) there is also the constraint of keeping at most one connection per address or multiplexing via HTTP/2.
 
-## 二、原理拆解
+## 2. How It Works
 
-`ConnectionPool` 暴露的 API 不多，但每个都能用来排查问题：
+`ConnectionPool` exposes only a few APIs, but each one can help troubleshoot problems:
 
-| API | 含义 | 典型用途 |
+| API | Meaning | Typical use |
 | --- | --- | --- |
-| `ConnectionPool(maxIdleConnections, keepAliveDuration, unit)` | 构造参数，默认 `5` 个与 `5` 分钟 | 预先建好单例池 |
-| `connectionCount()` | 池中连接总数，含正在使用的 | 观测连接是否在膨胀 |
-| `idleConnectionCount()` | 当前空闲连接数 | 判断复用是否生效 |
-| `evictAll()` | 立即关闭所有空闲连接 | 退到后台、内存告警时释放资源 |
+| `ConnectionPool(maxIdleConnections, keepAliveDuration, unit)` | Constructor arguments, defaults `5` connections and `5` minutes | Pre-build a singleton pool |
+| `connectionCount()` | Total connections in the pool, including those in use | Observe whether connections are growing |
+| `idleConnectionCount()` | Number of currently idle connections | Determine whether reuse is working |
+| `evictAll()` | Immediately close all idle connections | Release resources when going to the background or on memory warnings |
 
-清理策略来自 `TaskRunner` 上注册的清理任务：它遍历所有连接，把空闲时间超过 `keepAliveDuration` 的连接关闭；如果空闲连接数超过 `maxIdleConnections`，则优先关闭最久未使用的那些。所以"5 个空闲连接"不是硬性上限——在用的连接数不受它限制，它只管"闲置着可以留几个"。
+The cleanup policy comes from a cleanup task registered on `TaskRunner`: it walks all connections and closes those whose idle time exceeds `keepAliveDuration`; if the number of idle connections exceeds `maxIdleConnections`, it closes the least recently used ones first. So "5 idle connections" is not a hard cap on connections in use—it only governs "how many can be left sitting idle".
 
-HTTP/1.1 的复用前提是响应允许持久连接：服务端返回 `Connection: close` 时连接会在响应结束后关闭，不进池；返回 `Keep-Alive: timeout=5` 时，OkHttp 会取最小值作为该连接的空闲寿命上限。HTTP/2 则天然是长连接，一个连接承载多个 stream，`keepAliveDuration` 决定它空闲多久被回收。
+HTTP/1.1 reuse requires the response to allow persistent connections: if the server returns `Connection: close`, the connection is closed after the response finishes and never enters the pool; if it returns `Keep-Alive: timeout=5`, OkHttp takes the smaller value as the upper bound on that connection's idle lifetime. HTTP/2 is naturally long-lived, with one connection carrying multiple streams, and `keepAliveDuration` determines how long it stays idle before being reclaimed.
 
-实际调参经验：
+Practical tuning experience:
 
-- 首页并发高时（例如首屏 10 个接口），默认 5 个空闲名额在请求结束后会被反复淘汰，下一次进页面又要重新握手，可以把 `maxIdleConnections` 提到 `10` 左右。
-- 后台、低功耗模式下可以主动 `evictAll()`，避免长时间持有 socket 占用系统资源。
-- 千万不要用极小值"禁用"连接池来"规避服务端连接数限制"，代价是每个请求都重新握手，首字节时间成倍上升。
+- When the home screen has high concurrency (for example, 10 API calls on first screen), the default 5 idle slots get evicted repeatedly after requests finish, forcing a new handshake the next time the page opens; you can raise `maxIdleConnections` to around `10`.
+- In the background or in low-power mode you can proactively call `evictAll()` to avoid holding sockets and occupying system resources for a long time.
+- Never use a tiny value to "disable" the connection pool in order to "work around server connection limits"—the cost is a new handshake for every request and multiplied time to first byte.
 
-### 复用的三个前提
+### Three Prerequisites for Reuse
 
-连接能被复用必须同时满足：地址相同、连接未被标记为不可复用、当前时刻这条连接上没有冲突的请求。前两条由 OkHttp 判断，第三条是 HTTP/1.1 的天然限制——一条连接同一时刻只能承载一个请求，所以并发 5 个请求就需要 5 条连接；HTTP/2 则能在一条连接上开多个 stream，并发不再需要额外连接。
+A connection can be reused only when all of these hold: the address is the same, the connection has not been marked as non-reusable, and there is no conflicting request on that connection at this moment. The first two are decided by OkHttp; the third is a natural HTTP/1.1 limitation—one connection can carry only one request at a time, so 5 concurrent requests need 5 connections; HTTP/2 can open multiple streams on one connection, so concurrency no longer needs extra connections.
 
-| 连接状态 | 能否复用 |
+| Connection state | Can it be reused? |
 | --- | --- |
-| 空闲且未超过 `keepAliveDuration` | 可以 |
-| 正在处理请求，协议为 HTTP/1.1 | 不可以，需要另一条连接 |
-| 正在处理请求，协议为 HTTP/2 | 可以，新请求走新的 stream |
-| 响应头带 `Connection: close` | 不可以，连接会被主动关闭 |
-| 响应体没有读完也没有关闭 | 不可以，连接被直接丢弃 |
-| TLS 配置与目标地址不匹配 | 不可以，视为不同 Address |
+| Idle and within `keepAliveDuration` | Yes |
+| Currently handling a request, protocol is HTTP/1.1 | No, another connection is needed |
+| Currently handling a request, protocol is HTTP/2 | Yes, the new request uses a new stream |
+| Response header has `Connection: close` | No, the connection is closed proactively |
+| Response body was neither fully read nor closed | No, the connection is discarded outright |
+| TLS configuration does not match the target address | No, treated as a different Address |
 
-空闲名额的经验值大约取首屏并发峰值的一半：首屏 10 个接口并发，给到 5 到 10 个空闲名额就够；再往上加只会让闲置 socket 占内存，收益递减。
+A good rule of thumb for the idle allowance is roughly half the peak concurrency of the first screen: with 10 concurrent API calls on the first screen, 5 to 10 idle slots are enough; adding more only keeps idle sockets occupying memory with diminishing returns.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["发起请求"] --> B["按 Address 在连接池中查找"]
-    B --> C{"找到可用连接"}
-    C -->|命中且未被关闭| D["直接复用 跳过握手"]
-    C -->|未命中| E["新建 TCP 握手 与 TLS 握手"]
-    E --> F["建立连接并标记为使用中"]
-    D --> G["写出请求 读取响应"]
+    A["Initiate request"] --> B["Look up the connection pool by Address"]
+    B --> C{"Usable connection found"}
+    C -->|Hit and not closed| D["Reuse directly, skip handshake"]
+    C -->|Miss| E["New TCP handshake and TLS handshake"]
+    E --> F["Establish connection and mark it in use"]
+    D --> G["Write request and read response"]
     F --> G
-    G --> H{"响应是否允许持久连接"}
-    H -->|允许| I["归还连接池 标记为空闲"]
-    H -->|Connection close| J["直接关闭连接"]
-    I --> K{"空闲数超过 5 个 或 空闲超过 5 分钟"}
-    K -->|是| L["清理任务关闭最久未用的连接"]
-    K -->|否| M["保留等待下次复用"]
+    G --> H{"Does the response allow persistent connections"}
+    H -->|Allowed| I["Return to pool and mark idle"]
+    H -->|Connection close| J["Close connection directly"]
+    I --> K{"More than 5 idle or idle longer than 5 minutes"}
+    K -->|Yes| L["Cleanup task closes the least recently used connection"]
+    K -->|No| M["Keep it for the next reuse"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From the Problematic Approach to the Correct Approach
 
-反例：为了"省资源"把连接池压到几乎不可用，或者每次请求都新建池。
+Counter-example: crushing the connection pool into near-uselessness to "save resources", or creating a new pool for every request.
 
 ```kotlin
-// 反例一：把空闲连接与存活时间都压到极限，等于关掉复用
+// Counter-example 1: pushing idle connections and lifetime to the extreme disables reuse entirely
 val client = OkHttpClient.Builder()
     .connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
     .build()
-// 结果：每个请求都重新 TCP 与 TLS 握手，弱网下首字节时间翻倍
+// Result: every request repeats the TCP and TLS handshakes, doubling time to first byte on weak networks
 
-// 反例二：每次请求新建 ConnectionPool，池里的连接无法被后续请求看到
+// Counter-example 2: creating a new ConnectionPool per request, so pooled connections are never visible to later requests
 fun buildClient(): OkHttpClient = OkHttpClient.Builder()
     .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
     .build()
 ```
 
-正例一：单例池 + 合理的空闲上限，并提供后台主动释放的入口。
+Correct example 1: a singleton pool with a sensible idle limit, plus an entry point for proactive release in the background.
 
 ```kotlin
-// 正例一：池与客户端一起做单例，空闲额度按首屏并发量给
+// Correct example 1: share one pool and client, size the idle allowance to first-screen concurrency
 object HttpPools {
-    // 首屏常见 8-10 个接口并发，空闲名额给到 10 减少重复握手
+    // First screens commonly fire 8-10 concurrent calls; 10 idle slots reduce repeated handshakes
     val connectionPool = ConnectionPool(
         maxIdleConnections = 10,
         keepAliveDuration = 5,
@@ -103,55 +103,55 @@ object HttpPools {
         .connectionPool(connectionPool)
         .build()
 
-    // 退到后台或收到内存告警时调用，主动释放空闲 socket
+    // Call when moving to the background or on a memory warning to release idle sockets
     fun trimIdleConnections() {
         connectionPool.evictAll()
     }
 }
 ```
 
-正例二：用连接池计数验证"复用确实生效"，而不是靠猜。
+Correct example 2: use the pool counters to verify that reuse actually happens instead of guessing.
 
 ```kotlin
-// 正例二：连续两次请求后观察空闲连接数，确认复用生效
+// Correct example 2: observe idle connections after two consecutive requests to confirm reuse
 fun checkReuse() {
     val pool = HttpPools.connectionPool
     repeat(2) {
         HttpPools.client.newCall(request).execute().use { it.body?.string() }
     }
-    println("连接总数=${pool.connectionCount()} 空闲=${pool.idleConnectionCount()}")
-    // 期望：连接总数为 1，空闲为 1，说明第二次请求复用了同一条连接
+    println("total connections=${pool.connectionCount()} idle=${pool.idleConnectionCount()}")
+    // Expected: total connections is 1 and idle is 1, meaning the second request reused the same connection
 }
 
-// 配合 EventListener 能精确看到 connectionAcquired 是否发生在新的连接上
+// Paired with EventListener, you can see precisely whether connectionAcquired happens on a new connection
 val client = OkHttpClient.Builder()
     .connectionPool(HttpPools.connectionPool)
     .eventListener(object : EventListener() {
         override fun connectionAcquired(call: Call, connection: Connection) {
-            println("复用连接 ${connection.route().socketAddress}")
+            println("Reused connection ${connection.route().socketAddress}")
         }
     })
     .build()
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| `maxIdleConnections` 是每个域名 5 个 | 它是全池共享的总空闲数，同一 Address 内另有复用约束 |
-| 连接池越大越好 | 空闲连接占着 socket 与内存，服务端也可能限制单 IP 连接数 |
-| 空闲连接会一直保留 | 超过 `keepAliveDuration`（默认 5 分钟）会被清理任务关闭 |
-| 响应结束连接一定回池 | 服务端返回 `Connection: close`、或响应体未读完，连接都会被关闭 |
-| 把池设小可以规避服务端连接数限制 | 代价是每次请求重新握手，首字节时间成倍上升 |
-| 每个客户端各建一个池更"隔离" | 多个池会互相争抢连接、降低复用率，应共享同一个实例 |
+| `maxIdleConnections` means 5 per domain | It is the total idle count shared across the pool; within the same Address there are additional reuse constraints |
+| The bigger the connection pool the better | Idle connections hold sockets and memory, and servers may also limit connections per IP |
+| Idle connections are kept forever | Connections idle longer than `keepAliveDuration` (default 5 minutes) are closed by the cleanup task |
+| A connection always returns to the pool when the response ends | If the server returns `Connection: close` or the response body is not fully read, the connection is closed |
+| Setting a small pool avoids server connection limits | The cost is a fresh handshake per request and multiplied time to first byte |
+| Giving each client its own pool is more "isolated" | Multiple pools compete for connections and reduce reuse; share a single instance |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能说出 `ConnectionPool` 两个默认参数的具体数值与单位。
-- [ ] 能解释 `connectionCount()` 与 `idleConnectionCount()` 的差别。
-- [ ] 知道哪些情况会让连接不回到池里。
-- [ ] 能用 `EventListener.connectionAcquired` 验证复用是否真的发生。
+- [ ] Can state the exact values and units of `ConnectionPool`'s two default parameters.
+- [ ] Can explain the difference between `connectionCount()` and `idleConnectionCount()`.
+- [ ] Know which situations prevent a connection from returning to the pool.
+- [ ] Can use `EventListener.connectionAcquired` to verify whether reuse really occurs.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

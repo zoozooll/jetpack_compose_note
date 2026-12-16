@@ -1,128 +1,128 @@
 ---
-title: "密封类 sealed class / interface：用受限继承换取穷尽检查"
+title: "Sealed Classes and Interfaces: Trading Restricted Inheritance for Exhaustiveness Checks"
 sidebar_position: 15
-sidebar_label: "密封类 sealed class/interface"
-description: "讲清 sealed 的继承层级限制、与 when 穷尽检查的配合、Kotlin 1.5 与 1.7 的关键版本变化，以及与 enum、抽象类的选择依据。"
+sidebar_label: "Sealed Classes & Interfaces"
+description: "Explains sealed's inheritance restrictions, how it works with when exhaustiveness checks, the key version changes in Kotlin 1.5 and 1.7, and how to choose among sealed classes, enums, and abstract classes."
 ---
 
-# 密封类 sealed class/interface
+# Sealed Classes and Interfaces
 
-> 首页条目：**密封类 sealed class/interface —— 受限继承层级，配合 `when` 实现穷尽分支**
+> Home entry: **Sealed classes & interfaces — restricted inheritance hierarchies, combined with `when` to achieve exhaustive branches**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. `sealed class` / `sealed interface` 把所有直接子类型限制在**同一模块、同一包**（Kotlin 1.5 之前必须在同一文件），编译器因此掌握完整子类型集合，`when` 能做穷尽性检查。
-2. 穷尽检查只在 `when` **作为表达式**（赋值、`return`、实参）时是硬性要求；作为纯语句时，自 Kotlin 1.7 起对 `sealed`、枚举、`Boolean` 的非穷尽写法直接报错（1.6 只是警告）。
-3. 它的定位介于 `enum` 与开放继承之间：比 `enum` 灵活（每个子类可以带不同字段），比 `open` 安全（新增子类型会在所有 `when` 处编译报错，而不是静默走 `else`）。
+1. `sealed class` / `sealed interface` restricts all direct subtypes to the **same module and same package** (before Kotlin 1.5 they had to be in the same file), so the compiler knows the complete set of subtypes and `when` can perform exhaustiveness checks.
+2. Exhaustiveness checking is a hard requirement only when `when` is **used as an expression** (assignment, `return`, argument). When used as a plain statement, since Kotlin 1.7 a non-exhaustive `when` over `sealed`, enums, or `Boolean` is a compile error (in 1.6 it was only a warning).
+3. Its position lies between `enum` and open inheritance: more flexible than `enum` (each subclass can carry different fields), safer than `open` (adding a new subtype causes compile errors at every `when` instead of silently falling into `else`).
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 四种建模方式对比
+### 2.1 Comparing Four Modeling Approaches
 
-| 维度 | `enum class` | `sealed class` | `sealed interface` | `open` / `abstract` |
+| Dimension | `enum class` | `sealed class` | `sealed interface` | `open` / `abstract` |
 | --- | --- | --- | --- | --- |
-| 子类型数量 | 固定常量，且每个常量结构相同 | 固定类集合 | 固定类集合 | 无限，可跨模块扩展 |
-| 能否各带不同字段 | 不能 | 能 | 能 | 能 |
-| 能否多实现 | 可实现多个接口 | 单继承 | 可实现多个接口 | 单继承 |
-| 能否跨模块新增子类 | 不能 | 不能 | 不能 | 能 |
-| `when` 穷尽检查 | 有 | 有 | 有 | 无，必须写 `else` |
-| 能否直接实例化 | 不能 | 不能，构造器 `private` 或 `protected` | 不适用 | 能 |
-| 相等性 | 实例恒等 | 由各子类决定 | 由各子类决定 | 引用身份 |
+| Number of subtypes | Fixed constants, all with the same structure | Fixed set of classes | Fixed set of classes | Unlimited, extensible across modules |
+| Can each carry different fields | No | Yes | Yes | Yes |
+| Can implement multiple interfaces | Can implement multiple interfaces | Single inheritance | Can implement multiple interfaces | Single inheritance |
+| Can add subclasses across modules | No | No | No | Yes |
+| `when` exhaustiveness check | Yes | Yes | Yes | No, must write `else` |
+| Can be instantiated directly | No | No, constructor is `private` or `protected` | Not applicable | Yes |
+| Equality | Instance identity | Determined by each subclass | Determined by each subclass | Reference identity |
 
-选择顺序通常是：结构完全相同 → `enum`；结构不同但成员有限 → `sealed`；需要被第三方扩展 → `open` / 接口。
+The usual decision order is: identical structure → `enum`; different structures but finite members → `sealed`; needs extension by third parties → `open` / interface.
 
-### 2.2 版本变化带来的行为差异
+### 2.2 Behavior Differences Across Versions
 
-| 版本 | 变化点 |
+| Version | Change |
 | --- | --- |
-| 1.0 | `sealed` 的直接子类必须与密封类在**同一文件** |
-| 1.1 | 允许子类为 `data class` |
-| 1.5 | 允许子类位于**同模块同包的其他文件**，并新增 `sealed interface` |
-| 1.6 | 非穷尽的 `when` 语句对 `sealed`、枚举、`Boolean` 报**警告** |
-| 1.7 | 上述情况升级为**编译错误** |
-| 1.9 | 新增 `data object`，无字段子类型的 `toString` 输出稳定的类名 |
+| 1.0 | Direct subclasses of `sealed` must be in the **same file** as the sealed class |
+| 1.1 | Subclasses may be `data class` |
+| 1.5 | Subclasses may live in **other files of the same module and package**; `sealed interface` added |
+| 1.6 | Non-exhaustive `when` statements over `sealed`, enums, and `Boolean` produce a **warning** |
+| 1.7 | The above becomes a **compile error** |
+| 1.9 | `data object` added; field-less subtypes get stable class names in `toString` |
 
-这几条直接决定「同一份代码在不同 Kotlin 版本下能否编译」，升级 AGP / Kotlin 时最容易在这里踩到。
+These rules directly determine whether the same code compiles under different Kotlin versions; this is the easiest place to trip when upgrading AGP / Kotlin.
 
-### 2.3 编译器是怎么知道「全集」的
+### 2.3 How the Compiler Knows the Full Set
 
-密封类的子类型列表在编译期被记录进类元数据。使用方编译 `when` 时读取这份元数据，逐个检查分支是否覆盖：
+The list of subtypes of a sealed class is recorded in the class metadata at compile time. When compiling `when`, the consumer reads this metadata and checks whether the branches cover each subtype:
 
-- 全覆盖 → 表达式合法，不生成 `else` 分支；
-- 有遗漏 → `when` 表达式报错；`when` 语句在 1.7 起也报错；
-- 一旦写了 `else` → 保护彻底失效，新增子类型被静默吞掉。
+- Full coverage → the expression is legal and no `else` branch is generated;
+- Something missing → the `when` expression reports an error; since 1.7 `when` statements do too;
+- Once `else` is written → the protection is completely lost, and new subtypes are silently swallowed.
 
-所以「不写 `else`」不是风格偏好，而是这个机制生效的前提。
+So "do not write `else`" is not a style preference; it is a precondition for this mechanism to work.
 
-### 2.4 常见建模套路
+### 2.4 Common Modeling Patterns
 
-| 场景 | 建议的层级结构 |
+| Scenario | Recommended hierarchy |
 | --- | --- |
-| 网络/UI 状态 | `sealed interface UiState` + `data object Loading` + `data class Success(val data: T)` + `data class Error(val message: String)` |
-| 单向事件流 | `sealed interface Event` + 若干 `data object` / `data class` |
-| 表单校验结果 | `sealed interface Valid` + `data class Invalid(val field: String, val reason: String)` |
-| 需要再分层 | 子类型本身可以继续 `sealed`，形成嵌套的穷尽树 |
+| Network / UI state | `sealed interface UiState` + `data object Loading` + `data class Success(val data: T)` + `data class Error(val message: String)` |
+| One-way event stream | `sealed interface Event` + several `data object` / `data class` |
+| Form validation result | `sealed interface Valid` + `data class Invalid(val field: String, val reason: String)` |
+| Needs further layering | Subtypes can themselves be `sealed`, forming a nested exhaustive tree |
 
-无字段的状态一律用 `data object`（1.9+）而不是 `object`：前者有可读的 `toString()` 与按类型的 `equals`，日志里不会出现 `State$Loading@3f9a`。
+For states without fields, always use `data object` (1.9+) instead of `object`: the former has a readable `toString()` and type-based `equals`, so logs will not show `State$Loading@3f9a`.
 
-## 三、执行流程图
+## 3. Execution Flowchart
 
 ```mermaid
 flowchart TD
-    A["新增一个 sealed 子类型"] --> B["重新编译使用方模块"]
-    B --> C["编译器读取密封类元数据中的子类型全集"]
-    C --> D["逐个检查每个 when 分支"]
-    D --> E{"分支覆盖全部子类型吗"}
-    E -- "覆盖" --> F["编译通过 不生成 else 分支"]
-    E -- "有遗漏 且无 else" --> G["表达式位置报错 when must be exhaustive"]
-    E -- "有遗漏 但有 else" --> H["编译通过 新状态被静默吞掉"]
-    G --> I["补上缺失分支"]
-    H --> J["删掉 else 让遗漏暴露出来"]
+    A["Add a new sealed subtype"] --> B["Recompile the consuming module"]
+    B --> C["Compiler reads the full subtype set from sealed class metadata"]
+    C --> D["Check each when branch"]
+    D --> E{"Do the branches cover all subtypes?"}
+    E -- "Covered" --> F["Compiles; no else branch generated"]
+    E -- "Missing and no else" --> G["Error at expression position: when must be exhaustive"]
+    E -- "Missing but has else" --> H["Compiles; new state silently swallowed"]
+    G --> I["Add the missing branch"]
+    H --> J["Remove else to expose the omission"]
     I --> F
     J --> G
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例：用字符串常量 + 抽象类表达状态，`when` 必须写 `else`，新增状态时没有任何编译期提醒。
+Counterexample: expressing state with string constants plus an abstract class; `when` must have an `else`, and adding a new state gives no compile-time warning at all.
 
 ```kotlin
-// 反例 1：字符串常量区分状态，拼错也不报错，且无法携带各自的数据结构
+// Counterexample 1: string constants to distinguish states; typos do not error and each state cannot carry its own data
 const val STATE_LOADING = "loading"
 const val STATE_SUCCESS = "success"
 
 abstract class UiState {
-    // 反例 2：开放继承 + 必须写 else，新增子类时这里静默返回默认文案
+    // Counterexample 2: open inheritance + mandatory else; a new subclass silently falls back to the default text
     fun describe(): String = when (this) {
-        is LoadingState -> "加载中"
-        is SuccessState -> "成功"
-        else -> ""                       // 新状态被吞掉，线上表现为空白页
+        is LoadingState -> "Loading"
+        is SuccessState -> "Success"
+        else -> ""                       // new states are swallowed, showing a blank page in production
     }
 }
 
 class LoadingState : UiState()
 class SuccessState : UiState()
-class NewlyAddedState : UiState()        // 新增后 describe 返回空串，且没有编译错误
+class NewlyAddedState : UiState()        // after adding it, describe returns an empty string with no compile error
 ```
 
-正例一：`sealed interface` + `when` 表达式不写 `else`，新增子类型立刻编译失败。
+Positive example 1: `sealed interface` + a `when` expression without `else`; adding a new subtype immediately fails to compile.
 
 ```kotlin
 sealed interface UiState {
-    data object Loading : UiState                       // 无字段状态用 data object
+    data object Loading : UiState                       // field-less states use data object
     data class Success(val items: List<String>) : UiState
     data class Error(val message: String, val cause: Throwable? = null) : UiState
 }
 
-// 表达式位置，无 else：新增子类型时编译器在这里报非穷尽
+// expression position, no else: adding a subtype makes the compiler report a non-exhaustive when here
 fun UiState.describe(): String = when (this) {
-    UiState.Loading -> "加载中"
-    is UiState.Success -> "成功，共 ${items.size} 项"
-    is UiState.Error -> "失败：$message"
+    UiState.Loading -> "Loading"
+    is UiState.Success -> "Success, ${items.size} items"
+    is UiState.Error -> "Failed: $message"
 }
 ```
 
-正例二：用 `when` 的返回值直接渲染，把「状态 → UI」的映射收敛成一处，避免状态判断散落。
+Positive example 2: render directly from the return value of `when`, converging the "state → UI" mapping into one place and avoiding scattered state checks.
 
 ```kotlin
 sealed interface CheckResult {
@@ -131,14 +131,14 @@ sealed interface CheckResult {
     data class Fatal(val msg: String) : CheckResult
 }
 
-// 每个分支都可以拿到子类自己的字段，这是 enum 做不到的
+// each branch gets the subclass's own fields, which enum cannot do
 fun render(result: CheckResult): String = when (result) {
     CheckResult.Ok -> ""
     is CheckResult.Warn -> "[W$code] $msg"
     is CheckResult.Fatal -> "[E] $msg"
 }
 
-// 需要"部分共享"逻辑时，把共用部分抽成函数，而不是给 when 加 else
+// when some logic needs to be "partially shared", extract it into a function instead of adding else to when
 fun isBlocking(result: CheckResult): Boolean = when (result) {
     CheckResult.Ok -> false
     is CheckResult.Warn -> result.code >= 500
@@ -146,12 +146,12 @@ fun isBlocking(result: CheckResult): Boolean = when (result) {
 }
 ```
 
-正例三：嵌套 sealed 表达两级状态，仍然保持穷尽性。
+Positive example 3: nested sealed types express two levels of state while still preserving exhaustiveness.
 
 ```kotlin
 sealed interface PageState {
     data object Loading : PageState
-    sealed interface Loaded : PageState {          // 子层级自身也是 sealed
+    sealed interface Loaded : PageState {          // the nested level is itself sealed
         data class Empty(val query: String) : Loaded
         data class Content(val items: List<String>) : Loaded
     }
@@ -159,32 +159,32 @@ sealed interface PageState {
 }
 
 fun label(state: PageState): String = when (state) {
-    PageState.Loading -> "加载中"
-    is PageState.Loaded.Empty -> "无结果：${state.query}"
-    is PageState.Loaded.Content -> "共 ${state.items.size} 条"
-    is PageState.Failed -> "失败：${state.reason}"
+    PageState.Loading -> "Loading"
+    is PageState.Loaded.Empty -> "No results: ${state.query}"
+    is PageState.Loaded.Content -> "${state.items.size} items"
+    is PageState.Failed -> "Failed: ${state.reason}"
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Fact |
 | --- | --- |
-| 写了 `else` 更稳 | `else` 会让新增子类型不再报错，状态被静默吞掉，应删掉 |
-| sealed 子类可以放在别的模块 | 必须同模块同包（1.5 前还要同文件），跨模块会直接编译失败 |
-| sealed class 可以被实例化 | 不能，构造器只能是 `private` 或 `protected` |
-| `when` 语句不写 `else` 也能过 | 1.7 起对 sealed、枚举、`Boolean` 的非穷尽语句会报错（1.6 只是警告） |
-| sealed 与 enum 可以互换 | `enum` 每个常量结构相同，sealed 子类可以各带不同字段，也能多实现接口 |
-| 无字段子类型用 `object` 就行 | 普通 `object` 的 `toString` 输出实例地址，日志很难读，1.9 起优先用 `data object` |
+| Writing `else` is safer | `else` prevents new subtypes from raising errors and silently swallows states; remove it |
+| Sealed subclasses can be placed in another module | They must be in the same module and package (before 1.5, also the same file); cross-module fails to compile |
+| Sealed classes can be instantiated | No; the constructor can only be `private` or `protected` |
+| A `when` statement compiles without `else` | Since 1.7, non-exhaustive statements over sealed, enums, and `Boolean` error (in 1.6 it was only a warning) |
+| sealed and enum are interchangeable | enum constants all have the same structure; sealed subclasses can each carry different fields and can implement multiple interfaces |
+| A plain `object` is enough for field-less subtypes | A regular `object`'s `toString` outputs the instance address, which is hard to read in logs; prefer `data object` from 1.9 |
 
-## 六、自测清单
+## 6. Self-Test Checklist
 
-- [ ] 能说出 sealed 的继承位置限制，以及 Kotlin 1.5 相对 1.0 放宽了什么。
-- [ ] 能解释 `when` 表达式与 `when` 语句在穷尽性检查上的差异，以及 1.6 → 1.7 的变化。
-- [ ] 能给出至少三个「选 sealed 而不是 enum，也不是 open class」的判断依据。
-- [ ] 能说明为什么在 sealed 的 `when` 里不应该写 `else`，以及删掉 `else` 后新增子类型会发生什么。
+- [ ] I can state sealed's inheritance location restrictions and what Kotlin 1.5 relaxed compared with 1.0.
+- [ ] I can explain the difference between `when` expressions and `when` statements for exhaustiveness checks, and the change from 1.6 → 1.7.
+- [ ] I can give at least three criteria for choosing sealed rather than enum or open class.
+- [ ] I can explain why `else` should not be written in a sealed `when`, and what happens to new subtypes after removing `else`.
 
-## 延伸阅读
+## Further Reading
 
-- 返回分区索引 [Kotlin 语言基础](/docs/kotlin)
-- 返回首页总览 [知识清单](/)
+- Back to section index [Kotlin Language Basics](/docs/kotlin)
+- Back to home overview [Knowledge Base](/)

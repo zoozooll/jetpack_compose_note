@@ -1,156 +1,156 @@
 ---
-title: "Modifier 机制：链式顺序即包装顺序"
+title: "Modifier Mechanism: Chain Order Is Wrapping Order"
 sidebar_position: 15
-sidebar_label: "Modifier 机制"
-description: "从 Modifier 的不可变链式结构与 foldIn / foldOut 出发，讲清顺序如何决定测量约束、绘制范围与点击区域。"
+sidebar_label: "Modifier Mechanism"
+description: "Starts from Modifier's immutable chain structure and foldIn / foldOut to explain how order decides measurement constraints, drawing bounds, and click area."
 ---
 
-# Modifier 机制
+# Modifier Mechanism
 
-> 首页条目：**Modifier 机制 —— 链式顺序即包装顺序，先 size 后 padding 与反之结果不同**
+> Overview entry: **Modifier Mechanism — chain order is wrapping order, size before padding differs from the reverse**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. `Modifier` 是一条**不可变的单向链表**，每次 `.` 调用都返回新的 `Modifier` 实例，旧实例不会被修改。因此可以安全地复用、拼接、缓存同一个 `Modifier`。
-2. 链式调用的书写顺序 = **由外向内的包装顺序**：写在最前面的 `Modifier` 处在最外层，离内容最近的是最后写入的那个。外层的尺寸约束会向内传递，内层无法突破外层给的上限。
-3. 不同 `Modifier` 影响不同的渲染阶段：`padding` / `size` 属于 `LayoutModifier`（布局阶段），`background` / `border` 属于 `DrawModifier`（绘制阶段），`clickable` / `pointerInput` 属于指针输入（命中测试顺序也随链式顺序翻转）。
+1. `Modifier` is an **immutable singly linked list**: each `.` call returns a new `Modifier` instance without modifying the old one. So the same `Modifier` can be safely reused, concatenated, and cached.
+2. The written order of chained calls equals **the wrapping order from outside in**: the first `Modifier` is the outermost layer, and the one closest to the content is the last one written. Outer size constraints propagate inward; inner layers cannot exceed the upper bound given by outer ones.
+3. Different `Modifier`s affect different rendering stages: `padding` / `size` are `LayoutModifier`s (layout stage), `background` / `border` are `DrawModifier`s (draw stage), and `clickable` / `pointerInput` are pointer input (hit-test order also reverses with chain order).
 
-## 二、原理拆解
+## 2. How It Works
 
-`Modifier` 接口只暴露三个成员：
+The `Modifier` interface exposes only three members:
 
 ```kotlin
 interface Modifier {
     fun <R> foldIn(initial: R, operation: (R, Element) -> R): R
     fun <R> foldOut(initial: R, operation: (Element, R) -> R): R
     fun any(predicate: (Element) -> Boolean): Boolean
-    infix fun then(other: Modifier): Modifier   // 拼接
+    infix fun then(other: Modifier): Modifier   // Concatenation
 }
 ```
 
-左侧的 `Modifier.padding(16.dp)` 会先被 fold 成一条 Element 链，再由 `LayoutNode` 在测量时把链上的每个 `LayoutModifier` 依次包装成一层 `MeasurePolicy`。**包装是有方向的**：最外层的 `Modifier` 先拿到父级给的 `Constraints`，它可以收紧或放宽约束，再把新约束交给内层。
+`Modifier.padding(16.dp)` on the left is first folded into a chain of Elements, then `LayoutNode` wraps each `LayoutModifier` on the chain into a layer of `MeasurePolicy` during measurement. **Wrapping is directional**: the outermost `Modifier` receives the `Constraints` from the parent first; it can tighten or relax them and then passes the new constraints inward.
 
-### 顺序如何改变结果
+### How order changes the result
 
-| 写法 | 外层拿到 | 内层拿到 | 最终占用尺寸 |
+| Chain | Outer receives | Inner receives | Final occupied size |
 | --- | --- | --- | --- |
-| `Modifier.size(100.dp).padding(16.dp)` | 100 固定 | 68 固定（100 - 16 × 2） | 100 dp |
-| `Modifier.padding(16.dp).size(100.dp)` | 父级约束 | 100 固定 | 132 dp |
-| `Modifier.fillMaxWidth().padding(16.dp)` | 撑满父宽 | 父宽 - 32 | 撑满 |
-| `Modifier.padding(16.dp).fillMaxWidth()` | 父宽 | 父宽被强制撑满 | 父宽 + 32，可能溢出 |
+| `Modifier.size(100.dp).padding(16.dp)` | Fixed 100 | Fixed 68 (100 - 16 × 2) | 100 dp |
+| `Modifier.padding(16.dp).size(100.dp)` | Parent constraints | Fixed 100 | 132 dp |
+| `Modifier.fillMaxWidth().padding(16.dp)` | Fills parent width | Parent width - 32 | Fills parent |
+| `Modifier.padding(16.dp).fillMaxWidth()` | Parent width | Forced to fill parent width | Parent width + 32, may overflow |
 
-第二行是第一行的"反过来"：`padding` 在外层时，它先给内层减去 32dp 的可用空间，而内层的 `size(100.dp)` 是固定值，于是 `padding` 只能在自己的尺寸上再加回 32dp，总宽度变成 132dp。
+The second row is the reverse of the first: when `padding` is on the outside, it first subtracts 32dp of available space for the inner layer; the inner `size(100.dp)` is fixed, so `padding` can only add 32dp back to its own size, making the total width 132dp.
 
-### 各类 Modifier 影响的阶段
+### The stage each Modifier type affects
 
-| 类型 | 代表 API | 影响阶段 | 顺序是否敏感 |
+| Type | Representative APIs | Affected stage | Order-sensitive |
 | --- | --- | --- | --- |
-| `LayoutModifier` | `padding`、`size`、`offset`、`weight` | 布局（测量 + 摆放） | 是，直接影响约束传递 |
-| `DrawModifier` | `background`、`border`、`clip`、`shadow` | 绘制 | 是，决定绘制覆盖哪块区域 |
-| 指针输入 | `clickable`、`pointerInput` | 命中测试 | 是，决定的点击热区大小 |
-| `SemanticsModifier` | `semantics`、`testTag` | 无障碍 / 测试 | 否，但重复声明会覆盖 |
-| `NodeElement` | 所有内置 Modifier（1.5+ 已迁移到 `Modifier.Node`） | 全阶段 | 由具体节点决定 |
+| `LayoutModifier` | `padding`, `size`, `offset`, `weight` | Layout (measure + place) | Yes, directly affects constraint propagation |
+| `DrawModifier` | `background`, `border`, `clip`, `shadow` | Draw | Yes, decides which area drawing covers |
+| Pointer input | `clickable`, `pointerInput` | Hit testing | Yes, decides the size of the click hot zone |
+| `SemanticsModifier` | `semantics`, `testTag` | Accessibility / testing | No, but duplicate declarations override |
+| `NodeElement` | All built-in Modifiers (migrated to `Modifier.Node` in 1.5+) | All stages | Depends on the specific node |
 
-`Modifier.composed { }` 在早期用于封装带状态的 Modifier，它会引入额外的组合开销且无法跳过重组；Compose 1.5 之后官方推荐改用 `Modifier.Node` 自定义节点，`composed` 已被标记为不推荐在新代码中使用。
+`Modifier.composed { }` was used early on to encapsulate stateful Modifiers; it introduces extra composition overhead and can't skip recomposition. Since Compose 1.5 the official recommendation is to use `Modifier.Node` for custom nodes, and `composed` is marked as not recommended for new code.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["调用方写出 Modifier 链<br/>size 100 然后 padding 16"] --> B["then 拼接成不可变 Element 链"]
-    B --> C["LayoutNode 在测量阶段 foldIn 遍历链"]
-    C --> D["最外层 size 先接收父级 Constraints"]
-    D --> E["size 把约束固定为 100 x 100 交给内层"]
-    E --> F["内层 padding 扣掉 16 的边距<br/>内容区约束变成 68 x 68"]
-    F --> G["测量内容并得到 68 x 68"]
-    G --> H["padding 回报 68 加 32 等于 100"]
-    H --> I["size 回报 100 给父级"]
-    I --> J["摆放阶段：外层坐标先定，内层相对偏移"]
+    A["Caller writes a Modifier chain<br/>size 100 then padding 16"] --> B["then concatenates into an immutable Element chain"]
+    B --> C["LayoutNode folds through the chain during measurement"]
+    C --> D["The outermost size receives parent Constraints first"]
+    D --> E["size fixes constraints to 100 x 100 and passes inward"]
+    E --> F["Inner padding subtracts 16 of margin<br/>content area constraints become 68 x 68"]
+    F --> G["Measure content and get 68 x 68"]
+    G --> H["padding reports 68 plus 32 equals 100"]
+    H --> I["size reports 100 to the parent"]
+    I --> J["Place stage: outer coordinates set first, inner offsets relative"]
 ```
 
-反过来写成 `padding(16).size(100)` 时，路径变成：`padding` 先接收父级约束并减去 32，`size` 在里面强制 100，`padding` 回报 132——这就是"顺序即结果"的机械原因。
+Written in reverse as `padding(16).size(100)`, the path becomes: `padding` first receives parent constraints and subtracts 32, `size` forces 100 inside, `padding` reports 132 — that's the mechanical reason "order is result".
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From the Problematic Version to the Correct Version
 
-下面这段是典型的"背景被内边距吃掉"的写法：`padding` 写在 `background` 之前，背景只画在内容区。
+The snippet below is the classic "background eaten by padding" version: `padding` is written before `background`, so the background is only drawn in the content area.
 
 ```kotlin
-// 反例：先 padding 后 background，蓝色背景只覆盖中间的 88dp 区域
+// Counterexample: padding before background, the blue background only covers the inner 88dp area
 @Composable
 fun BadBackground() {
     Box(
         modifier = Modifier
             .size(120.dp)
             .padding(16.dp)
-            .background(Color.Blue)   // 处于内层，只覆盖内容区
+            .background(Color.Blue)   // Inner layer, only covers the content area
     )
 }
 ```
 
-正确写法是把 `background` 放到 `padding` 之前，让背景成为外层的绘制节点。
+The correct approach puts `background` before `padding`, making the background the outer drawing node.
 
 ```kotlin
-// 正例一：background 在外层，padding 在内层，背景铺满 120dp
+// Correct example 1: background outside, padding inside, background fills 120dp
 @Composable
 fun GoodBackground() {
     Box(
         modifier = Modifier
             .size(120.dp)
             .background(Color.Blue, shape = RoundedCornerShape(12.dp))
-            .padding(16.dp)          // 内边距只影响内容，不影响背景
+            .padding(16.dp)          // Padding only affects content, not the background
     ) {
-        Text("内容", color = Color.White)
+        Text("Content", color = Color.White)
     }
 }
 ```
 
-第二个正例展示点击热区。`clickable` 的位置决定了命中测试的地盘，把它放在 `padding` 外层才能拿到更大的点击区域。
+The second correct example shows the click hot zone. The position of `clickable` determines the hit-test domain; placing it outside `padding` gives a larger click area.
 
 ```kotlin
-// 正例二：clickable 在外层，整个 16dp 内边距都算点击热区
+// Correct example 2: clickable outside, the whole 16dp padding is part of the click hot zone
 @Composable
 fun GoodTouchTarget(onClick: () -> Unit) {
     Text(
-        text = "点我",
+        text = "Tap me",
         modifier = Modifier
             .clip(RoundedCornerShape(8.dp))
-            .clickable { onClick() }   // 外层：热区包含 padding
+            .clickable { onClick() }   // Outer layer: hot zone includes padding
             .padding(horizontal = 24.dp, vertical = 12.dp)
     )
 }
 
-// 对照：clickable 在内层，只有文字本身可以被点中，手指容易点空
+// Contrast: clickable inside, only the text itself is clickable, easy to miss with a finger
 @Composable
 fun BadTouchTarget(onClick: () -> Unit) {
     Text(
-        text = "点我",
+        text = "Tap me",
         modifier = Modifier
             .padding(horizontal = 24.dp, vertical = 12.dp)
-            .clickable { onClick() }   // 内层：热区只有文字
+            .clickable { onClick() }   // Inner layer: hot zone is only the text
     )
 }
 ```
 
-`clip` 同样遵守顺序规则：写成 `background(...).clip(...)` 时 `clip` 只作用于后面的绘制内容，背景本身不会被裁剪；要裁掉背景必须让 `clip` 在 `background` 之前。
+`clip` follows the same order rule: written as `background(...).clip(...)`, `clip` only applies to subsequent drawing content and the background itself isn't clipped; to clip the background, `clip` must come before `background`.
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| `Modifier` 是可变对象，`.` 会修改原实例 | 每次调用返回新实例，原链不变，可以安全复用与缓存 |
-| 先写后写没区别，Compose 会自动优化 | 布局修饰符的约束传递与绘制修饰符的覆盖范围都由顺序决定 |
-| `Modifier.weight` 可以写在任意位置 | `weight` 只在 `Row` / `Column` 的作用域内可用，且作用于它包住的那一段 |
-| 给自定义组件加 `clickable` 就等于设置了热区 | 热区由 `clickable` 与其他 `padding` / `size` 的相对顺序决定 |
-| 用 `Modifier.composed` 封装一切自定义 Modifier | 它带来额外组合成本，新代码应使用 `Modifier.Node` |
-| 多个 `padding` 只有最后一个生效 | 每个 `padding` 都是独立的一层，会叠加 |
+| "`Modifier` is mutable, `.` modifies the original instance" | Each call returns a new instance, the original chain is unchanged, so reuse and caching are safe |
+| "Order doesn't matter, Compose optimizes automatically" | Constraint propagation of layout modifiers and coverage of drawing modifiers are both decided by order |
+| "`Modifier.weight` can be written anywhere" | `weight` is only available in `Row` / `Column` scope, and applies to the segment it wraps |
+| "Adding `clickable` to a custom component sets the hot zone" | The hot zone is decided by the relative order of `clickable` and other `padding` / `size` modifiers |
+| "Use `Modifier.composed` to wrap every custom Modifier" | It adds composition cost; new code should use `Modifier.Node` |
+| "With multiple `padding`s only the last takes effect" | Each `padding` is an independent layer and they stack |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能说出 `Modifier.size(100.dp).padding(16.dp)` 与 `Modifier.padding(16.dp).size(100.dp)` 各自的最终尺寸。
-- [ ] 能解释为什么 `.padding().background()` 的背景不是铺满的，并给出改法。
-- [ ] 能判断 `clickable` 放在 `padding` 前后两种写法下点击热区的差异。
-- [ ] 知道 `Modifier` 是不可变的、可以复用，也知道 `composed` 为什么被 `Modifier.Node` 取代。
+- [ ] Can state the final size of `Modifier.size(100.dp).padding(16.dp)` and `Modifier.padding(16.dp).size(100.dp)` respectively.
+- [ ] Can explain why `.padding().background()` doesn't fill the background, and give the fix.
+- [ ] Can judge the difference in click hot zone between putting `clickable` before or after `padding`.
+- [ ] Knows `Modifier` is immutable and reusable, and why `composed` was replaced by `Modifier.Node`.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

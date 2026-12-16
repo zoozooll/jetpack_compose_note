@@ -1,28 +1,28 @@
 ---
-title: "压缩：gzip 自动解压与请求体透明压缩"
+title: "Compression: Automatic gzip Decompression and Transparent Request Body Compression"
 sidebar_position: 22
-sidebar_label: "压缩"
-description: "讲清 OkHttp 内置的 gzip 透明解压机制、请求体压缩的正确做法，以及 Content-Encoding 与 Content-Length 的联动。"
+sidebar_label: "Compression"
+description: "Explains OkHttp's built-in transparent gzip decompression, the right way to compress request bodies, and how Content-Encoding interacts with Content-Length."
 ---
 
-# 压缩
+# Compression
 
-> 首页条目：**压缩 —— gzip 自动解压、请求体透明压缩与 Content-Encoding**
+> Home entry: **Compression — automatic gzip decompression, transparent request body compression, and Content-Encoding**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. OkHttp 的 `BridgeInterceptor` 会在**你没有手动设置 `Accept-Encoding`** 时自动加上 `Accept-Encoding: gzip`；响应若是 `Content-Encoding: gzip`，它用 `GzipSource` 包裹响应体并**自动删掉 `Content-Encoding` 与 `Content-Length` 两个头**，所以业务层 `body.string()` 拿到的就是解压后的明文。
-2. 一旦你手动写了 `Accept-Encoding`（哪怕是 `gzip`），透明解压就会失效，必须自己解压——这是"响应变乱码"的根因。
-3. **请求体压缩 OkHttp 不做**，需要自己写拦截器：压缩 body、加 `Content-Encoding: gzip`、并让 `contentLength()` 返回压缩后的字节数，否则会退化成 chunked 上传。
+1. OkHttp's `BridgeInterceptor` automatically adds `Accept-Encoding: gzip` when **you haven't manually set `Accept-Encoding`**; if the response has `Content-Encoding: gzip`, it wraps the response body with `GzipSource` and **automatically removes both `Content-Encoding` and `Content-Length`**, so `body.string()` in the business layer returns the decompressed plain text.
+2. As soon as you manually write `Accept-Encoding` (even just `gzip`), transparent decompression stops working and you must decompress yourself — this is the root cause of "the response turns into garbage".
+3. **OkHttp does not compress request bodies**; you need to write an interceptor yourself: compress the body, add `Content-Encoding: gzip`, and make `contentLength()` return the compressed byte count — otherwise the upload degrades to chunked transfer.
 
-## 二、原理拆解
+## 2. How It Works
 
-`BridgeInterceptor` 的关键逻辑（简化）：
+The key logic of `BridgeInterceptor` (simplified):
 
 ```kotlin
-// 分两部分：发请求前加头，收响应后解压
+// Two parts: add the header before sending, decompress after receiving the response
 if (userRequest.header("Accept-Encoding") == null) {
-  requestBuilder.header("Accept-Encoding", "gzip")   // 只有用户未显式设置时才加
+  requestBuilder.header("Accept-Encoding", "gzip")   // Added only when the user hasn't set it explicitly
 }
 
 var transparentGzip = false
@@ -30,84 +30,84 @@ if (userRequest.header("Accept-Encoding") == null &&
   response.header("Content-Encoding").equals("gzip", ignoreCase = true)) {
   transparentGzip = true
   responseBuilder.body(GzipSource(body.source()).asResponseBody(contentLength, contentType))
-  // 解压后长度未知、编码已变，必须移除这两个头
+  // After decompression the length is unknown and the encoding has changed; both headers must be removed
   responseBuilder.removeHeader("Content-Length")
   responseBuilder.removeHeader("Content-Encoding")
 }
 ```
 
-三个头的作用边界：
+Boundaries of the three headers:
 
-| 头 / 机制 | 作用层 | 说明 |
+| Header / Mechanism | Layer | Notes |
 | --- | --- | --- |
-| `Accept-Encoding` | 请求 → 响应 | 告诉服务端客户端支持哪些压缩算法；OkHttp 只会自动加 `gzip` |
-| `Content-Encoding` | 表示 body 的编码 | `gzip` / `br` / `zstd` 等；OkHttp 4.x 只透明处理 `gzip` |
-| `Content-Length` | 字节长度 | 压缩后长度变化，OkHttp 解压后会移除该头 |
-| `Transfer-Encoding: chunked` | 传输方式 | `contentLength()` 返回 -1 时自动使用，与压缩无关 |
-| `Content-Type` | 数据类型 | 压缩不改变媒体类型，不能拿它判断是否要解压 |
+| `Accept-Encoding` | Request → Response | Tells the server which compression algorithms the client supports; OkHttp only adds `gzip` automatically |
+| `Content-Encoding` | Describes the body encoding | `gzip` / `br` / `zstd`, etc.; OkHttp 4.x only handles `gzip` transparently |
+| `Content-Length` | Byte length | Changes after compression; OkHttp removes the header after decompression |
+| `Transfer-Encoding: chunked` | Transfer mode | Used automatically when `contentLength()` returns -1; unrelated to compression |
+| `Content-Type` | Data type | Compression doesn't change the media type, so you can't use it to decide whether to decompress |
 
-常见组合的对比：
+Comparison of common combinations:
 
-| 场景 | 客户端要做的 | 服务端要求 |
+| Scenario | What the client must do | Server requirement |
 | --- | --- | --- |
-| 普通 GET，响应 gzip | 什么都不做，OkHttp 自动解压 | 支持 gzip 压缩 |
-| 手动设置 `Accept-Encoding: br` | 自己实现 brotli 解压（加依赖），并注意透明解压已失效 | 支持 br |
-| 请求体 gzip（小 JSON 上传） | 写拦截器压缩 + 设置 `Content-Encoding` | 支持 gzip 请求体解析 |
-| 大文件上传 | **不要**压缩，收益低且吃 CPU | —— |
-| 流式下载 + Range | 禁用 gzip（发 `Accept-Encoding: identity`） | 不要对 206 响应压缩 |
+| Normal GET with gzip response | Nothing; OkHttp decompresses automatically | Supports gzip compression |
+| Manually setting `Accept-Encoding: br` | Implement brotli decompression yourself (add a dependency), noting transparent decompression is disabled | Supports br |
+| gzip request body (small JSON uploads) | Write an interceptor to compress + set `Content-Encoding` | Supports parsing gzip request bodies |
+| Large file uploads | **Do not** compress; low benefit and burns CPU | — |
+| Streaming download + Range | Disable gzip (send `Accept-Encoding: identity`) | Do not compress 206 responses |
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["构造 Request"] --> B{"是否已有 Accept-Encoding 头"}
-    B -->|"是"| C["尊重用户设置 不做透明处理"]
-    B -->|"否"| D["BridgeInterceptor 添加 gzip"]
-    D --> E["发送请求 服务端返回响应"]
-    E --> F{"Content-Encoding 是否为 gzip"}
-    F -->|"否"| G["原样返回 body"]
-    F -->|"是"| H["用 GzipSource 包裹响应体"]
-    H --> I["移除 Content-Encoding 与 Content-Length"]
-    I --> J["业务层 body.string 得到明文"]
-    C --> K["业务层必须自己解压 否则乱码"]
+    A["Build Request"] --> B{"Is there already an Accept-Encoding header"}
+    B -->|"Yes"| C["Respect user setting, no transparent handling"]
+    B -->|"No"| D["BridgeInterceptor adds gzip"]
+    D --> E["Send request, server returns response"]
+    E --> F{"Is Content-Encoding gzip"}
+    F -->|"No"| G["Return body as-is"]
+    F -->|"Yes"| H["Wrap response body with GzipSource"]
+    H --> I["Remove Content-Encoding and Content-Length"]
+    I --> J["Business layer body.string returns plain text"]
+    C --> K["Business layer must decompress itself, otherwise garbled"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From the Problematic Version to the Correct Version
 
-反例：为了"确保压缩"手动加 `Accept-Encoding: gzip`，然后再拿原始字节当字符串用。
+Anti-pattern: manually adding `Accept-Encoding: gzip` "to ensure compression", then treating the raw bytes as a string.
 
 ```kotlin
-// 反例：手动设置 Accept-Encoding 导致透明解压失效
+// Anti-pattern: manually setting Accept-Encoding disables transparent decompression
 val request = Request.Builder()
     .url("$BASE/config")
-    .header("Accept-Encoding", "gzip")     // 关了 OkHttp 的透明 gzip
+    .header("Accept-Encoding", "gzip")     // Turns off OkHttp's transparent gzip
     .build()
 
 val text = client.newCall(request).execute().use { response ->
-    response.body!!.string()               // 拿到的是压缩后的乱码字节
+    response.body!!.string()               // Returns compressed, garbled bytes
 }
 ```
 
-正例一：什么都不设，交给 OkHttp；需要排查编码时看响应头而不是自己解压。
+Correct version 1: don't set anything; leave it to OkHttp. To inspect encoding, look at response headers rather than decompressing yourself.
 
 ```kotlin
-// 正例一：让 BridgeInterceptor 处理加头与解压
+// Correct version 1: let BridgeInterceptor handle adding the header and decompressing
 val request = Request.Builder()
     .url("$BASE/config")
     .build()
 
 client.newCall(request).execute().use { response ->
-    // 注意：解压后 Content-Encoding 已被移除，这里通常为 null
+    // Note: after decompression Content-Encoding has been removed, so this is usually null
     val encoding = response.header("Content-Encoding")
-    val text = response.body?.string().orEmpty()    // 明文
+    val text = response.body?.string().orEmpty()    // Plain text
     log("encoding=$encoding, length=${text.length}")
 }
 ```
 
-正例二：请求体 gzip 拦截器，带阈值避免小包越压越大。
+Correct version 2: a request body gzip interceptor with a threshold to avoid making small payloads bigger.
 
 ```kotlin
-// 正例二：整体压缩请求体
+// Correct version 2: compress the entire request body
 class GzipRequestInterceptor(
     private val thresholdBytes: Long = 1024,
 ) : Interceptor {
@@ -116,7 +116,7 @@ class GzipRequestInterceptor(
         val original = chain.request()
         val body = original.body ?: return chain.proceed(original)
 
-        // 已压缩过、或体积太小、或长度未知（流式）时不动
+        // Leave it alone if already compressed, too small, or of unknown length (streaming)
         if (original.header("Content-Encoding") != null) return chain.proceed(original)
         if (body.contentLength() in 0 until thresholdBytes) return chain.proceed(original)
 
@@ -126,7 +126,7 @@ class GzipRequestInterceptor(
             out.toByteArray()
         }
 
-        // toRequestBody 会自动算出 contentLength，等于压缩后的字节数
+        // toRequestBody computes contentLength automatically, equal to the compressed byte count
         val gzippedBody = compressed.toRequestBody(body.contentType())
 
         return chain.proceed(
@@ -139,26 +139,26 @@ class GzipRequestInterceptor(
 }
 ```
 
-服务端必须能处理 `Content-Encoding: gzip` 的请求体；Spring 等框架默认只解压响应，请求体解压需要在容器层开启。
+The server must be able to handle request bodies with `Content-Encoding: gzip`; frameworks like Spring only decompress responses by default, and request body decompression must be enabled at the container layer.
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| 手动写 `Accept-Encoding: gzip` | 会使透明解压失效，OkHttp 认为"你自己要管"，body 保持压缩状态 |
-| 解压后还去读 `Content-Length` | OkHttp 已移除该头；解压后长度与原值不等，读取会拿到 null 或错误值 |
-| 以为 OkHttp 支持 br / zstd 解压 | OkHttp 4.x 内置只透明处理 `gzip`，其它算法需要自行解压并注意透明解压被关闭 |
-| 对下载请求开 gzip 还要 Range | 压缩会破坏字节偏移，断点续传必须发 `Accept-Encoding: identity` 且服务端不对 206 压缩 |
-| 用日志拦截器打印 body 后再读一次 | `body.string()` 只能读一次，读完流就空了；应改用 `peekBody(1024)` |
-| 大文件上传也压缩 | 图片、视频本身已压缩，再 gzip 只浪费 CPU，还可能因内存拷贝引发 OOM |
+| Manually writing `Accept-Encoding: gzip` | Disables transparent decompression; OkHttp assumes "you'll handle it yourself" and leaves the body compressed |
+| Reading `Content-Length` after decompression | OkHttp has removed that header; the decompressed length differs from the original, so reading it yields null or a wrong value |
+| Thinking OkHttp supports br / zstd decompression | OkHttp 4.x only handles `gzip` transparently out of the box; other algorithms require manual decompression and disabling transparent handling |
+| Enabling gzip on a download request that also uses Range | Compression breaks byte offsets; resumable downloads must send `Accept-Encoding: identity` and the server must not compress 206 responses |
+| Printing the body with a logging interceptor and then reading it again | `body.string()` can only be read once; after reading, the stream is empty — use `peekBody(1024)` instead |
+| Compressing large file uploads too | Images and videos are already compressed; gzipping again only wastes CPU and may cause OOM from memory copies |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能说出透明 gzip 的两个前提：请求没有手动设 `Accept-Encoding`、响应是 `Content-Encoding: gzip`。
-- [ ] 知道解压后 OkHttp 移除了 `Content-Encoding` 与 `Content-Length`。
-- [ ] 能写请求体 gzip 拦截器，并正确设置 `Content-Encoding` 与压缩后的 `contentLength()`。
-- [ ] 能解释为什么断点续传请求要发 `Accept-Encoding: identity`。
+- [ ] Can state the two preconditions for transparent gzip: the request doesn't manually set `Accept-Encoding`, and the response has `Content-Encoding: gzip`.
+- [ ] Know that after decompression OkHttp removes `Content-Encoding` and `Content-Length`.
+- [ ] Can write a request body gzip interceptor and correctly set `Content-Encoding` and the compressed `contentLength()`.
+- [ ] Can explain why resumable download requests should send `Accept-Encoding: identity`.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

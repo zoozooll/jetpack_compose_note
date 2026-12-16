@@ -1,12 +1,12 @@
 {
-  "label": "Kotlin 语言基础",
+  "label": "Kotlin Basics",
   "position": 1,
   "collapsible": true,
   "collapsed": false,
   "link": {
     "type": "generated-index",
     "slug": "/kotlin",
-    "title": "Kotlin 语言基础",
-    "description": "46 个知识点的分项索引：语法、类型系统、集合、协程与工程实践。"
+    "title": "Kotlin Basics",
+    "description": "Index of 46 topics: syntax, type system, collections, coroutines, and engineering practices."
   }
 }

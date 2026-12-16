@@ -1,98 +1,98 @@
 ---
-title: "循环与区间：for-in、区间算子与带索引遍历"
+title: "Loops and Ranges: for-in, Range Operators, and Indexed Traversal"
 sidebar_position: 8
-sidebar_label: "循环与区间"
-description: "讲清 ..、until、downTo、step 生成的区间对象、for-in 的编译产物、repeat 与 withIndex 的适用边界，以及越界与性能陷阱。"
+sidebar_label: "Loops & Ranges"
+description: "Explains the range objects produced by .., until, downTo, and step, what for-in compiles to, the boundaries of repeat and withIndex, and off-by-one and performance traps."
 ---
 
-# 循环与区间
+# Loops and Ranges
 
-> 首页条目：**循环与区间 —— `for-in`、`..` / `until` / `downTo` / `step`、`repeat(n)`、带索引 `withIndex()`**
+> Home entry: **Loops and Ranges — `for-in`, `..` / `until` / `downTo` / `step`, `repeat(n)`, indexed `withIndex()`**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. `a..b` 是**闭区间**（含 `b`），`a until b` 是左闭右开（不含 `b`），`a downTo b` 是递减闭区间，`step n` 改变步长。`IntRange` / `IntProgression` 是真实对象，不是语法糖。
-2. 对 `IntRange` 用 `for (i in 0 until n)` 时，编译器会把它优化成普通的 `int` 计数循环，**不创建迭代器、不装箱**；但用 `list.forEach { }` 或 `for (i in list.indices)` 之外的花样遍历，可能引入迭代器或中间集合。
-3. `forEach` 是 `inline` 函数，内部只能 `return`（非局部返回，直接返回外层函数），**不能用 `break` / `continue`**；需要提前跳出循环必须用 `for` 或 `run` 加标签返回。
+1. `a..b` is a **closed range** (includes `b`), `a until b` is left-closed right-open (excludes `b`), `a downTo b` is a decreasing closed range, and `step n` changes the stride. `IntRange` / `IntProgression` are real objects, not syntactic sugar.
+2. When you use `for (i in 0 until n)` over an `IntRange`, the compiler optimizes it into a plain `int` counting loop, **without creating an iterator or boxing**; but fancy traversal other than `list.forEach { }` or `for (i in list.indices)` may introduce iterators or intermediate collections.
+3. `forEach` is an `inline` function, so inside it you can only `return` (non-local return, returning directly from the enclosing function); you **cannot use `break` / `continue`**. To exit a loop early you must use `for` or a `run` with a labeled return.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 四种区间写法
+### 2.1 Four Range Forms
 
-| 写法 | 区间类型 | `1` 到 `5` 的取值 | 空区间条件 |
+| Form | Range type | Values from `1` to `5` | Empty condition |
 | --- | --- | --- | --- |
-| `1..5` | `IntRange` | 1, 2, 3, 4, 5 | 起始大于结束即为空 |
-| `1 until 5` | `IntRange` | 1, 2, 3, 4 | 起始大于等于结束即为空 |
-| `5 downTo 1` | `IntProgression` | 5, 4, 3, 2, 1 | 起始小于结束即为空 |
-| `1..10 step 3` | `IntProgression` | 1, 4, 7, 10 | `step` 必须大于 0，否则抛 `IllegalArgumentException` |
+| `1..5` | `IntRange` | 1, 2, 3, 4, 5 | Empty when start is greater than end |
+| `1 until 5` | `IntRange` | 1, 2, 3, 4 | Empty when start is greater than or equal to end |
+| `5 downTo 1` | `IntProgression` | 5, 4, 3, 2, 1 | Empty when start is less than end |
+| `1..10 step 3` | `IntProgression` | 1, 4, 7, 10 | `step` must be greater than 0, otherwise `IllegalArgumentException` is thrown |
 
-注意 `..` 与 `until` 的结果类型差异：`..` 返回 `IntRange`（可当集合用，例如 `1..5 in 3`），`step` 与 `downTo` 返回 `IntProgression`（只能迭代，不能直接用 `contains` 判断成员——`IntProgression` 没有实现 `ClosedRange`）。
+Note the type difference between `..` and `until`: `..` returns `IntRange` (usable as a collection, e.g. `1..5 in 3`), while `step` and `downTo` return `IntProgression` (iterable only, and membership cannot be tested directly with `contains` — `IntProgression` does not implement `ClosedRange`).
 
-### 2.2 常用索引与次数 API
+### 2.2 Common Index and Count APIs
 
-| API | 含义 | 空集合时的值 |
+| API | Meaning | Value on an empty collection |
 | --- | --- | --- |
-| `list.indices` | 合法下标区间 | `0..-1`，直接遍历不会进循环 |
-| `list.lastIndex` | 最后一个下标 | `-1` |
-| `array.size` | 长度（不是 `length`） | `0` |
-| `repeat(n) { i -> }` | 执行 n 次，`i` 从 0 开始 | `n` 必须非负，负数抛 `IllegalArgumentException` |
-| `list.forEachIndexed { i, v -> }` | 带下标遍历 | 不执行 |
-| `list.withIndex()` | 返回 `IndexedValue` 序列 | 不执行 |
-| `for ((i, v) in list.withIndex())` | 解构取值 | 不执行 |
+| `list.indices` | Valid index range | `0..-1`; direct iteration does not enter the loop |
+| `list.lastIndex` | Last index | `-1` |
+| `array.size` | Length (not `length`) | `0` |
+| `repeat(n) { i -> }` | Executes n times, `i` starts from 0 | `n` must be non-negative; negative throws `IllegalArgumentException` |
+| `list.forEachIndexed { i, v -> }` | Traversal with index | Does not execute |
+| `list.withIndex()` | Returns a sequence of `IndexedValue` | Does not execute |
+| `for ((i, v) in list.withIndex())` | Destructured access | Does not execute |
 
-`for (i in 0..list.size)` 是经典越界写法：`size` 本身不能当下标，必须是 `0..lastIndex` 或 `0 until size`。
+`for (i in 0..list.size)` is the classic off-by-one mistake: `size` itself is not a valid index; you must use `0..lastIndex` or `0 until size`.
 
-### 2.3 for-in 到底编译成什么
+### 2.3 What for-in Actually Compiles To
 
-`for (i in collection)` 在 Kotlin 里没有专门的语法，编译器按约定展开：
+`for (i in collection)` has no dedicated syntax in Kotlin; the compiler expands it by convention:
 
-- 有 `iterator()` 扩展或成员时 → 生成 `Iterator` + `hasNext()` / `next()` 循环；
-- 遍历 `IntRange` / `IntProgression` 且只用 `i` 时 → 优化成 `int` 计数循环，没有对象分配；
-- 遍历数组 → 生成按 `size` 的下标循环，`for (e in array)` 也不装箱。
+- When there is an `iterator()` extension or member → generates an `Iterator` loop with `hasNext()` / `next()`;
+- When iterating an `IntRange` / `IntProgression` and only using `i` → optimized into an `int` counting loop with no object allocation;
+- When iterating an array → generates an indexed loop based on `size`; `for (e in array)` does not box either.
 
-所以「`for` 循环比 `forEach` 慢」是错的：两者都被内联后等价，差别只在能否使用 `break` / `continue` 和是否有局部返回。
+So "the `for` loop is slower than `forEach`" is wrong: both are equivalent after inlining; the difference is only whether `break` / `continue` is available and whether local returns are possible.
 
-### 2.4 while 与 do-while 的剩余场景
+### 2.4 Remaining Uses for while and do-while
 
-`for-in` 覆盖不了的情况才用 `while`：读取流直到 `-1`、指针式二分、协程里的条件等待。`do-while` 保证至少执行一次，适合「先取一次数据再判断」的解析循环。
+Use `while` only for cases `for-in` cannot cover: reading a stream until `-1`, pointer-style binary search, conditional waiting in coroutines. `do-while` guarantees execution at least once, suitable for parsing loops that "fetch once, then check".
 
-## 三、执行流程图
+## 3. Execution Flowchart
 
 ```mermaid
 flowchart TD
-    A["需要遍历一段数据"] --> B{"知道具体次数吗"}
-    B -- "知道 且与次数无关" --> C["用 repeat n"]
-    B -- "知道 但需要下标" --> D["用 for 加 indices 或 until"]
-    B -- "不知道 依赖条件" --> E["用 while 或 do-while"]
-    B -- "遍历集合" --> F{"需要下标吗"}
-    F -- "需要" --> G["forEachIndexed 或 withIndex 解构"]
-    F -- "不需要" --> H["for 加元素 或 forEach"]
-    G --> I{"需要在循环中 break 吗"}
+    A["Need to traverse some data"] --> B{"Is the exact count known?"}
+    B -- "Yes, and independent of the count" --> C["Use repeat n"]
+    B -- "Yes, but index is needed" --> D["Use for with indices or until"]
+    B -- "No, depends on a condition" --> E["Use while or do-while"]
+    B -- "Traversing a collection" --> F{"Is the index needed?"}
+    F -- "Yes" --> G["forEachIndexed or withIndex destructuring"]
+    F -- "No" --> H["for over elements or forEach"]
+    G --> I{"Need break inside the loop?"}
     H --> I
-    I -- "需要" --> J["改用 for 循环 因为 lambda 里不能用 break"]
-    I -- "不需要" --> K["保持内联写法 无额外开销"]
+    I -- "Yes" --> J["Switch to a for loop, because lambda cannot use break"]
+    I -- "No" --> K["Keep the inline form, no extra overhead"]
     C --> K
     D --> I
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例包含三个高频错误：`0..list.size` 越界、`step` 传 0 崩溃、在 `forEach` 里写 `break`（编译不过，于是被改成异常或标志位）。
+The anti-patterns cover three high-frequency mistakes: `0..list.size` going out of bounds, `step` with 0 crashing, and writing `break` inside `forEach` (does not compile, so it gets replaced by an exception or a flag).
 
 ```kotlin
 fun scanBad(items: List<Item>, pages: Int) {
-    // 反例 1：..size 会多访问一次下标，最后一个 i 必然越界
+    // Anti-pattern 1: ..size accesses one index too many; the last i is guaranteed out of bounds
     for (i in 0..items.size) {
         println(items[i].name)
     }
 
-    // 反例 2：step 必须大于 0，传 0 直接抛 IllegalArgumentException
+    // Anti-pattern 2: step must be greater than 0; passing 0 throws IllegalArgumentException immediately
     for (i in 0..100 step 0) {
         println(i)
     }
 
-    // 反例 3：forEach 是 inline 函数，lambda 内不能 break / continue，
-    // 只能靠额外标志位模拟提前退出，可读性差且仍然遍历完全部元素
+    // Anti-pattern 3: forEach is an inline function; the lambda cannot use break / continue,
+    // so early exit can only be simulated with an extra flag: poor readability, and it still traverses all elements
     var found = false
     items.forEach {
         if (!found && it.id == 42) found = true
@@ -100,82 +100,82 @@ fun scanBad(items: List<Item>, pages: Int) {
 }
 ```
 
-正例一：用 `indices` / `until` 修正边界，用 `step` 表达采样间隔。
+Pattern 1: use `indices` / `until` to fix boundaries, and `step` to express sampling intervals.
 
 ```kotlin
 fun scan(items: List<Item>) {
-    // indices 就是 0..lastIndex，空列表时不进循环，天然安全
+    // indices is exactly 0..lastIndex; an empty list never enters the loop, naturally safe
     for (i in items.indices) {
         println(items[i].name)
     }
 
-    // until 是左闭右开，语义上就是"长度"，比 ..size-1 更不容易写错
+    // until is left-closed right-open, semantically "length", harder to get wrong than ..size-1
     for (i in 0 until items.size) {
         println(items[i].name)
     }
 
-    // 每 10 个采样一次；step 必须为正
+    // Sample every 10 items; step must be positive
     for (i in 0 until items.size step 10) {
         println(items[i].name)
     }
 }
 ```
 
-正例二：需要提前退出就用 `for` + 标签，或者 `firstOrNull` 这类算子。
+Pattern 2: when early exit is needed, use `for` + a label, or operators like `firstOrNull`.
 
 ```kotlin
 fun findFirst(items: List<Item>, id: Int): Item? {
     for (item in items) {
-        if (item.id == id) return item    // 普通 for 里可以 return，命中即结束
+        if (item.id == id) return item    // return works in a normal for loop; stops on hit
     }
     return null
 }
 
-// 集合算子的写法更声明式，内部同样是线性扫描但会在命中后停止
+// Operator style is more declarative; internally it also scans linearly but stops on a hit
 fun findFirstOp(items: List<Item>, id: Int): Item? =
     items.firstOrNull { it.id == id }
 ```
 
-正例三：`repeat` 与 `withIndex` 的典型用法，以及 `downTo` 的递减遍历。
+Pattern 3: typical uses of `repeat` and `withIndex`, plus decreasing traversal with `downTo`.
 
 ```kotlin
 fun printLayout(rows: List<String>) {
-    // 只关心"执行几次"，不需要语义化下标时用 repeat
+    // Use repeat when only "how many times" matters and no semantic index is needed
     repeat(3) { attempt ->
-        println("第 ${attempt + 1} 次尝试")
+        println("Attempt ${attempt + 1}")
     }
 
-    // withIndex 返回 IndexedValue，可直接解构成下标与元素
+    // withIndex returns IndexedValue, directly destructurable into index and element
     for ((index, row) in rows.withIndex()) {
         println("$index: $row")
     }
 
-    // 倒序遍历，等价于 for (i = rows.lastIndex; i >= 0; i--)
+    // Reverse traversal, equivalent to for (i = rows.lastIndex; i >= 0; i--)
     for (i in rows.lastIndex downTo 0) {
         println(rows[i])
     }
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Fact |
 | --- | --- |
-| `0..list.size` 就是遍历全部 | 它是闭区间，会多出一个越界下标，应用 `indices` 或 `until size` |
-| `forEach` 里可以 `break` | lambda 里没有 `break`，只能非局部 `return` 返回外层函数 |
-| `forEach` 比 `for` 慢 | 两者都是内联后展开，性能等价；差别在控制流能力 |
-| `downTo` 也能用 `in` 判断成员 | `IntProgression` 不是 `ClosedRange`，`x in 5 downTo 1` 编译不通过 |
-| `step` 可以是负数 | `step` 必须为正，倒序要用 `downTo` 配合正的 `step` |
-| 空集合的 `lastIndex` 是 0 | 空集合 `lastIndex` 为 `-1`，`indices` 为 `0..-1`，直接下标访问会崩 |
+| `0..list.size` traverses everything | It is a closed range with one extra out-of-bounds index; use `indices` or `until size` |
+| `forEach` allows `break` | Lambdas have no `break`; only a non-local `return` back to the enclosing function |
+| `forEach` is slower than `for` | Both expand after inlining and are performance-equivalent; the difference is control-flow capability |
+| `downTo` can also test membership with `in` | `IntProgression` is not a `ClosedRange`; `x in 5 downTo 1` does not compile |
+| `step` can be negative | `step` must be positive; for reverse order use `downTo` with a positive `step` |
+| `lastIndex` of an empty collection is 0 | For an empty collection `lastIndex` is `-1` and `indices` is `0..-1`; direct indexed access crashes |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能说出 `..`、`until`、`downTo`、`step` 四者的取值集合与返回类型差异。
-- [ ] 能解释为什么 `for (i in 0 until n)` 不会有装箱与迭代器开销。
-- [ ] 知道在 `forEach` 中提前退出循环的三种可行写法，以及各自的代价。
-- [ ] 能说出空集合下 `indices`、`lastIndex` 的具体值，并解释为什么 `for (i in list.indices)` 对空列表安全。
+- [ ] Can state the value sets and return type differences of `..`, `until`, `downTo`, and `step`.
+- [ ] Can explain why `for (i in 0 until n)` has no boxing or iterator overhead.
+- [ ] Know three viable ways to exit a `forEach` loop early and the cost of each.
+- [ ] Can state the values of `indices` and `lastIndex` for an empty collection and explain why `for (i in list.indices)` is safe for empty lists.
 
-## 延伸阅读
+## Further Reading
 
-- 返回分区索引 [Kotlin 语言基础](/docs/kotlin)
-- 返回首页总览 [知识清单](/)
+- Back to section index [Kotlin Language Basics](/docs/kotlin)
+- Back to home overview [Knowledge Base](/)

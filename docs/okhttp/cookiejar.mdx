@@ -1,23 +1,23 @@
 ---
-title: "CookieJar：OkHttp 默认不存 Cookie，内存与持久化怎么补"
+title: "CookieJar: OkHttp Stores No Cookies by Default, and How to Add In-Memory or Persistent Storage"
 sidebar_position: 15
 sidebar_label: "CookieJar"
-description: "从 CookieJar 的两个回调讲清 OkHttp 的 Cookie 行为、内存实现与 PersistentCookieJar 持久化方案。"
+description: "Explains OkHttp's cookie behavior through CookieJar's two callbacks, plus an in-memory implementation and the PersistentCookieJar persistence approach."
 ---
 
 # CookieJar
 
-> 首页条目：**CookieJar —— 内存与持久化 Cookie、PersistentCookieJar 方案**
+> Home entry: **CookieJar — in-memory and persistent cookies, and the PersistentCookieJar approach**
 
-## 一、核心结论
+## 1. Core Takeaways
 
-1. OkHttp **默认不保存任何 Cookie**，`OkHttpClient` 的 `cookieJar` 初值是 `CookieJar.NO_COOKIES`——`loadForRequest` 返回空列表，`saveFromResponse` 什么都不做。想要会话保持，必须自己实现或引入库。
-2. 交互全在 `BridgeInterceptor` 里：请求发出前调 `loadForRequest(url)` 把结果拼成一行 `Cookie: a=1; b=2`；响应回来后调 `saveFromResponse(url, cookies)`，Cookie 列表来自 `response.headers("Set-Cookie")` 逐条 `Cookie.parse(url, header)`。
-3. 落盘方案首选成熟的 `PersistentCookieJar`（`com.github.franmontiel:PersistentCookieJar`，基于 `SharedPreferences` + `SerializableCookie`），自己写持久化时必须处理 domain/path 匹配、`expiresAt` 过期清理和多进程不同步。
+1. OkHttp **does not store any cookies by default**: `OkHttpClient`'s `cookieJar` defaults to `CookieJar.NO_COOKIES`—`loadForRequest` returns an empty list and `saveFromResponse` does nothing. To keep a session, you must implement your own jar or pull in a library.
+2. The whole interaction lives in `BridgeInterceptor`: before sending a request it calls `loadForRequest(url)` and joins the result into one line, `Cookie: a=1; b=2`; after the response comes back it calls `saveFromResponse(url, cookies)`, where the cookie list comes from parsing each `response.headers("Set-Cookie")` entry with `Cookie.parse(url, header)`.
+3. For persistence, prefer the mature `PersistentCookieJar` (`com.github.franmontiel:PersistentCookieJar`, built on `SharedPreferences` + `SerializableCookie`). If you write your own persistence, you must handle domain/path matching, `expiresAt` expiry cleanup, and multi-process synchronization.
 
-## 二、原理拆解
+## 2. How It Works
 
-接口只有两个方法，没有默认实现：
+The interface has only two methods and no default implementation:
 
 ```kotlin
 interface CookieJar {
@@ -25,66 +25,66 @@ interface CookieJar {
   fun loadForRequest(url: HttpUrl): List<Cookie>
 
   companion object {
-    @JvmField val NO_COOKIES: CookieJar = ...   // 默认值
+    @JvmField val NO_COOKIES: CookieJar = ...   // Default value
   }
 }
 ```
 
-内存实现的核心数据结构通常是一个 `ConcurrentHashMap<String, List<Cookie>>`，key 用 `url.host`。难点不在存取，而在**匹配规则**：一个 Cookie 是否该发给某个 URL，由 `domain`、`path`、`secure`、`expiresAt` 共同决定，OkHttp 已经包装成 `Cookie.matches(url)`。
+An in-memory implementation usually centers on a `ConcurrentHashMap<String, List<Cookie>>` keyed by `url.host`. The difficulty is not storing and retrieving, but the **matching rules**: whether a cookie should be sent to a given URL is decided jointly by `domain`, `path`, `secure`, and `expiresAt`, and OkHttp already wraps this as `Cookie.matches(url)`.
 
-`Cookie` 的字段与 HTTP 语义：
+`Cookie` fields and their HTTP semantics:
 
-| 字段 | 类型 | 语义 |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `name` / `value` | `String` | 键值对，`value` 可以为空串 |
-| `expiresAt` | `Long` | 绝对过期时间（毫秒）；`Cookie.MAX_DATE` 表示会话 Cookie |
-| `domain` | `String` | 作用域，`hostOnly` 为 true 时必须是精确主机名 |
-| `path` | `String` | 路径前缀，默认取请求路径的目录部分 |
-| `secure` | `Boolean` | 仅 HTTPS 发送，对应 `Secure` 属性 |
-| `httpOnly` | `Boolean` | 仅服务端可读，对应 `HttpOnly`；OkHttp 只做记录，不阻止 JS 之外的访问 |
-| `persistent` | `Boolean` | `expiresAt != MAX_DATE`，决定能否持久化 |
-| `hostOnly` | `Boolean` | 对应 `Set-Cookie` 无 `Domain` 属性的情况 |
+| `name` / `value` | `String` | Key-value pair; `value` may be an empty string |
+| `expiresAt` | `Long` | Absolute expiry time in milliseconds; `Cookie.MAX_DATE` means a session cookie |
+| `domain` | `String` | Scope; when `hostOnly` is true it must be an exact host name |
+| `path` | `String` | Path prefix, defaulting to the directory part of the request path |
+| `secure` | `Boolean` | Sent over HTTPS only, corresponding to the `Secure` attribute |
+| `httpOnly` | `Boolean` | Readable by the server only, corresponding to `HttpOnly`; OkHttp only records it and does not block access beyond JS |
+| `persistent` | `Boolean` | `expiresAt != MAX_DATE`, determines whether it can be persisted |
+| `hostOnly` | `Boolean` | Corresponds to `Set-Cookie` without a `Domain` attribute |
 
-几种方案的能力对比：
+Capability comparison of the options:
 
-| 方案 | 进程重启后保留 | 额外依赖 | 适用场景 |
+| Option | Survives process restart | Extra dependency | Suitable for |
 | --- | --- | --- | --- |
-| `CookieJar.NO_COOKIES` | 否 | 无 | 纯 Token 鉴权、无会话 |
-| 自写内存 `CookieJar` | 否 | 无 | 单次启动内的会话保持 |
-| 自写 SharedPreferences 存储 | 是 | 无 | 需要自己处理序列化与过期清理 |
-| `PersistentCookieJar` | 是 | `com.github.franmontiel:PersistentCookieJar` | 需要可靠落盘、可配置清除策略 |
-| `CookieManager`（WebView） | 是 | 无 | 需要与 WebView 共用登录态 |
+| `CookieJar.NO_COOKIES` | No | None | Pure token auth, no session |
+| Custom in-memory `CookieJar` | No | None | Keeping a session within a single app launch |
+| Custom SharedPreferences storage | Yes | None | When you need to handle serialization and expiry cleanup yourself |
+| `PersistentCookieJar` | Yes | `com.github.franmontiel:PersistentCookieJar` | Reliable persistence with configurable clearing policy |
+| `CookieManager` (WebView) | Yes | None | When login state must be shared with WebView |
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["发起请求"] --> B["BridgeInterceptor 调 loadForRequest"]
-    B --> C{"命中未过期 Cookie"}
-    C -->|"是"| D["拼成 Cookie 请求头"]
-    C -->|"否"| E["不带 Cookie 头"]
-    D --> F["发往服务器"]
+    A["Initiate request"] --> B["BridgeInterceptor calls loadForRequest"]
+    B --> C{"Matching unexpired cookie found"}
+    C -->|"Yes"| D["Join into Cookie request header"]
+    C -->|"No"| E["Send without Cookie header"]
+    D --> F["Send to server"]
     E --> F
-    F --> G["收到响应 headers Set-Cookie"]
-    G --> H["逐条 Cookie.parse url header"]
-    H --> I{"parse 返回 null"}
-    I -->|"是"| J["丢弃非法 Cookie"]
-    I -->|"否"| K["saveFromResponse 写入存储"]
-    K --> L["按 domain path secure 过滤后供下次使用"]
+    F --> G["Receive response headers Set-Cookie"]
+    G --> H["Cookie.parse url header for each entry"]
+    H --> I{"parse returns null"}
+    I -->|"Yes"| J["Discard invalid cookie"]
+    I -->|"No"| K["saveFromResponse writes to storage"]
+    K --> L["Filtered by domain path secure for next use"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From the Problematic Approach to the Correct Approach
 
-反例：手动拼 `Cookie` 头、用普通可变 List 存、完全不做 domain/path 校验，也不清理过期项。
+Counter-example: manually concatenating the `Cookie` header, storing in a plain mutable list, doing no domain/path validation at all, and never cleaning up expired entries.
 
 ```kotlin
-// 反例：手动维护 Cookie，跨域泄漏且线程不安全
+// Counter-example: manually maintained cookies leak across domains and are not thread-safe
 object BadCookieStore {
-    private val all = mutableListOf<String>()   // 全局单例 + 非线程安全
+    private val all = mutableListOf<String>()   // Global singleton + not thread-safe
 
     fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request().newBuilder()
-            .header("Cookie", all.joinToString("; "))   // 把所有域的 Cookie 发给所有域
+            .header("Cookie", all.joinToString("; "))   // Sends every domain's cookies to every domain
             .build()
         val response = chain.proceed(request)
         response.headers("Set-Cookie").forEach { all += it.substringBefore(";") }
@@ -93,17 +93,17 @@ object BadCookieStore {
 }
 ```
 
-正例一：内存版 `CookieJar`，按 host 分组并用 `matches` 做严格匹配。
+Correct example 1: an in-memory `CookieJar` grouped by host with strict matching via `matches`.
 
 ```kotlin
-// 正例一：内存 CookieJar，够用且线程安全
+// Correct example 1: in-memory CookieJar, sufficient and thread-safe
 class MemoryCookieJar : CookieJar {
     private val store = ConcurrentHashMap<String, List<Cookie>>()
 
     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
         if (cookies.isEmpty()) return
         val merged = (store[url.host].orEmpty() + cookies)
-            .associateBy { it.name }        // 同名 Cookie 以最新一次为准
+            .associateBy { it.name }        // For duplicate names, the latest cookie wins
             .values
             .filter { it.expiresAt > System.currentTimeMillis() }
         store[url.host] = merged
@@ -120,10 +120,10 @@ val client = OkHttpClient.Builder()
     .build()
 ```
 
-正例二：使用 `PersistentCookieJar` 做持久化，并与 WebView 的 `CookieManager` 同步。
+Correct example 2: use `PersistentCookieJar` for persistence and sync with WebView's `CookieManager`.
 
 ```kotlin
-// 正例二：落盘 Cookie，App 重启后登录态仍在
+// Correct example 2: persist cookies to disk so the login state survives app restarts
 val persistentJar = PersistentCookieJar(
     SetCookieCache(),
     SharedPrefsCookiePersistor(context)
@@ -133,13 +133,13 @@ val client = OkHttpClient.Builder()
     .cookieJar(persistentJar)
     .build()
 
-// 退出登录：同时清 OkHttp 与 WebView，避免残留登录态
+// Logout: clear both OkHttp and WebView to avoid a leftover login state
 fun logout() {
     persistentJar.clear()
     CookieManager.getInstance().removeAllCookies(null)
 }
 
-// 需要与 WebView 共用登录态时，把 OkHttp 拿到的 Cookie 写进 WebView
+// When sharing the login state with WebView, write cookies obtained by OkHttp into WebView
 fun syncToWebView(url: String) {
     persistentJar.loadForRequest(url.toHttpUrl()).forEach {
         CookieManager.getInstance().setCookie(url, "${it.name}=${it.value}")
@@ -147,24 +147,24 @@ fun syncToWebView(url: String) {
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| 以为 OkHttp 会自动保存 Cookie | 默认是 `CookieJar.NO_COOKIES`，一行都不会存，登录态靠 Token 才"看起来正常" |
-| 用 `response.header("Set-Cookie")` 取 Cookie | 一次响应可能有多个 `Set-Cookie`，必须用 `response.headers("Set-Cookie")` 拿全部 |
-| 只按 host 存储就完事 | 还要校验 `path` 前缀、`secure`（HTTP 请求不能带 Secure Cookie），`Cookie.matches(url)` 已封装这些规则 |
-| 持久化时不存 `expiresAt` | 服务端下发的过期时间丢失后，Cookie 永不失效或重启就丢，必须序列化 `expiresAt` 与 `hostOnly` |
-| 认为清缓存会清 Cookie | 两套存储互不相干，`cache.evictAll()` 不会动 Cookie，退出登录要显式 `clear()` |
-| 多进程共用一份 SharedPreferences | 文件级锁不跨进程，写入会互相覆盖，多进程场景建议改用 MMKV 或服务端会话 |
+| Assuming OkHttp saves cookies automatically | The default is `CookieJar.NO_COOKIES` and not a single cookie is stored; the login state only "seems fine" because it relies on a token |
+| Using `response.header("Set-Cookie")` to read cookies | One response may contain several `Set-Cookie` headers; you must use `response.headers("Set-Cookie")` to get all of them |
+| Storing by host alone is enough | You also must validate the `path` prefix and `secure` (HTTP requests must not carry Secure cookies); `Cookie.matches(url)` already implements these rules |
+| Not persisting `expiresAt` | If the server-provided expiry is lost, cookies either never expire or vanish on restart; you must serialize `expiresAt` and `hostOnly` |
+| Thinking clearing the cache clears cookies | The two stores are independent; `cache.evictAll()` does not touch cookies, and logout requires an explicit `clear()` |
+| Sharing one SharedPreferences across processes | File-level locks do not span processes and writes overwrite each other; for multi-process scenarios prefer MMKV or server-side sessions |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能说出 `CookieJar.NO_COOKIES` 是默认值，以及 OkHttp 默认不存 Cookie 的后果。
-- [ ] 知道 Cookie 是在哪个拦截器里被写进请求头、从哪个 header 里被解析出来。
-- [ ] 能实现一个线程安全的内存 `CookieJar`，并用 `Cookie.matches(url)` 做域与路径过滤。
-- [ ] 能列出持久化时必须保存的字段（name / value / domain / path / expiresAt / secure / hostOnly）。
+- [ ] Can state that `CookieJar.NO_COOKIES` is the default and what OkHttp's default of not storing cookies implies.
+- [ ] Know which interceptor writes cookies into the request header and which header they are parsed from.
+- [ ] Can implement a thread-safe in-memory `CookieJar` and filter by domain and path using `Cookie.matches(url)`.
+- [ ] Can list the fields that must be saved when persisting (name / value / domain / path / expiresAt / secure / hostOnly).
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import useDocusaurusContext from '@docusaurus/useDocusaurusContext';
+import {translate} from '@docusaurus/Translate';
 import Layout from '@theme/Layout';
 import HomepageFeatures from '@site/src/components/HomepageFeatures';
 
@@ -7,14 +7,21 @@ import Heading from '@theme/Heading';
 import styles from './index.module.css';
 
 function HomepageHeader() {
-  const {siteConfig} = useDocusaurusContext();
   return (
     <header className={clsx('hero hero--primary', styles.heroBanner)}>
       <div className="container">
         <Heading as="h1" className="hero__title">
-          {siteConfig.title}
+          {translate({
+            id: 'homepage.title',
+            message: 'Android Development Knowledge Base',
+          })}
         </Heading>
-        <p className="hero__subtitle">{siteConfig.tagline}</p>
+        <p className="hero__subtitle">
+          {translate({
+            id: 'homepage.tagline',
+            message: 'Kotlin · Jetpack Compose · OkHttp quick reference',
+          })}
+        </p>
         <div className={styles.buttons}>
           <a className="button button--secondary button--lg" href="#kotlin">
             Kotlin
@@ -32,11 +39,17 @@ function HomepageHeader() {
 }
 
 export default function Home() {
-  const {siteConfig} = useDocusaurusContext();
   return (
     <Layout
-      title={siteConfig.title}
-      description="Android 开发中 Kotlin、Jetpack Compose 与 OkHttp 的核心知识点清单">
+      title={translate({
+        id: 'homepage.title',
+        message: 'Android Development Knowledge Base',
+      })}
+      description={translate({
+        id: 'homepage.description',
+        message:
+          'Core knowledge checklists for Kotlin, Jetpack Compose, and OkHttp in Android development',
+      })}>
       <HomepageHeader />
       <main>
         <HomepageFeatures />

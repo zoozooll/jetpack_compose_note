@@ -1,0 +1,183 @@
+---
+title: "强跳过模式：Kotlin 2.0 默认开启，稳定 key 依旧不能省"
+sidebar_position: 43
+sidebar_label: "强跳过模式"
+description: "强跳过模式让不稳定参数的 Composable 也能被跳过、自动缓存 lambda，但它不负责稳定列表 key，也不免除数据类稳定性设计。"
+---
+
+# 强跳过模式
+
+> 首页条目：**强跳过模式 —— Kotlin 2.0 默认开启 strong skipping，不稳定参数也能跳过，但稳定 key 依旧重要**
+
+## 一、核心结论
+
+1. Kotlin 2.0 起（Compose Compiler 2.0.0+）**强跳过模式默认开启**，不再需要 `enableStrongSkippingMode = true`。它带来的三个变化是：不稳定参数的 Composable 变为可跳过、不稳定参数用**引用相等**比较、传进 Composable 的 **lambda 自动被记忆化**。
+2. 它解决的是"参数类型没有 `@Stable` 标注所以整块重组"的问题，**不解决**"参数对象每次都是新实例"的问题。`List<T>`、`data class` 里的可变集合、每次重组新建的对象，仍然会让跳过失败。
+3. Lazy 列表的 `key` 与强跳过是两套独立机制：`key` 决定**状态归属与 DOM 复用**，跳过决定**是否重新执行**。关掉强跳过不会丢 key，开了强跳过也不会替你保住 `rememberSaveable` 的滚动位置。
+
+## 二、原理拆解
+
+### 2.1 跳过的判定规则
+
+Compose 运行时在重组一个 Composable 前会比较参数：全部参数与前一次"相等"，且没有读取到已失效的状态，就跳过这次执行。所谓"相等"，取决于编译器给这个 Composable 生成的比较代码：
+
+| 模式 | 稳定参数比较 | 不稳定参数比较 | 不稳定参数的 Composable |
+| --- | --- | --- | --- |
+| 弱跳过（旧默认） | `equals` | `equals` | 一律**不生成**跳过逻辑，必然重组 |
+| 强跳过（2.0 默认） | `equals` | `===`（引用相等） | 也会生成跳过逻辑 |
+
+弱跳过时代，只要有一个参数类型没被推断为稳定（例如来自未标注的第三方库、`List`、`var` 字段），编译器就干脆不给这个函数生成跳过能力。一个参数"脏"掉整棵子树，这是当年最常见的性能抱怨来源。
+
+### 2.2 强跳过的三项改动
+
+1. **可跳过性放宽**：不稳定参数不再剥夺跳过资格。
+2. **不稳定参数用引用比较**：拿不到可靠的 `equals` 时，用 `===` 判断，代价低且不会误判。
+3. **lambda 记忆化**：`onClick = { ... }` 这类内联 lambda 被自动包进 `remember`，捕获值不变则实例不变。这一项的收益最大，因为历史上"父组件重组导致子组件 lambda 变化"是最常见的跳过失效原因。
+
+### 2.3 稳定性到底由谁决定
+
+| 情况 | 是否稳定 | 处理方式 |
+| --- | --- | --- |
+| `String`、`Int`、`Boolean` 等基本类型 | 稳定 | 无需处理 |
+| `data class` 且所有字段为 `val` 且字段类型稳定 | 稳定 | 保持不可变 |
+| `data class` 含 `var` 字段或非稳定字段 | 不稳定 | 改 `val`，或加 `@Immutable` 承诺 |
+| `List`、`Map`、`Set` 接口 | 不稳定 | 用 `kotlinx.collections.immutable` 的 `ImmutableList` |
+| 被 `@Stable` 标注的接口实现 | 稳定 | 用于模型层抽象 |
+| 匿名 object、每次新建的实例 | 不稳定且每次新引用 | 用 `remember` 或提到 ViewModel |
+
+强跳过让最后一行从"必然重组"变成"引用不同仍然重组"——**结果一样**，只是不再因为类型没标注而给整个函数判死刑。
+
+### 2.4 稳定 key 为什么仍然重要
+
+Lazy 列表里 `items(list, key = { it.id })` 的 key 有三个不可替代的作用：一是滚动与 item 内部状态跟随数据项而不是索引；二是增删排序时避免状态串位；三是 `animateItem()` 的移动动画依赖 key 识别身份。强跳过完全不涉及这三件事。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["父组件重组，生成新的参数值"] --> B{"参数类型是否稳定"}
+    B -- "稳定" --> C["用 equals 逐个比较参数"]
+    B -- "不稳定" --> D["用引用相等 === 逐个比较"]
+    C --> E{"全部相等且未读取失效状态"}
+    D --> E
+    E -- "是" --> F["跳过本次执行，复用上次的 UI 描述"]
+    E -- "否" --> G["执行 Composable 函数体"]
+    G --> H["记录本次参数快照，供下次比较"]
+    F --> I["Lazy 列表内部按 key 匹配数据项"]
+    H --> I
+    I --> J["key 相同则复用 item 状态与滚动位置"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+下面的反例在强跳过已开启的前提下依然每次重组，原因是参数对象的引用每次都变。
+
+```kotlin
+// 反例：强跳过也救不了 —— 每次重组都新建列表与对象
+@Composable
+fun BadMessageList(messages: List<Message>) {
+    // 每次重组都创建新 List 实例，引用相等判断必然失败
+    val filtered = messages.filter { !it.isDeleted }
+    LazyColumn {
+        items(filtered) { msg ->        // 缺少 key，增删会串状态
+            MessageRow(msg)
+        }
+    }
+}
+
+@Composable
+fun BadScreen(viewModel: MessageViewModel) {
+    val messages = viewModel.messages.collectAsState().value
+    // 每次重组都新建 lambda 之外的实参对象，EnabledConfig 也不稳定
+    BadMessageList(messages = messages)
+}
+```
+
+正例一：把派生计算移出重组路径，并给列表补上稳定 key。
+
+```kotlin
+// 正例 1：派生数据用 remember 缓存，列表用稳定 key
+@Composable
+fun MessageList(
+    messages: List<Message>,   // 建议改为 ImmutableList<Message> 以获得稳定性
+    modifier: Modifier = Modifier,
+) {
+    // 只在 messages 变化时重新过滤，重组不再重复创建集合
+    val visible = remember(messages) {
+        messages.filter { !it.isDeleted }
+    }
+
+    LazyColumn(modifier = modifier) {
+        // key 让 item 状态跟随数据身份，而不是索引位置
+        items(items = visible, key = { it.id }) { msg ->
+            MessageRow(message = msg)
+        }
+    }
+}
+
+@Composable
+private fun MessageRow(message: Message) {
+    // 强跳过下这个 lambda 会被自动记忆化，捕获值不变则实例复用
+    Row(Modifier.fillMaxWidth().clickable { /* 打开详情 */ }) {
+        Text(text = message.title)
+    }
+}
+```
+
+正例二：用 `@Immutable` 与不可变集合，把类型真正变稳定，让 `equals` 快速路径生效。
+
+```kotlin
+// 正例 2：显式承诺不可变，让编译器用 equals 而非引用比较
+@Immutable
+data class UiMessage(
+    val id: Long,
+    val title: String,
+    val unread: Boolean,
+)
+
+@Composable
+fun UnreadBadge(
+    // ImmutableList 是稳定类型，内容相同即判定相等，不依赖引用
+    messages: ImmutableList<UiMessage>,
+    modifier: Modifier = Modifier,
+) {
+    val unreadCount = remember(messages) { messages.count { it.unread } }
+    if (unreadCount > 0) {
+        Badge(modifier = modifier) { Text("$unreadCount") }
+    }
+}
+```
+
+需要临时排查时，可以用编译器报告确认某个函数是否拿到了跳过能力：
+
+```kotlin
+// build.gradle.kts 片段：打开编译器指标，输出 composables.txt 与 classes.txt
+composeCompiler {
+    reportsDestination = layout.buildDirectory.dir("compose_compiler")
+    metricsDestination = layout.buildDirectory.dir("compose_compiler")
+}
+```
+
+报告里 `skippable` 列为 `0` 表示该函数永远无法跳过；`restartable` 为 `0` 表示没有可重组的状态读取。
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| "开了强跳过就不用管稳定性了" | 强跳过只是把不稳定参数改用引用比较，对象每次新建照样重组；`List` 仍建议换 `ImmutableList` |
+| "强跳过会自动优化 Lazy 列表" | 列表项复用与状态保持依赖 `key`，与跳过机制无关；缺 key 时增删仍会串状态 |
+| "lambda 记忆化后回调里读到的一定是新值" | 记忆化 key 是捕获变量，捕获的是旧值时行为与 `remember` 一致，需注意闭包捕获时机 |
+| "`@Immutable` 加上就万事大吉" | 这是对编译器的**承诺**，若实际持有可变字段会产出不刷新的诡异 UI，属于未定义行为 |
+| "跳过就是没执行重组" | 跳过指复用上次的 UI 描述，父级仍然重组了，只是子函数体没有重新执行 |
+| "强跳过可以关闭以方便调试" | 2.0 之后它是默认行为，团队代码应按默认规则设计，回退到弱跳过会放大性能问题 |
+
+## 六、自测清单
+
+- [ ] 能说出强跳过相对弱跳过的三项具体改动，并解释 lambda 记忆化解决了什么历史问题。
+- [ ] 拿到一份 `compose_compiler` 报告，能判断某个 Composable 为什么 `skippable = 0`。
+- [ ] 能说明为什么开了强跳过仍然必须给 `items` 传 `key`，并举出一个缺 key 导致的 bug。
+- [ ] 能区分"类型不稳定"与"实例每次都新"，并分别说出对应的修复手段。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

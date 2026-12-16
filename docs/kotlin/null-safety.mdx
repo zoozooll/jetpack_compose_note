@@ -1,73 +1,73 @@
 ---
-title: "空安全体系：可空类型、安全调用与 Elvis 回退"
+title: "Null Safety: Nullable Types, Safe Calls, and Elvis Fallback"
 sidebar_position: 4
-sidebar_label: "空安全体系"
-description: "从类型系统层面理解 Kotlin 的 T? 、?.、?:、let 兜底与智能转换，以及 Java 互操作带来的平台类型陷阱。"
+sidebar_label: "Null Safety"
+description: "Understand Kotlin's T?, ?., ?:, let fallback, and smart casts from the type-system perspective, plus the platform type traps introduced by Java interoperability."
 ---
 
-# 空安全体系
+# Null Safety
 
-> 首页条目：**空安全体系 —— 可空类型 `T?`、安全调用 `?.`、Elvis `?:`、`let` 兜底，少用 `!!`**
+> Home entry: **Null Safety — nullable types `T?`, safe calls `?.`, Elvis `?:`, `let` fallback, use `!!` sparingly**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. Kotlin 把"可能为空"编码进了**类型系统**：`String` 与 `String?` 是两个不同的类型，前者调用任何成员都是合法的，后者必须先证明非空。
-2. `?.`、`?:`、`let` 解决的是**表达"缺失"的写法问题**，真正的收益是把 `NullPointerException` 从运行时提前到了编译期。
-3. 空安全只在 Kotlin 编译器层面生效，**字节码里没有区别**；一旦跨过 Java 边界（平台类型 `T!`），保护就会出现缺口。
+1. Kotlin encodes "may be null" into the **type system**: `String` and `String?` are two different types; calling any member on the former is legal, while the latter must first be proven non-null.
+2. `?.`, `?:`, and `let` solve **how to express "absence"**; the real benefit is moving `NullPointerException` from runtime to compile time.
+3. Null safety only works at the Kotlin compiler level, **with no difference in bytecode**; once you cross the Java boundary (platform type `T!`), the protection has a gap.
 
-## 二、类型系统层面发生了什么
+## 2. What Happens at the Type-System Level
 
-`String?` 与 `String` 在 JVM 上是同一个类 `java.lang.String`，区别体现在两处：
+`String?` and `String` are the same class `java.lang.String` on the JVM; the difference shows in two places:
 
-| 层面 | 非空 `T` | 可空 `T?` |
+| Level | Non-null `T` | Nullable `T?` |
 | --- | --- | --- |
-| 编译器检查 | 允许直接调用成员 | 直接调用编译报错，必须先判空 |
-| 生成的空值注解 | `@NonNull`（`org.jetbrains.annotations`） | `@Nullable` |
-| 运行时保证 | 仅靠编译器，反射/Java 调用仍可能写入 null | 无额外包装，无装箱开销 |
+| Compiler checks | Member calls allowed directly | Direct member calls fail compilation; must null-check first |
+| Generated nullability annotation | `@NonNull` (`org.jetbrains.annotations`) | `@Nullable` |
+| Runtime guarantee | Compiler only; reflection/Java calls can still write null | No extra wrapper, no boxing overhead |
 
-也就是说：**Kotlin 的空安全是编译期契约，不是运行时保险**。通过反射、`Map<String, Any>`、Java 代码仍然可以把 null 塞进一个声明为非空的变量里。
+In other words: **Kotlin's null safety is a compile-time contract, not a runtime guarantee**. Through reflection, `Map<String, Any>`, or Java code, null can still be stuffed into a variable declared non-null.
 
-### 常用空值处理算子
+### Common Null-Handling Operators
 
-| 写法 | 语义 | 结果类型 |
+| Form | Semantics | Result type |
 | --- | --- | --- |
-| `a?.length` | 为 null 时整条链短路返回 null | `Int?` |
-| `a ?: 0` | 为 null 时取右侧默认值 | `Int` |
-| `a?.let { ... }` | 仅在非空时执行代码块 | `Unit` / 块返回值 |
-| `requireNotNull(a)` | 为空直接抛 `IllegalArgumentException` | `T` |
-| `checkNotNull(a)` | 为空直接抛 `IllegalStateException` | `T` |
-| `a!!` | 为空抛 `NullPointerException` | `T` |
+| `a?.length` | Short-circuits the whole chain and returns null when null | `Int?` |
+| `a ?: 0` | Uses the right-hand default when null | `Int` |
+| `a?.let { ... }` | Executes the block only when non-null | `Unit` / block return value |
+| `requireNotNull(a)` | Throws `IllegalArgumentException` when null | `T` |
+| `checkNotNull(a)` | Throws `IllegalStateException` when null | `T` |
+| `a!!` | Throws `NullPointerException` when null | `T` |
 
-## 三、处理一个可空值的决策流程
+## 3. Decision Flow for Handling a Nullable Value
 
 ```mermaid
 flowchart TD
-    A["拿到一个值 value: T?"] --> B{"业务上允许缺失吗"}
-    B -- "不允许（违反契约）" --> C["requireNotNull / checkNotNull 提前失败"]
-    B -- "允许" --> D{"有合理默认值吗"}
-    D -- "有" --> E["Elvis ?: 提供默认值，结果变为非空"]
-    D -- "没有" --> F{"需要执行副作用或转换吗"}
-    F -- "需要" --> G["?.let { } 在非空分支内处理"]
-    F -- "不需要" --> H["?. 安全调用，结果仍为可空，继续向上传递"]
-    C --> I["调用方拿到确定非空的值"]
+    A["Got a value value: T?"] --> B{"Is absence allowed by the business rules?"}
+    B -- "Not allowed (contract violation)" --> C["requireNotNull / checkNotNull to fail early"]
+    B -- "Allowed" --> D{"Is there a sensible default?"}
+    D -- "Yes" --> E["Elvis ?: provides a default; result becomes non-null"]
+    D -- "No" --> F{"Need to run side effects or transform?"}
+    F -- "Yes" --> G["?.let { } handles it inside the non-null branch"]
+    F -- "No" --> H["?. safe call; result stays nullable, pass it upward"]
+    C --> I["Caller gets a definitely non-null value"]
     E --> I
     G --> I
-    H --> J["是否为 null 由上层统一决定"]
+    H --> J["Whether it is null is decided uniformly by upper layers"]
 ```
 
-关键点：**可空性应该被"收敛"在有明确业务语义的地方**，而不是一路 `?.` 传递到 View 层才发现是 null。
+Key point: **nullability should be "converged" where there is clear business semantics**, instead of passing `?.` all the way to the View layer before realizing it is null.
 
-## 四、代码：从危险写法到安全写法
+## 4. Code: From Dangerous to Safe
 
-### 反例 1：层层判空 + `!!`
+### Anti-pattern 1: Nested null checks + `!!`
 
 ```kotlin
 fun showUserName(user: User?) {
-    // 嵌套判空可读性差，且容易漏掉某个分支
+    // Nested null checks are hard to read and easy to miss a branch
     if (user != null) {
         if (user.profile != null) {
             if (user.profile!!.name != null) {
-                // 三处 !! 中的任何一处都可能在并发修改时抛 NPE
+                // Any of the three !! could throw NPE under concurrent modification
                 textView.text = user.profile!!.name!!
             }
         }
@@ -75,78 +75,78 @@ fun showUserName(user: User?) {
 }
 ```
 
-### 正例：安全调用链 + Elvis 收敛
+### Pattern: Safe call chain + Elvis convergence
 
 ```kotlin
 fun showUserName(user: User?) {
-    val name: String = user?.profile?.name ?: "未登录"
+    val name: String = user?.profile?.name ?: "Not logged in"
     textView.text = name
 }
 ```
 
-`user?.profile?.name` 中任意一环为 null，整条链短路返回 `null`，最后由 `?:` 收敛成非空 `String`。
+If any link in `user?.profile?.name` is null, the whole chain short-circuits to `null`, and `?:` finally converges it into a non-null `String`.
 
-### 正例：需要副作用时用 `let`
+### Pattern: Use `let` when side effects are needed
 
 ```kotlin
 fun bindAvatar(user: User?) {
     user?.avatarUrl?.let { url ->
-        // 只有 url 非空才会进入这里，url 的类型是 String 而不是 String?
+        // Only enters here when url is non-null; url has type String, not String?
         imageLoader.load(url, imageView)
     }
 }
 ```
 
-`?.let { }` 与 `if (x != null)` 的差别在于：`let` 把"非空的分支"封装成一个作用域，避免外层变量在作用域内被重新赋值而破坏智能转换。
+The difference between `?.let { }` and `if (x != null)` is that `let` wraps the "non-null branch" in a scope, preventing the outer variable from being reassigned inside the scope and breaking the smart cast.
 
-### 正例：违反契约时立刻失败
+### Pattern: Fail immediately on contract violations
 
 ```kotlin
 class OrderRepository(private val api: OrderApi) {
 
     suspend fun load(orderId: String?): Order {
-        // 参数是外部输入，为 null 属于调用方 bug，越早暴露越好
-        val id = requireNotNull(orderId) { "orderId 不能为空" }
+        // The parameter is external input; null means a caller bug, so expose it as early as possible
+        val id = requireNotNull(orderId) { "orderId must not be null" }
         return api.getOrder(id)
     }
 }
 ```
 
-`requireNotNull` 抛 `IllegalArgumentException`（参数非法），`checkNotNull` 抛 `IllegalStateException`（状态非法）。**用它们替代 `!!`，异常信息会带上你写的说明**，线上排查成本立刻下降。
+`requireNotNull` throws `IllegalArgumentException` (invalid argument), while `checkNotNull` throws `IllegalStateException` (invalid state). **Using them instead of `!!` includes your message in the exception**, immediately reducing production troubleshooting cost.
 
-## 五、平台类型 `T!`：空安全的缺口
+## 5. Platform Type `T!`: The Gap in Null Safety
 
-调用 Java API 时，Kotlin 无法确定返回值是否可空，于是拿到的是**平台类型** `String!`：既可以被当作 `String` 用，也可以被当作 `String?` 用，编译器两边都不拦。
+When calling Java APIs, Kotlin cannot determine whether the return value may be null, so it gets the **platform type** `String!`: it can be used as both `String` and `String?`, and the compiler blocks neither.
 
 ```kotlin
 // Java: public String getName() { return null; }
-val name = javaObj.name   // 类型是 String!，编译器不检查
-println(name.length)      // 编译通过，运行时 NPE
+val name = javaObj.name   // type is String!, the compiler does not check
+println(name.length)      // compiles, but throws NPE at runtime
 
-// 安全做法：主动在边界处显式声明类型，让编译器重新接管
+// Safe approach: explicitly declare the type at the boundary so the compiler takes over again
 val safeName: String? = javaObj.name
 println(safeName?.length)
 ```
 
-**最佳实践是在 Java 互操作边界主动标注类型**：
+**Best practice is to annotate types explicitly at Java interoperability boundaries**:
 
 ```kotlin
-val name: String? = javaObj.name          // 显式声明可空
-val label: String = javaObj.label ?: ""   // 立刻兜底
+val name: String? = javaObj.name          // explicitly declare nullable
+val label: String = javaObj.label ?: ""   // fallback immediately
 ```
 
-## 六、智能转换（smart cast）为什么会失效
+## 6. Why Smart Casts Fail
 
-智能转换成立的前提是：**编译器能证明"检查之后该值不会变"**。
+A smart cast holds only when **the compiler can prove the value will not change after the check**.
 
-| 场景 | 能否智能转换 | 原因 |
+| Scenario | Smart cast? | Reason |
 | --- | --- | --- |
-| 局部 `val` | 可以 | 不可变，检查结论始终有效 |
-| 局部 `var` | 同作用域内可以 | 作用域内无并发写入，但捕获进 lambda 后失效 |
-| 类的 `val` 属性 | 同模块内可以 | 只有 `val` 且无自定义 getter 才被视为稳定 |
-| 类的 `var` 属性 | 不可以 | 可能被其他线程修改 |
-| 自定义 getter 的属性 | 不可以 | 每次读取可能返回不同结果 |
-| `lateinit var` | 不可以 | 编译器无法跟踪初始化时机 |
+| Local `val` | Yes | Immutable; the check conclusion remains valid |
+| Local `var` | Yes within the same scope | No concurrent writes in scope, but fails once captured in a lambda |
+| `val` property of a class | Yes within the same module | Only `val` without a custom getter is considered stable |
+| `var` property of a class | No | May be modified by another thread |
+| Property with a custom getter | No | Each read may return a different result |
+| `lateinit var` | No | The compiler cannot track initialization timing |
 
 ```kotlin
 class Holder {
@@ -154,35 +154,35 @@ class Holder {
 
     fun printLength() {
         if (value != null) {
-            // 编译错误：value 是可变属性，可能已被其他线程改成 null
+            // Compile error: value is a mutable property and may have been set to null by another thread
             println(value.length)
         }
     }
 
     fun printLengthFixed() {
-        val snapshot = value ?: return   // 先取出快照，再使用
+        val snapshot = value ?: return   // take a snapshot first, then use it
         println(snapshot.length)
     }
 }
 ```
 
-## 七、常见坑
+## 7. Common Pitfalls
 
-1. **`!!` 当成"我以前测过没问题"**：并发、配置变更、服务端字段变化都会让这个假设失效。用 `requireNotNull` / `checkNotNull` / `?: return` 替代。
-2. **`lateinit var` 逃过检查**：`lateinit` 只适用于"确定在使用前一定初始化"的场景（如 `onCreate` 里赋值的 View 引用），未初始化就访问会抛 `UninitializedPropertyAccessException`，同样逃不过运行时。
-3. **集合元素的空性被忽略**：`List<String?>` 与 `List<String>` 是不同类型，但 `List<String?>` 里的 null 经常在遍历时被漏掉。
-4. **泛型里的 `T` 与 `T?`**：`fun <T> f(x: T)` 中 `T` 上界是 `Any?`，调用方传 `null` 也能通过；要求非空要写 `fun <T : Any> f(x: T)`。
-5. **Java 互操作的平台类型**：见第五节，边界处一定显式声明类型。
+1. **Treating `!!` as "I tested it before, it's fine"**: concurrency, configuration changes, and server field changes all invalidate that assumption. Replace it with `requireNotNull` / `checkNotNull` / `?: return`.
+2. **`lateinit var` escapes checks**: `lateinit` only suits scenarios where initialization is guaranteed before use (such as a View reference assigned in `onCreate`); accessing it uninitialized throws `UninitializedPropertyAccessException`, also a runtime failure.
+3. **Collection element nullability is ignored**: `List<String?>` and `List<String>` are different types, but nulls in `List<String?>` are often missed during iteration.
+4. **`T` vs `T?` in generics**: in `fun <T> f(x: T)`, the upper bound of `T` is `Any?`, so callers can pass `null` and it compiles; to require non-null, write `fun <T : Any> f(x: T)`.
+5. **Platform types in Java interop**: see Section 5; always declare types explicitly at the boundary.
 
-## 八、自测清单
+## 8. Self-Check Checklist
 
-- [ ] 能解释为什么 `T?` 与 `T` 在字节码层面没有区别，以及空安全失效的三种途径。
-- [ ] 能说出 `requireNotNull` 与 `checkNotNull` 抛出的异常类型及适用场景。
-- [ ] 能举出至少三个智能转换失效的例子，并写出对应的修复写法。
-- [ ] 知道 `?.let { }` 相比 `if (x != null)` 在什么场景下更安全。
+- [ ] Can explain why `T?` and `T` are identical at the bytecode level, and three ways null safety can fail.
+- [ ] Can state the exception types thrown by `requireNotNull` and `checkNotNull` and their applicable scenarios.
+- [ ] Can give at least three examples where smart casts fail and write the corresponding fixes.
+- [ ] Know in which scenarios `?.let { }` is safer than `if (x != null)`.
 
-## 延伸阅读
+## Further Reading
 
-- 相邻条目（待补充详情页）：作用域函数、类型检查与转换、Kotlin 与 Java 互操作
-- 返回分区索引 [Kotlin 语言基础](/docs/kotlin)
-- 返回首页总览 [知识清单](/)
+- Adjacent entries (detail pages to be added): Scope Functions, Type Checks & Casts, Kotlin and Java Interoperability
+- Back to section index [Kotlin Language Basics](/docs/kotlin)
+- Back to home overview [Knowledge Base](/)

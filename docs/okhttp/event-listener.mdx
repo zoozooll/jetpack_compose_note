@@ -1,25 +1,25 @@
 ---
-title: "EventListener 监控：采集 DNS / TCP / TLS / 首包耗时用于网络质量分析"
+title: "EventListener Monitoring: Collecting DNS / TCP / TLS / First-Byte Timings for Network Quality Analysis"
 sidebar_position: 30
-sidebar_label: "EventListener 监控"
-description: "用 EventListener 的回调序列还原一次调用的完整耗时分解，并落地成可上报的网络质量指标。"
+sidebar_label: "EventListener Monitoring"
+description: "Uses the EventListener callback sequence to reconstruct a full timing breakdown of one call, and turns it into reportable network quality metrics."
 ---
 
-# EventListener 监控
+# EventListener Monitoring
 
-> 首页条目：**EventListener 监控 —— 采集 DNS / TCP / TLS / 首包耗时，用于网络质量分析**
+> Home entry: **EventListener Monitoring — collecting DNS / TCP / TLS / first-byte timings for network quality analysis**
 
-## 一、核心结论
+## 1. Core Takeaways
 
-1. `OkHttpClient.Builder().eventListener(factory)` 能拿到一次调用的全部阶段边界：`callStart`、`dnsStart/End`、`connectStart/End`、`secureConnectStart/End`、`requestHeadersStart/End`、`responseHeadersStart/End`、`responseBodyStart/End`、`connectionReleased`、`callEnd`。
-2. 所有回调都带 `Call`，时间戳用 `System.nanoTime()` 自取；DNS / TCP / TLS / 首包四段耗时的差值为负或缺失是正常的（连接复用、HTTP 缓存命中、`callFailed` 短路），指标计算必须容忍缺失。
-3. `EventListener` 实例**按 Call 唯一**，且回调可能在不同线程触发，绝不能把状态存在 client 级别的单例里；需要运行时装配就用 `eventListenerFactory`。
+1. `OkHttpClient.Builder().eventListener(factory)` gives you every stage boundary of a call: `callStart`, `dnsStart/End`, `connectStart/End`, `secureConnectStart/End`, `requestHeadersStart/End`, `responseHeadersStart/End`, `responseBodyStart/End`, `connectionReleased`, `callEnd`.
+2. Every callback carries a `Call`, and timestamps are taken by you with `System.nanoTime()`; negative or missing differences for the DNS / TCP / TLS / first-byte phases are normal (connection reuse, HTTP cache hits, `callFailed` short-circuits), so metric calculation must tolerate missing segments.
+3. An `EventListener` instance is **unique per Call**, and callbacks may fire on different threads, so never store state in a client-level singleton; if you need runtime wiring, use `eventListenerFactory`.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 回调顺序就是一次调用的时间线
+### 2.1 The Callback Order Is the Timeline of One Call
 
-一次"新建连接 + 无缓存"的请求，回调顺序如下：
+For a "new connection + no cache" request, the callback order is:
 
 ```text
 callStart
@@ -28,69 +28,69 @@ dnsStart → dnsEnd
 connectStart → secureConnectStart → secureConnectEnd → connectEnd
 connectionAcquired
 requestHeadersStart → requestHeadersEnd
-requestBodyStart → requestBodyEnd          // 有请求体时才出现
+requestBodyStart → requestBodyEnd          // Only appears when there is a request body
 responseHeadersStart → responseHeadersEnd
 responseBodyStart → responseBodyEnd
 connectionReleased
-callEnd                                     // 失败时是 callFailed
+callEnd                                     // Becomes callFailed on failure
 ```
 
-若连接复用，则 `dnsStart`、`connectStart`、`secureConnectStart` 全部不出现；若走 HTTP 缓存，`connectionAcquired` 之后会直接到 `callEnd`，中间没有任何网络事件。**这正是设计指标的难点：所有段落都必须视为可缺失**。
+With connection reuse, `dnsStart`, `connectStart`, and `secureConnectStart` never appear; with an HTTP cache hit, `connectionAcquired` is followed directly by `callEnd` with no network events in between. **This is exactly the difficulty of designing metrics: every segment must be treated as optional.**
 
-### 2.2 每段耗时对应哪一层问题
+### 2.2 Which Layer Each Segment's Duration Points To
 
-| 指标 | 计算方式 | 归因方向 |
+| Metric | Calculation | Attribution direction |
 | --- | --- | --- |
-| DNS 耗时 | `dnsEnd - dnsStart` | 本地 DNS、私有 DNS、域名解析服务异常 |
-| TCP 耗时 | `connectEnd - connectStart`（HTTPS 需先减 TLS） | 路由、基站切换、服务端负载均衡 |
-| TLS 耗时 | `secureConnectEnd - secureConnectStart` | 证书链过长、会话复用失效、握手算法 |
-| 首包耗时 TTFT | `responseHeadersStart - requestHeadersEnd` | 服务端处理时间、网关排队 |
-| 下行耗时 | `responseBodyEnd - responseBodyStart` | 弱网带宽、包体大小 |
-| 总耗时 | `callEnd - callStart` | 端到端体验 |
+| DNS time | `dnsEnd - dnsStart` | Local DNS, private DNS, domain resolution service anomalies |
+| TCP time | `connectEnd - connectStart` (for HTTPS subtract TLS first) | Routing, cell tower handover, server load balancing |
+| TLS time | `secureConnectEnd - secureConnectStart` | Long certificate chains, failed session resumption, handshake algorithms |
+| Time to first byte TTFT | `responseHeadersStart - requestHeadersEnd` | Server processing time, gateway queuing |
+| Download time | `responseBodyEnd - responseBodyStart` | Weak-network bandwidth, payload size |
+| Total time | `callEnd - callStart` | End-to-end experience |
 
-实践中的一个经验阈值：TLS 耗时超过 TCP 的 2 倍，基本可以判定会话复用没有生效；`responseHeadersStart - requestHeadersEnd` 明显高于整体均值，则热点在服务端而不是客户端网络。
+One practical rule of thumb: if TLS time exceeds TCP time by more than 2x, you can basically conclude that session resumption is not working; if `responseHeadersStart - requestHeadersEnd` is clearly above the overall average, the hotspot is on the server rather than the client network.
 
-### 2.3 与拦截器方案的分工
+### 2.3 Division of Labor with the Interceptor Approach
 
-应用拦截器测的是"业务视角的总耗时"，网络拦截器测的是"单次报文往返"，但两者都拿不到 DNS 和 TLS 分段。`EventListener` 是唯一能同时拿到这四个阶段的官方钩子，且不需要改动拦截器顺序。代价是回调数量多、每条 Call 都要新建实例，因此上报必须做采样与聚合，不能在回调里直接发网络请求（会递归触发自身）。
+Application interceptors measure "total time from the business perspective" and network interceptors measure "a single request/response round trip", but neither can capture the DNS and TLS segments. `EventListener` is the only official hook that provides all four phases at once, and it does not require changing interceptor order. The cost is a large number of callbacks and a new instance per Call, so reporting must sample and aggregate, and you must not send network requests directly from inside a callback (it would recursively trigger itself).
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 sequenceDiagram
-    participant C as 业务代码
+    participant C as Business Code
     participant E as EventListener
     participant D as DnsLookup
     participant N as RealConnection
-    participant S as 服务器
+    participant S as Server
     C->>E: callStart
-    E->>E: 记录 t0
+    E->>E: Record t0
     C->>E: dnsStart
     D-->>E: dnsEnd
-    E->>E: dns 耗时 = dnsEnd - dnsStart
+    E->>E: dns time = dnsEnd - dnsStart
     C->>E: connectStart
     N-->>E: connectEnd
     C->>E: secureConnectStart
     N-->>E: secureConnectEnd
-    E->>E: tls 耗时 = secureConnectEnd - secureConnectStart
+    E->>E: tls time = secureConnectEnd - secureConnectStart
     C->>E: connectionAcquired
     C->>E: requestHeadersEnd
     S-->>E: responseHeadersStart
-    E->>E: 首包耗时 = responseHeadersStart - requestHeadersEnd
+    E->>E: first-byte time = responseHeadersStart - requestHeadersEnd
     S-->>E: responseBodyEnd
-    E->>E: 下行耗时 = responseBodyEnd - responseBodyStart
+    E->>E: download time = responseBodyEnd - responseBodyStart
     C->>E: connectionReleased
-    C->>E: callEnd 或 callFailed
+    C->>E: callEnd or callFailed
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From the Problematic Approach to the Correct Approach
 
-下面这种写法把"分段耗时"塞进单例对象，多个并发请求会互相覆盖，指标直接错乱。
+The approach below stuffs "per-segment timings" into a singleton object, so concurrent requests overwrite each other and the metrics become garbage.
 
 ```kotlin
-// 反例：用共享状态记录时间戳，并发下数据互相污染
+// Counter-example: shared state records timestamps, so data is corrupted under concurrency
 object BrokenMetrics : EventListener() {
-    private var dnsStart = 0L      // 单例字段，A 请求会被 B 请求覆盖
+    private var dnsStart = 0L      // Singleton field: request A gets overwritten by request B
     private var connectStart = 0L
 
     override fun dnsStart(call: Call, domainName: String) { dnsStart = System.nanoTime() }
@@ -100,10 +100,10 @@ object BrokenMetrics : EventListener() {
 }
 ```
 
-正确写法一：每次 Call 一个实例，时间戳存在实例字段里。
+Correct approach 1: one instance per Call, with timestamps stored in instance fields.
 
 ```kotlin
-// 正例：用 Factory 为每条 Call 创建独立实例
+// Correct: use a Factory to create an independent instance for every Call
 class TimingListener(private val sink: (Timings) -> Unit) : EventListener() {
     private var t0 = 0L
     private var dnsStart = 0L
@@ -114,7 +114,7 @@ class TimingListener(private val sink: (Timings) -> Unit) : EventListener() {
     private var requestEnd = 0L
     private var bodyStart = 0L
     private var host = ""
-    // 缺失段落统一用 -1 表示，便于后续计算复用率
+    // Missing segments are uniformly represented as -1 to make reuse rate calculation easy later
     private var dnsCost = -1L
     private var tcpCost = -1L
     private var tlsCost = -1L
@@ -143,14 +143,14 @@ class TimingListener(private val sink: (Timings) -> Unit) : EventListener() {
 
     override fun connectEnd(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?) {
         connectEnd = System.nanoTime()
-        // TCP 耗时 = 建连总耗时 - TLS 握手耗时
+        // TCP time = total connect time - TLS handshake time
         tcpCost = connectEnd - connectStart - (if (tlsEnd > 0) tlsCost else 0L)
     }
 
     override fun requestHeadersEnd(call: Call, request: Request) { requestEnd = System.nanoTime() }
 
     override fun responseHeadersStart(call: Call) {
-        // 首包耗时：从请求头写完到收到响应头
+        // First-byte time: from finishing request headers to receiving response headers
         ttft = if (requestEnd > 0) System.nanoTime() - requestEnd else -1L
     }
 
@@ -168,26 +168,26 @@ class TimingListener(private val sink: (Timings) -> Unit) : EventListener() {
 }
 
 val client = OkHttpClient.Builder()
-    .eventListenerFactory { call -> TimingListener(::enqueueMetric) }   // 每条 Call 新实例
+    .eventListenerFactory { call -> TimingListener(::enqueueMetric) }   // New instance per Call
     .build()
 ```
 
-正确写法二：把结果聚合成分布指标，而不是逐条上报。
+Correct approach 2: aggregate the results into distribution metrics instead of reporting each one individually.
 
 ```kotlin
-// 正例：本地聚合后批量上报，避免监控本身成为性能瓶颈
+// Correct: aggregate locally then report in batches, so monitoring itself doesn't become a bottleneck
 class MetricAggregator {
     private val samples = ConcurrentLinkedQueue<Timings>()
 
     fun enqueueMetric(t: Timings) {
-        samples.offer(t)                       // 回调线程只做入队，绝不阻塞
+        samples.offer(t)                       // Callback threads only enqueue; never block
         if (samples.size >= 50) flush()
     }
 
     fun flush() {
         val batch = buildList { while (true) samples.poll()?.let(::add) ?: break }
         if (batch.isEmpty()) return
-        // 只上报分位数所需字段，避免高基数把后端打爆
+        // Report only the fields needed for percentiles, to avoid overwhelming the backend with high cardinality
         report(
             "dns_p50" to batch.map { it.dnsMs }.percentile(50),
             "tls_p90" to batch.map { it.tlsMs }.percentile(90),
@@ -198,23 +198,23 @@ class MetricAggregator {
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| 用一个 `EventListener` 单例挂到 client 上 | 实例按 Call 隔离，共享字段会被并发覆盖；要装配依赖用 `eventListenerFactory` |
-| 假设 `dnsEnd` 一定在 `connectStart` 之前出现 | 连接复用或缓存命中时根本不会有这两个回调，指标必须允许缺失 |
-| 在回调里直接上报网络请求 | 上报请求会触发新的 `EventListener`，形成递归与死循环，必须异步落盘再批量发送 |
-| 用 `System.currentTimeMillis()` 计时 | 该时钟会被 NTP 校正跳变，分段耗时应统一用 `System.nanoTime()` |
-| 忽略 `callFailed` | 失败调用没有任何指标上报，故障期间监控反而"一片安静" |
+| Attaching one `EventListener` singleton to the client | Instances are isolated per Call; shared fields get overwritten concurrently; use `eventListenerFactory` to wire dependencies |
+| Assuming `dnsEnd` always appears before `connectStart` | With connection reuse or a cache hit neither callback occurs at all; metrics must allow for missing segments |
+| Sending network requests directly from a callback | The reporting request triggers a new `EventListener`, causing recursion and an infinite loop; persist asynchronously and send in batches instead |
+| Timing with `System.currentTimeMillis()` | That clock jumps when corrected by NTP; segment durations should always use `System.nanoTime()` |
+| Ignoring `callFailed` | Failed calls report no metrics at all, so during an outage monitoring goes suspiciously silent |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能背出一次新建连接的完整回调顺序，并指出可选的回调。
-- [ ] 能写出 DNS、TCP、TLS、首包四段耗时的差值表达式。
-- [ ] 知道为什么要用 `eventListenerFactory` 而不是 `eventListener`。
-- [ ] 能说明连接复用与缓存命中分别会让哪些指标缺失。
+- [ ] Can recite the complete callback order for a new connection and point out which callbacks are optional.
+- [ ] Can write the difference expressions for the DNS, TCP, TLS, and first-byte timings.
+- [ ] Know why you should use `eventListenerFactory` rather than `eventListener`.
+- [ ] Can explain which metrics are missing due to connection reuse and due to a cache hit respectively.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

@@ -1,0 +1,165 @@
+---
+title: "自定义拦截器：统一 Header、鉴权、重试与 Mock"
+sidebar_position: 12
+sidebar_label: "自定义拦截器"
+description: "给出统一 Header、Token 刷新、幂等重试与本地 Mock 四类拦截器的可落地写法，并标出各自的边界与风险。"
+---
+
+# 自定义拦截器
+
+> 首页条目：**自定义拦截器 —— 统一 header、鉴权、日志、重试、Mock 场景**
+
+## 一、核心结论
+
+1. 自定义拦截器就是实现 `Interceptor` 接口的 `intercept(chain: Interceptor.Chain): Response`：在 `chain.proceed()` 之前加工请求，之后加工响应。
+2. 鉴权与统一 Header 必须放**应用拦截器**，并且 Token 刷新要用互斥锁串行化，否则并发请求同时收到 `401` 会触发多次刷新、互相覆盖新 Token。
+3. 重试与 Mock 都要守住两条底线：重试只对幂等方法、有次数上限、重试前关闭旧响应；Mock 返回的 `Response` 必须用 `Response.Builder` 补齐 `request`、`protocol`、`code`、`message`、`body`，否则调用方会 NPE。
+
+## 二、原理拆解
+
+不同诉求应该落在不同位置，选错位置会带来重复执行或观测缺失：
+
+| 场景 | 放哪类拦截器 | 关键注意点 |
+| --- | --- | --- |
+| 统一 Header、UA、设备信息 | 应用拦截器 | 用 `header()` 覆盖而非追加单值头 |
+| Token 注入与 `401` 刷新 | 应用拦截器 | 刷新必须串行化，旧响应先 `close()` |
+| 日志（`HttpLoggingInterceptor`） | 应用或网络拦截器 | 放网络侧能看到重定向与真实报文 |
+| 幂等重试（GET） | 应用拦截器 | 限定方法、限定次数、退避、先关旧响应 |
+| 本地 Mock / 灰度开关 | 应用拦截器，且放在最外层 | 直接返回 Response，不调用 `proceed` |
+| 流量与协议统计 | 网络拦截器 | 只读观测，不要改请求体 |
+
+几个实现层面的约束：
+
+- `chain.proceed(request)` 对一个 Chain 实例**只能调用一次**。要重试必须重新组织循环，并且每次都用同一个 `chain` 调 `proceed` 会抛 `IllegalStateException`，需要在外层再包一层链或改用 `newBuilder` 之后的独立链路。
+- 拦截器运行在调用线程（异步请求是 `Dispatcher` 线程池），在其中做耗时阻塞操作会占住线程，Token 刷新这类同步等待要设超时。
+- 修改响应时用 `response.newBuilder()`，修改完必须保证响应体可读；若要先读原 body 再替换，用 `response.peekBody(n)` 而不是 `body.string()`。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["请求进入最外层拦截器"] --> B{"Mock 开关是否命中"}
+    B -->|命中| C["直接构造 Response 返回 不发起网络"]
+    B -->|未命中| D["统一 Header 拦截器 注入 UA 与设备号"]
+    D --> E["鉴权拦截器 注入 Token"]
+    E --> F["重试拦截器 仅对 GET 生效"]
+    F --> G["chain proceed 进入内置拦截器链"]
+    G --> H["拿到响应"]
+    H --> I{"状态码是否 401"}
+    I -->|是| J["加锁刷新 Token 后重发一次"]
+    I -->|否| K["返回响应给业务"]
+    J --> K
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例：每个请求各自刷新 Token，且刷新失败时没有关闭旧响应。
+
+```kotlin
+// 反例：10 个并发请求同时 401，就会同时发起 10 次刷新
+class BadAuthInterceptor(private val api: TokenApi) : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val request = chain.request().newBuilder()
+            .header("Authorization", "Bearer ${TokenCache.token}")
+            .build()
+
+        val response = chain.proceed(request)
+        if (response.code == 401) {
+            // 直接在拦截器里同步刷新，没有互斥，也不判断是否已经刷新过
+            TokenCache.token = api.refreshBlocking()
+            // 旧响应没有 close，连接泄漏，且可能无限递归刷新
+            return chain.proceed(request)
+        }
+        return response
+    }
+}
+```
+
+正例一：统一 Header + 串行化刷新的鉴权拦截器。
+
+```kotlin
+// 正例一：刷新用 Mutex 串行化，且每个请求最多重试一次
+class AuthInterceptor(
+    private val tokenStore: TokenStore,
+) : Interceptor {
+    private val refreshMutex = Mutex()
+
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val original = chain.request()
+        // 记录本次请求使用的 token，用于判断是否已被其他请求刷新过
+        val usedToken = tokenStore.current()
+        val authed = original.newBuilder()
+            .header("Authorization", "Bearer $usedToken")
+            .build()
+
+        val response = chain.proceed(authed)
+        if (response.code != 401) return response
+
+        // 401：先关闭旧响应，避免连接与流泄漏
+        response.close()
+
+        val newToken = runBlocking {
+            refreshMutex.withLock {
+                // 双检：可能已被并发请求刷新过，就不重复刷新
+                val latest = tokenStore.current()
+                if (latest != usedToken) latest else tokenStore.refresh()
+            }
+        }
+
+        val retried = original.newBuilder()
+            .header("Authorization", "Bearer $newToken")
+            .build()
+        return chain.proceed(retried)     // 只重试一次，不做递归
+    }
+}
+```
+
+正例二：Mock 拦截器，直接返回构造好的响应，用于联调与异常演练。
+
+```kotlin
+// 正例二：命中 Mock 规则就不走网络，字段必须补齐
+class MockInterceptor(
+    private val rules: Map<String, String>,   // path 到 json 的映射
+) : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val request = chain.request()
+        val json = rules[request.url.encodedPath] ?: return chain.proceed(request)
+
+        return Response.Builder()
+            .request(request)                                     // 必须回填原始请求
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .body(json.toResponseBody("application/json".toMediaType()))
+            .build()
+    }
+}
+
+// 注册在最外层，命中 Mock 后其余拦截器与网络都不会执行
+val client = OkHttpClient.Builder()
+    .addInterceptor(MockInterceptor(mockRules))
+    .addInterceptor(AuthInterceptor(tokenStore))
+    .build()
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 并发 `401` 各自刷新 Token 没问题 | 会并发多次刷新、互相覆盖，必须用锁串行化并做双检 |
+| 重试时直接再调 `chain.proceed` | 同一个 Chain 只能 `proceed` 一次，需先 `close()` 旧响应并控制次数 |
+| Mock 响应只需要设置 `code` 与 `body` | 还必须有 `request`、`protocol`、`message`，否则调用方取字段会 NPE |
+| 拦截器里可以随意做阻塞操作 | 它跑在 Dispatcher 线程，长耗时任务会占住线程，同步等待要设超时 |
+| 用 `body.string()` 读原响应再替换 | 读一次就消费并关闭了，应该用 `peekBody(n)` 取拷贝 |
+| 重试拦截器可以处理所有请求 | 非幂等的 POST 重试存在重复提交风险，必须按方法白名单限制 |
+
+## 六、自测清单
+
+- [ ] 能写出串行化 Token 刷新、并只重试一次的鉴权拦截器。
+- [ ] 知道同一个 `Interceptor.Chain` 为什么只能 `proceed` 一次。
+- [ ] 能构造一个字段完整的 Mock `Response`。
+- [ ] 能说明重试拦截器为什么必须限定幂等方法并做退避。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

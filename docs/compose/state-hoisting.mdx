@@ -1,108 +1,108 @@
 ---
-title: "状态提升：状态上提、事件下传，让 UI 变成无状态函数"
+title: "State Hoisting: Hoist State Up, Pass Events Down, Make UI a Stateless Function"
 sidebar_position: 6
-sidebar_label: "状态提升"
-description: "状态提升把可变状态从组件内部搬到调用方，组件只保留参数与回调，从而可复用、可预览、可测试。"
+sidebar_label: "State Hoisting"
+description: "State hoisting moves mutable state out of a component to its caller, leaving only parameters and callbacks so the component can be reused, previewed, and tested."
 ---
 
-# 状态提升（state hoisting）
+# State Hoisting
 
-> 首页条目：**状态提升（state hoisting）—— 状态上提、事件下传，UI 无状态、可复用可测试**
+> Home entry: **State Hoisting — hoist state up, pass events down; UI becomes stateless, reusable, and testable**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. 状态提升是把 `var x by remember { mutableStateOf(...) }` 从组件内部搬到**调用方**，组件自身只接收 `x: T` 与 `onXChange: (T) -> Unit`。这一对参数就是 Compose 里事实上的双向绑定协议。
-2. 提升后的组件变成**无状态（stateless）**函数：输出只由参数决定。它因此可以被任意复用、在预览里直接构造、在测试里直接断言，不依赖任何内部时序。
-3. 提升的边界是"**状态的唯一所有者**"：一个状态只能有一个持有者。既在内部 `remember` 又接收外部参数，等于有了两份真相，必然出现不同步。
+1. State hoisting moves `var x by remember { mutableStateOf(...) }` out of a component to its **caller**; the component itself only receives `x: T` and `onXChange: (T) -> Unit`. This pair of parameters is effectively Compose's two-way binding protocol.
+2. After hoisting, the component becomes a **stateless** function: its output is determined solely by its parameters. As a result it can be reused freely, constructed directly in previews, and asserted directly in tests without depending on any internal timing.
+3. The boundary of hoisting is "**the single owner of state**": each piece of state can have only one holder. Having both an internal `remember` and an external parameter means two sources of truth, which inevitably fall out of sync.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 为什么"内部持有"是问题
+### 2.1 Why "Holding It Internally" Is a Problem
 
-内部 `remember` 的状态与**调用位置**绑定。同一个组件在屏幕上出现三次，就有三份互不相干的内部状态——这本身没问题；问题在于调用方**无法读、也无法写**这些状态。于是想做一个"全部展开"按钮、想在外层做校验、想在导航后恢复展开态，全都做不到，只能通过回传回调把它"骗"出来，或者复制一份状态到上层，然后两份开始打架。
+State remembered internally is bound to its **call site**. If the same component appears three times on screen, there are three independent internal states—that is not a problem in itself; the problem is that the caller **cannot read or write** that state. So wanting to add an "expand all" button, validate at the outer layer, or restore the expanded state after navigation is impossible; you can only "coax" it out via callbacks, or copy the state upward and let the two copies fight each other.
 
-### 2.2 有状态 / 无状态的分层惯例
+### 2.2 Layering Convention for Stateful / Stateless Components
 
-Compose 官方推荐"两层组件"：外层负责状态，内层只负责描述。
+Compose officially recommends "two-layer components": the outer layer owns state, and the inner layer only describes UI.
 
-| 层次 | 命名惯例 | 职责 | 是否持有状态 |
+| Layer | Naming Convention | Responsibility | Holds State |
 | --- | --- | --- | --- |
-| 有状态层 | `XxxScreen`、`XxxRoute` | 拿到 ViewModel、组装状态、处理导航 | 是 |
-| 无状态层 | `XxxContent`、`Xxx` | 只接收参数、回调事件、可预览 | 否 |
+| Stateful layer | `XxxScreen`, `XxxRoute` | Gets the ViewModel, assembles state, handles navigation | Yes |
+| Stateless layer | `XxxContent`, `Xxx` | Only receives parameters and reports events; previewable | No |
 
-### 2.3 状态该放在哪
+### 2.3 Where State Should Live
 
-提升不是"一路提到最顶层"，而是"提到**需要它的最低公共父级**"。
+Hoisting is not "hoist all the way to the top", but "hoist to the **lowest common parent that needs it**".
 
-| 候选位置 | 适用条件 | 代价 |
+| Candidate Location | When It Fits | Cost |
 | --- | --- | --- |
-| 组件内部 `remember` | 只有自己用，外部永不关心（例如内部动画进度） | 无法外部控制 |
-| 就近提升到父级参数 | 兄弟组件需要共享，或外部需要控制 | 父级参数变多 |
-| `rememberSaveable` 提升 | 同上，且需要在重建后保留 | 需可打包或提供 `Saver` |
-| ViewModel | 需要跨导航存活、涉及业务逻辑或异步请求 | 引入架构层，预览需假数据 |
-| `CompositionLocal` | 整棵子树的隐式环境（主题、语言） | 破坏显式依赖，慎用 |
+| Internal `remember` in the component | Used only by itself and never cared about externally (e.g. internal animation progress) | Cannot be controlled externally |
+| Hoist to a nearby parent parameter | Sibling components need to share it, or the outside needs to control it | More parent parameters |
+| Hoisted `rememberSaveable` | Same as above, plus must survive recreation | Must be packable or provide a `Saver` |
+| ViewModel | Must survive navigation, or involves business logic or async requests | Introduces an architecture layer; previews need fake data |
+| `CompositionLocal` | Implicit environment for an entire subtree (theme, language) | Breaks explicit dependencies; use sparingly |
 
-### 2.4 命名与签名规范
+### 2.4 Naming and Signature Conventions
 
-统一下来收益极大：`value` / `onValueChange`、`checked` / `onCheckedChange`、`expanded` / `onExpandedChange`。这样 `TextField`、`Switch`、`Checkbox` 全部同构，任何一个都能被同一个包装层替换。
+Consistent naming pays off greatly: `value` / `onValueChange`, `checked` / `onCheckedChange`, `expanded` / `onExpandedChange`. This makes `TextField`, `Switch`, and `Checkbox` all isomorphic, so any of them can be replaced by the same wrapper.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 sequenceDiagram
-    participant U as 用户
-    participant C as 无状态组件 SearchBar
-    participant P as 父级 SearchScreen
+    participant U as User
+    participant C as Stateless SearchBar
+    participant P as Parent SearchScreen
     participant V as ViewModel
-    U->>C: 输入文字
+    U->>C: Types text
     C->>P: onKeywordChange("compose")
     P->>V: viewModel.onKeywordChange("compose")
-    V-->>P: keyword 更新，uiState 重新发射
-    P->>C: 传入新的 keyword 参数
-    C-->>U: 输入框内容刷新，组件内部无任何状态
+    V-->>P: keyword updated, uiState re-emits
+    P->>C: Passes the new keyword parameter
+    C-->>U: Input field content refreshes, the component holds no state internally
 ```
 
-图里的关键点：**数据向下、事件向上**，组件从不直接修改状态，只把"发生了什么"告诉拥有者。
+The key point in the diagram: **data flows down, events flow up**. The component never modifies state directly; it only tells the owner "what happened".
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Bad to Good
 
-下面的反例演示"内外两份状态"的经典冲突：外部想控制展开，内部又自己记了一份。
+The bad example below shows the classic conflict of "two copies of state, inside and outside": the outside wants to control expansion, while the inside keeps its own copy.
 
 ```kotlin
-// 反例：内部 remember 与外部参数并存，两份真相互相覆盖
+// Bad example: internal remember coexists with an external parameter, two sources of truth overwrite each other
 @Composable
 fun BadExpandableCard(
     initiallyExpanded: Boolean,
     onExpandChanged: (Boolean) -> Unit,
 ) {
-    // 内部状态只在第一次组合时读取参数，之后外部再改参数也不生效
+    // The internal state reads the parameter only on the first composition; later external changes have no effect
     var expanded by remember { mutableStateOf(initiallyExpanded) }
 
     Column {
         TextButton(onClick = {
-            expanded = !expanded          // 内部改了，外部不知道
-            onExpandChanged(expanded)     // 只能靠回调补一句，时序容易乱
-        }) { Text(if (expanded) "收起" else "展开") }
+            expanded = !expanded          // changed internally, external side does not know
+            onExpandChanged(expanded)     // can only patch with a callback; timing easily gets out of sync
+        }) { Text(if (expanded) "Collapse" else "Expand") }
 
-        if (expanded) Text("卡片正文")
+        if (expanded) Text("Card body")
     }
 }
 ```
 
-正例一：把状态完全交给调用方，组件只保留"描述"，并额外留一个便利重载。
+Good example 1 hands state entirely to the caller; the component only keeps "description", plus a convenience overload.
 
 ```kotlin
-// 正例 1：无状态组件 —— 状态上提、事件下传
+// Good example 1: stateless component — hoist state up, pass events down
 @Composable
 fun ExpandableCard(
-    expanded: Boolean,                       // 状态由外部提供
-    onExpandedChange: (Boolean) -> Unit,     // 事件向外部上报
+    expanded: Boolean,                       // state provided from outside
+    onExpandedChange: (Boolean) -> Unit,     // events reported to the outside
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit,
 ) {
     Column(modifier = modifier.fillMaxWidth()) {
         TextButton(onClick = { onExpandedChange(!expanded) }) {
-            Text(text = if (expanded) "收起" else "展开")
+            Text(text = if (expanded) "Collapse" else "Expand")
         }
         if (expanded) {
             content()
@@ -110,21 +110,21 @@ fun ExpandableCard(
     }
 }
 
-// 便利重载：不改状态，只把外部状态透传下去，便于复用与预览
+// Convenience overload: does not change state, just forwards external state down, easy to reuse and preview
 @Composable
 fun ExpandableCardPreview() {
     var expanded by rememberSaveable { mutableStateOf(true) }
     ExpandableCard(
         expanded = expanded,
         onExpandedChange = { expanded = it },
-    ) { Text("预览内容") }
+    ) { Text("Preview content") }
 }
 ```
 
-正例二：把多个相关字段合成一个状态对象，避免参数爆炸，同时让"唯一所有者"更清晰。
+Good example 2 combines multiple related fields into one state object, avoiding parameter explosion and making the "single owner" clearer.
 
 ```kotlin
-// 正例 2：状态对象 + 单一更新入口，避免 5 个并列参数
+// Good example 2: state object + a single update entry, avoiding 5 parallel parameters
 data class SearchUiState(
     val keyword: String = "",
     val onlyUnread: Boolean = false,
@@ -136,7 +136,7 @@ enum class SortOrder { Updated, Created, Title }
 @Composable
 fun SearchPanel(
     state: SearchUiState,
-    onStateChange: (SearchUiState) -> Unit,   // 单一事件出口
+    onStateChange: (SearchUiState) -> Unit,   // single event outlet
     modifier: Modifier = Modifier,
 ) {
     Column(modifier = modifier) {
@@ -149,30 +149,30 @@ fun SearchPanel(
                 checked = state.onlyUnread,
                 onCheckedChange = { onStateChange(state.copy(onlyUnread = it)) },
             )
-            Text("只看未读")
+            Text("Only unread")
         }
     }
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| "参数和内部 `remember` 同时存在更灵活" | 这是两份真相，外部写入会被内部旧值覆盖；需要外部可控就必须彻底提升 |
-| "状态要一路提到 Activity 才好管理" | 提升到**需要它的最低公共父级**即可，过度上提会让顶层参数爆炸 |
-| "提升就是把 `mutableStateOf` 对象传下去" | 规范做法是传值 + 传回调，直接传 `MutableState` 会破坏单向数据流 |
-| "无状态组件不能有内部状态" | 可以有纯内部的、与业务无关的状态（如动画进度、`LazyListState`），只要外部永不关心 |
-| "提升后就不能 `rememberSaveable` 了" | 提升的父级一样可以用 `rememberSaveable` 持有，保存能力不丢 |
-| "回调里直接改状态就够，不需要返回值" | 回调应只上报意图，由拥有者决定怎么改；在组件内部顺手改状态会绕开单一入口 |
+| "Having both a parameter and an internal `remember` is more flexible" | That is two sources of truth; external writes are overwritten by stale internal values. If external control is needed, hoist completely |
+| "State should be hoisted all the way to the Activity to be manageable" | Hoist only to the **lowest common parent that needs it**; over-hoisting causes parameter explosion at the top |
+| "Hoisting means passing the `mutableStateOf` object down" | The convention is to pass the value and a callback; passing `MutableState` directly breaks unidirectional data flow |
+| "Stateless components cannot have internal state" | They can have purely internal state unrelated to business (e.g. animation progress, `LazyListState`), as long as the outside never cares |
+| "After hoisting you cannot use `rememberSaveable`" | The hoisting parent can also hold it with `rememberSaveable`; save capability is not lost |
+| "Changing state directly inside the callback is enough; no need for a return value" | Callbacks should only report intent; the owner decides how to change state. Changing state as a side effect inside the component bypasses the single entry |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能说出状态提升的两个方向：状态向下、事件向上，并各举一个参数例子。
-- [ ] 拿到一个既接收参数又内部 `remember` 的组件，能判断这是 bug 还是合理的内部状态。
-- [ ] 能判断某个状态应该提升到父级、`rememberSaveable` 还是 ViewModel，并说明依据。
-- [ ] 能写出一对符合命名规范的 `value` / `onValueChange` 参数，并说明为什么传值而非传 `MutableState`。
+- [ ] Can state the two directions of state hoisting—state down, events up—and give a parameter example for each.
+- [ ] Given a component that both takes a parameter and uses an internal `remember`, can judge whether it is a bug or valid internal state.
+- [ ] Can judge whether a piece of state should be hoisted to the parent, use `rememberSaveable`, or go to a ViewModel, and explain why.
+- [ ] Can write a pair of `value` / `onValueChange` parameters that follow the naming convention, and explain why you pass a value rather than a `MutableState`.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

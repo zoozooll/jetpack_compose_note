@@ -1,0 +1,170 @@
+---
+title: "Flow 背压与缓冲：buffer、conflate、collectLatest 的语义差异"
+sidebar_position: 34
+sidebar_label: "Flow 背压与缓冲"
+description: "从生产者与消费者串行执行这一前提出发，讲清 buffer、conflate、collectLatest、onBufferOverflow 各自丢不丢数据、丢哪一条、会不会阻塞上游。"
+---
+
+# Flow 背压与缓冲
+
+> 首页条目：**Flow 背压与缓冲 —— buffer / conflate / collectLatest 的语义差异**
+
+## 一、核心结论
+
+1. 默认情况下 Flow 的生产与消费在**同一个协程里串行**执行，消费慢就会直接拖慢上游 `emit`，这是一种"天然背压"，不会丢数据但吞吐极低。
+2. `buffer(n)` 在中间插一个 `Channel`，让上下游并发执行；`Channel.BUFFERED` 的默认容量是 **64**（`DEFAULT_BUFFER_SIZE`），缓冲满时上游挂起。
+3. `conflate()` 等价于容量为 1 且 `onBufferOverflow = DROP_OLDEST` 的缓冲，**只保留最新值**；`collectLatest` 则是取消上一次的处理块——前者丢的是"未处理的值"，后者丢的是"未完成的处理"。
+
+## 二、原理拆解
+
+### 1. 为什么默认会互相拖累
+
+`flow { emit(x) }` 中 `emit` 的实现是 `collector.emit(value)`，它是**挂起函数**且直接调用下游的 lambda。所以整条链是一条同步调用栈：
+
+```
+flow 构建器 → map → filter → collect 的 lambda
+```
+
+这条栈上没有并发点，消费耗时 100ms，上游每 emit 一个就要等 100ms。这就是"没有 buffer 的 Flow"。
+
+### 2. buffer 做了什么
+
+`buffer(capacity, onBufferOverflow)` 返回 `ChannelFlowOperator`，它在内部用 `produceIn` 把上游跑在一个独立协程里，再通过 `Channel` 把元素交给下游。于是上下游跑在不同协程，形成并发。`flowOn` 实际上是 `buffer + 切换调度器` 的语法糖，所以**写了 `flowOn` 就已经有了一层默认容量 64 的缓冲**——这是很多人没意识到的隐式行为。
+
+### 3. 四种策略的精确语义
+
+| 策略 | 是否丢数据 | 丢哪一条 | 是否阻塞上游 | 典型场景 |
+| --- | --- | --- | --- | --- |
+| 默认（无 buffer） | 不丢 | 不适用 | 是，完全同步 | 必须逐条处理的顺序任务 |
+| `buffer(64)` | 缓冲满时阻塞，不丢 | 不丢 | 缓冲满就挂起 | 短时突发流量，要求不丢 |
+| `buffer(n, DROP_OLDEST)` | 丢 | 最旧的未消费值 | 不阻塞 | 实时性优先，如传感器数据 |
+| `buffer(n, DROP_LATEST)` | 丢 | 最新到达的那条 | 不阻塞 | 需要保留开头一批 |
+| `conflate()` | 丢 | 中间所有未消费值，只留最新 | 不阻塞 | UI 状态刷新 |
+| `collectLatest` | 处理被取消，值不丢 | 上一次未完成的处理 | 上游不阻塞 | 渲染结果只保留最后一次 |
+
+`onBufferOverflow` 与 `conflate` 有一个硬性限制：**`DROP_LATEST` / `DROP_OLDEST` 要求容量大于 0，或者处于 conflate 模式**，否则会抛 `IllegalArgumentException: Attempt to use a non-suspending buffer with a suspending...` 之类的参数校验错误。
+
+### 4. `collectLatest` 取消的到底是哪一段
+
+`collectLatest` 为每个元素启动一个子协程执行 lambda，新元素到达时对旧子协程 `cancel`。因此：
+
+- 上游不受影响，继续按自己的节奏 `emit`；
+- 被取消的 lambda 里如果有 `try/finally`，`finally` 会执行（可用于关流、释放）；
+- lambda 里如果是不可取消的阻塞调用（如 `Thread.sleep`、不响应中断的 IO），取消不会立即生效，旧的处理仍会跑完——这是 `collectLatest` 失效的最常见原因。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["上游 flow 每 10ms emit 一个元素"] --> B{"下游处理耗时 100ms，如何选择"}
+    B -- "不加任何操作符" --> C["emit 挂起等待处理完成"]
+    C --> D["吞吐量等于处理速度，可能堆积在更上游"]
+    B -- "buffer 64" --> E["写入容量 64 的通道"]
+    E --> F{"通道满了吗"}
+    F -- "未满" --> G["上游继续 emit，与消费并发"]
+    F -- "已满" --> H["上游挂起直到有空位"]
+    B -- "conflate" --> I["只保留最新值，旧的被覆盖"]
+    I --> J["上游永不阻塞，但中间值丢失"]
+    B -- "collectLatest" --> K["新值到达即取消上一次处理块"]
+    K --> L["取消会传播到该 lambda 内的挂起点"]
+    G --> M["下游按自己的速度消费"]
+    H --> M
+    J --> M
+    L --> M
+```
+
+## 四、代码：从问题写法到正确写法
+
+### 反例：高频事件 + 慢处理，整条链被拖慢
+
+```kotlin
+// 反例：每 10ms 产生一个事件，处理要 100ms
+// 没有缓冲，emit 会一直等下游，实际上变成"每 100ms 处理一个、事件队列无限堆积"
+fun observeTouch(events: Flow<Touch>): Flow<Result> = events
+    .map { touch ->
+        val r = heavyCompute(touch) // 100ms 的 CPU 计算
+        r
+    }
+```
+
+更糟的是把这类处理放在主线程收集：`collect` 在 `Dispatchers.Main` 上执行，直接造成掉帧。
+
+### 正例 1：buffer 让上下游并发
+
+```kotlin
+fun observeTouch(events: Flow<Touch>): Flow<Result> = events
+    .buffer(capacity = 64)              // 上下游跑在不同协程，最多积压 64 条
+    .map { heavyCompute(it) }
+    .flowOn(Dispatchers.Default)        // 注意：flowOn 本身也隐含一层缓冲
+```
+
+### 正例 2：UI 刷新用 conflate，只渲染最新
+
+```kotlin
+// 进度类数据只需要最新值，中间过程没有意义
+viewModelScope.launch(Dispatchers.Main) {
+    downloadProgress
+        .conflate()                     // 等价 buffer(1, DROP_OLDEST)
+        .collect { progress -> renderProgress(progress) }
+}
+```
+
+### 正例 3：collectLatest 保证渲染只跟最新状态
+
+```kotlin
+// 每个新状态到达时取消上一轮渲染，避免慢渲染覆盖新结果
+viewModelScope.launch {
+    stateFlow
+        .map { it.filter }
+        .collectLatest { filter ->
+            try {
+                val items = repo.query(filter)   // 可取消的挂起调用
+                render(items)
+            } finally {
+                // 被取消时也会执行，用于清理临时资源
+                releaseTempBuffer()
+            }
+        }
+}
+```
+
+### 正例 4：丢弃策略用显式的 onBufferOverflow
+
+```kotlin
+// 明确表达"旧的可以丢"，并给出容量
+sensorFlow
+    .buffer(capacity = 32, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    .collect { sample -> chart.append(sample) }
+```
+
+### 正例 5：cpu 密集任务交给 Default 并控制并发
+
+```kotlin
+// 逐条处理但限制并发数是另一个维度的问题：用 flatMapMerge 的并发参数
+fun processAll(files: Flow<File>): Flow<Result> = files
+    .flatMapMerge(concurrency = 4) { file ->
+        flow { emit(parse(file)) }.flowOn(Dispatchers.Default)
+    }
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 加了 `flowOn` 只是换线程，不影响背压 | `flowOn` 内部就是 `buffer`，会引入默认 64 容量的缓冲，上游不再被下游同步阻塞 |
+| `conflate` 只是"合并相同值" | 它丢弃的是消费不过来的**所有**中间值，与值是否相同无关；去重是 `distinctUntilChanged` |
+| `collectLatest` 能中断耗时计算 | 只在挂起点响应取消；纯 CPU 循环或不可中断的阻塞 IO 仍会跑完 |
+| `buffer(0)` 表示不缓冲 | 容量 0 是 `RENDEZVOUS`，即必须上下游同时就绪，通常不是想要的效果 |
+| `onBufferOverflow = DROP_LATEST` 可以直接加 | 容量为 0 且非 conflate 时参数非法，必须配合正容量使用 |
+| 处理慢就应该无脑加 `buffer` | 缓冲只是把压力转移到内存；长期生产快于消费，最终仍会堆积或丢数据 |
+
+## 六、自测清单
+
+- [ ] 能解释"Flow 默认的背压"是怎么产生的，以及为什么它不丢数据但吞吐低。
+- [ ] 能说出 `buffer`、`conflate`、`collectLatest` 三者分别丢什么、不丢什么。
+- [ ] 能解释 `flowOn` 为什么隐含一层缓冲，以及它的默认容量是多少。
+- [ ] 能举出一个 `collectLatest` 失效的真实例子，并给出修复思路。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

@@ -1,0 +1,178 @@
+---
+title: "协程基础：suspend、CoroutineScope 与 launch / async"
+sidebar_position: 28
+sidebar_label: "协程基础"
+description: "从 CPS 状态机讲清 suspend 的本质，区分 launch 与 async 的返回值差异，以及 Job / Deferred 的职责边界。"
+---
+
+# 协程基础
+
+> 首页条目：**协程基础 —— suspend、CoroutineScope、launch / async、Job / Deferred**
+
+## 一、核心结论
+
+1. `suspend` 函数在字节码层面只是多了一个 `Continuation<T>` 参数，编译成**状态机**：挂起点保存执行位置并返回 `COROUTINE_SUSPENDED`，恢复时从上次的位置继续跑。它本身**不创建线程、也不切换线程**。
+2. `launch` 返回 `Job`（无结果，异常默认向上抛给父协程），`async` 返回 `Deferred<T>`（有结果，异常在 `await()` 时抛出）。
+3. 协程必须跑在某个 `CoroutineScope` 里，`CoroutineScope` 的核心是携带 `CoroutineContext`，其中包含 `Job`（层级关系）与 `CoroutineDispatcher`（在哪个线程跑）。
+
+## 二、原理拆解
+
+### suspend 的真实成本
+
+| 维度 | 普通函数 | `suspend` 函数 |
+| --- | --- | --- |
+| 字节码签名 | `foo()` | `foo(Continuation<? super T> c)` |
+| 挂起时 | 不支持 | 保存局部变量到状态机对象，线程返回 |
+| 恢复时 | — | 从 `label` 记录的位置继续执行 |
+| 是否切线程 | 无关 | 无关，取决于 `Dispatcher` |
+| 调用限制 | 任意 | 只能在协程或另一个 `suspend` 函数里调用 |
+
+一个 `suspend` 函数如果全程没有真正挂起（比如只做纯计算），调用它不会产生任何线程切换，只是多了一层 `Continuation` 传递。
+
+### launch / async / runBlocking 对照
+
+| 构建器 | 返回类型 | 有返回值 | 异常处理 | 典型场景 |
+| --- | --- | --- | --- | --- |
+| `launch` | `Job` | 否 | 未捕获异常立即传播给父协程 | 发后不管的副作用任务 |
+| `async` | `Deferred<T>` | 是，`await()` 取 | 异常在 `await()` 时抛出，未被 await 的异常仍会传播 | 并行分解、需要结果 |
+| `runBlocking` | `T` | 是 | 阻塞当前线程直到完成 | 测试与 `main` 入口，业务代码禁用 |
+| `withContext` | `T` | 是 | 同步返回 | 切换调度器后取值 |
+
+### Job 与 Deferred 的关系
+
+`Deferred<T>` **继承自 `Job`**，因此 `async` 的返回值同样支持 `cancel()`、`join()`、`isActive`、`isCancelled`。区别只在多了一个 `await()` 与 `getCompleted()`。
+
+`Job` 的生命周期状态可以直接查询：
+
+| 状态 | `isActive` | `isCompleted` | `isCancelled` |
+| --- | --- | --- | --- |
+| `New` | `false` | `false` | `false` |
+| `Active` | `true` | `false` | `false` |
+| `Completing` | `true` | `false` | `false` |
+| `Completed` | `false` | `true` | `false` |
+| `Cancelled` | `false` | `true` | `true` |
+
+### 为什么 async 必须 await
+
+`async` 的异常在内部的 `Deferred` 里保存，直到 `await()` 才重新抛出。若启动后从不 `await()`，异常不会消失——它会随 `Job` 完成传播给父作用域，只是堆栈指向的发起位置不同。所以「用 `async` 起任务但不取结果」几乎总是写错了，应该用 `launch`。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["调用 suspend 函数 foo"] --> B["传入 Continuation，进入状态机 label=0"]
+    B --> C{"遇到挂起点吗"}
+    C -- "否" --> D["直接计算并返回结果"]
+    C -- "是" --> E["保存局部变量到状态机，label 更新为 1"]
+    E --> F["返回 COROUTINE_SUSPENDED，当前线程被释放"]
+    F --> G["挂起操作完成后回调 resumeWith"]
+    G --> H["从 label=1 处恢复，继续执行剩余代码"]
+    H --> D
+    D --> I["调用方拿到结果或异常"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例：用 `GlobalScope` 启动协程并在里面直接做网络请求，异常无人接管，任务无法取消。
+
+```kotlin
+// 反例：GlobalScope 没有父 Job，无法随页面销毁而取消
+fun loadProfile() {
+    GlobalScope.launch {
+        // 异常默认走 Thread.uncaughtExceptionHandler，直接崩溃
+        val user = api.getUser()
+        // 这里在后台线程更新 UI，会抛 CalledFromWrongThreadException
+        textView.text = user.name
+    }
+}
+
+// 反例：用 async 起任务却从不 await，异常被埋进 Deferred
+fun loadBoth() {
+    GlobalScope.async { api.getOrders() }   // 结果被丢弃
+    GlobalScope.async { api.getCoupons() } // 同上
+}
+```
+
+正例一：`launch` + `async` 组合，最终在 `withContext` 里切回主线程。
+
+```kotlin
+class ProfileViewModel(
+    private val api: Api,
+    private val scope: CoroutineScope,   // 由调用方注入，便于测试与取消
+) {
+    fun load() {
+        scope.launch {                    // launch：只要副作用，不要返回值
+            try {
+                // async：并行发起两个请求，两个都拿到结果才算完成
+                val userTask = async { api.getUser() }
+                val orderTask = async { api.getOrders() }
+
+                // await 是挂起点，不会阻塞线程；两个请求在这里汇合
+                val user = userTask.await()
+                val orders = orderTask.await()
+
+                // withContext 切回主线程更新 UI
+                withContext(Dispatchers.Main) {
+                    render(user, orders)
+                }
+            } catch (e: IOException) {
+                // CancellationException 必须继续抛，不能被业务 catch 吞掉
+                if (e is CancellationException) throw e
+                showError(e)
+            }
+        }
+    }
+
+    private fun render(user: User, orders: List<Order>) = Unit
+    private fun showError(e: Throwable) = Unit
+}
+```
+
+正例二：用一个函数同时展示 `Job` 的取消与 `Deferred` 的取值。
+
+```kotlin
+fun demo(scope: CoroutineScope) {
+    // Job：可 cancel、可 join，但没有结果
+    val job: Job = scope.launch {
+        repeat(100) { i ->
+            delay(100)
+            println("tick $i")
+        }
+    }
+    job.cancel()   // 立刻标记取消，delay 处会抛 CancellationException
+    job.join()     // 挂起等待真正结束（清理 finally 块）
+
+    // Deferred：既有 Job 的能力，又能 await 取结果
+    val deferred: Deferred<Int> = scope.async {
+        delay(200)
+        42
+    }
+    println("结果：${deferred.await()}")
+    println("是否完成：${deferred.isCompleted}")
+
+    // 不需要返回值时不要用 async，launch 更语义化
+    scope.launch { analytics.flush() }
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| `suspend` 函数会自动切到子线程 | 不会，线程取决于上下文中的 `Dispatcher`；在主线程调用仍在主线程执行 |
+| `GlobalScope` 与普通 scope 只是写法差异 | `GlobalScope` 没有父 `Job`，不随页面/进程结构取消，极易内存泄漏 |
+| `launch` 里的异常可以靠外层 try-catch 捕获 | 结构化并发下异常沿父子链传播，需要在协程内部 try 或使用 `CoroutineExceptionHandler` |
+| `async` 里抛的异常会立刻崩溃 | 会存在 `Deferred` 里，`await()` 时才抛；未被 await 时随作用域结束传播 |
+| `CancellationException` 属于需要处理的业务异常 | 它是取消信号，被 `catch (e: Exception)` 吞掉会破坏取消传播，必须重新抛出 |
+| `runBlocking` 可以随意用在业务代码里 | 它会阻塞当前线程，在 UI 线程使用必卡顿，只适合测试与入口函数 |
+
+## 六、自测清单
+
+- [ ] 能解释 `suspend` 函数在字节码上多了什么参数，以及挂起时保存了哪些信息。
+- [ ] 能说出 `launch` 与 `async` 返回类型、异常时机、适用场景的三处差异。
+- [ ] 能说明 `Deferred` 与 `Job` 的继承关系，以及 `await()` 会抛出什么。
+- [ ] 能写出一个「并行两个请求再合并结果」的函数，并指出哪些点是挂起点。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

@@ -1,88 +1,88 @@
 ---
-title: "集合操作符：map、filter、flatMap 与分组聚合"
+title: "Collection Operations: map, filter, flatMap, and Grouping/Aggregation"
 sidebar_position: 24
-sidebar_label: "集合操作符"
-description: "按「变换、筛选、扁平化、分组、配对」五类梳理常用集合操作符的返回类型与组合方式，并指出中间集合的开销。"
+sidebar_label: "Collection Operations"
+description: "Organizes common collection operators into five categories — transform, filter, flatten, group, pair — covering return types and composition, and points out the cost of intermediate collections."
 ---
 
-# 集合操作符
+# Collection Operations
 
-> 首页条目：**集合操作符 —— map / filter / flatMap / groupBy / associate / partition / zip / windowed**
+> Home entry: **Collection Operations — map / filter / flatMap / groupBy / associate / partition / zip / windowed**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. 所有集合操作符都是**立即求值**的：每一步都会创建新的 `List` / `Map`，链式调用 `list.map{}.filter{}` 会产生两次完整遍历和两个中间集合。
-2. 变换类的核心区别是**是否扁平化**：`map` 一对一得到 `List<List<T>>`，`flatMap` 把内层摊平得到 `List<T>`；`associate` 系列则把 `List` 折叠成 `Map`。
-3. 分组与切分场景应该用 `groupBy`（一键多值）、`partition`（二分）、`windowed`（滑动窗口），而不是手写循环配 `if`。
+1. All collection operators are **eagerly evaluated**: every step creates a new `List` / `Map`, so a chain like `list.map{}.filter{}` performs two full traversals and creates two intermediate collections.
+2. The core difference among transform operators is **whether they flatten**: `map` is one-to-one and yields `List<List<T>>`, while `flatMap` flattens the inner level to yield `List<T>`; the `associate` family folds a `List` into a `Map`.
+3. For grouping and splitting, use `groupBy` (one key to many values), `partition` (binary split), and `windowed` (sliding window) instead of hand-written loops with `if`.
 
-## 二、原理拆解
+## 2. Under the Hood
 
-### 按用途分类
+### Classified by Purpose
 
-| 类别 | 操作符 | 返回类型 | 说明 |
+| Category | Operator | Return type | Description |
 | --- | --- | --- | --- |
-| 变换 | `map` | `List<R>` | 一对一映射，元素个数不变 |
-| 变换 | `flatMap` | `List<R>` | 一对一映射后摊平，个数可变 |
-| 变换 | `mapNotNull` | `List<R>` | 映射后丢弃 null，等价 `mapNotNull` 合并了两步 |
-| 筛选 | `filter` / `filterNot` | `List<T>` | 保留 / 排除满足条件的元素 |
-| 筛选 | `partition` | `Pair<List<T>, List<T>>` | 一次遍历同时得到两组 |
-| 转 Map | `associateBy` | `Map<K, T>` | 元素本身作为 value |
-| 转 Map | `associateWith` | `Map<T, V>` | 元素本身作为 key |
-| 转 Map | `groupBy` | `Map<K, List<T>>` | 一键多值 |
-| 拼接 | `zip` | `List<Pair<A, B>>` | 按索引配对，长度取两者较小值 |
-| 切分 | `windowed` | `List<List<T>>` | 滑动窗口，可设步长与是否补齐 |
-| 切分 | `chunked` | `List<List<T>>` | 固定大小分块，不重叠 |
+| Transform | `map` | `List<R>` | One-to-one mapping; element count unchanged |
+| Transform | `flatMap` | `List<R>` | One-to-one mapping followed by flattening; count may change |
+| Transform | `mapNotNull` | `List<R>` | Drops nulls after mapping; equivalent to combining two steps in one |
+| Filter | `filter` / `filterNot` | `List<T>` | Keep / exclude elements matching the predicate |
+| Filter | `partition` | `Pair<List<T>, List<T>>` | One traversal produces both groups |
+| To Map | `associateBy` | `Map<K, T>` | The element itself is the value |
+| To Map | `associateWith` | `Map<T, V>` | The element itself is the key |
+| To Map | `groupBy` | `Map<K, List<T>>` | One key to many values |
+| Zip | `zip` | `List<Pair<A, B>>` | Pairs by index; length is the shorter of the two |
+| Split | `windowed` | `List<List<T>>` | Sliding window with configurable step and partial windows |
+| Split | `chunked` | `List<List<T>>` | Fixed-size, non-overlapping chunks |
 
-### 中间集合的成本
+### The Cost of Intermediate Collections
 
-`listOf(1,2,3).map { it * 2 }.filter { it > 2 }.first()` 在 `Iterable` 上的开销是：
+The overhead of `listOf(1,2,3).map { it * 2 }.filter { it > 2 }.first()` on an `Iterable` is:
 
-1. `map` 分配一个新 `ArrayList` 并遍历全部元素；
-2. `filter` 再分配一个 `ArrayList` 并遍历上一步的结果；
-3. `first()` 只取第一个，前面两步的白工全部浪费。
+1. `map` allocates a new `ArrayList` and traverses all elements;
+2. `filter` allocates another `ArrayList` and traverses the previous result;
+3. `first()` only takes the first element, so all the work in the previous two steps is wasted.
 
-这就是 `Sequence` 存在的理由（见下一篇）。判断标准很简单：**链式操作 ≥ 2 步且元素规模上千，就该考虑 `asSequence()`**。
+This is the reason `Sequence` exists (see the next article). The rule of thumb is simple: **if you chain 2 or more operations over thousands of elements, consider `asSequence()`**.
 
-### groupBy 与 associateBy 的选择
+### Choosing Between groupBy and associateBy
 
-| 需求 | 用哪个 | 重复 key 的行为 |
+| Requirement | Which one | Duplicate key behavior |
 | --- | --- | --- |
-| 每个 key 对应一个元素 | `associateBy { it.id }` | 后者覆盖前者 |
-| 每个 key 对应一组元素 | `groupBy { it.type }` | 全部保留在一个 `List` 里 |
-| key 由元素自身派生，value 需要计算 | `associate { it.id to it.name }` | 后者覆盖前者 |
-| 需要保留顺序 | `groupBy` 返回的 `LinkedHashMap` 保持首次出现顺序 | — |
+| Each key maps to one element | `associateBy { it.id }` | The later value overwrites the earlier one |
+| Each key maps to a group of elements | `groupBy { it.type }` | All values are kept in a `List` |
+| The key is derived from the element, and the value needs computing | `associate { it.id to it.name }` | The later value overwrites the earlier one |
+| Order must be preserved | `groupBy` returns a `LinkedHashMap` that preserves first-occurrence order | — |
 
-## 三、执行流程图
+## 3. Flowchart
 
 ```mermaid
 flowchart TD
-    A["拿到一个 List 需要处理"] --> B{"需要变成 Map 吗"}
-    B -- "是" --> C{"一个 key 对应几个元素"}
-    C -- "一个" --> D["associateBy / associateWith"]
-    C -- "多个" --> E["groupBy"]
-    B -- "否" --> F{"需要分成两组吗"}
-    F -- "是" --> G["partition 一次遍历拿到 Pair"]
-    F -- "否" --> H{"每个元素会产出多个结果吗"}
-    H -- "是" --> I["flatMap 摊平为一层"]
-    H -- "否" --> J["map 一对一变换"]
-    I --> K{"后续还有筛选等操作吗"}
+    A["Have a List to process"] --> B{"Need to turn it into a Map?"}
+    B -- "Yes" --> C{"How many elements per key?"}
+    C -- "One" --> D["associateBy / associateWith"]
+    C -- "Many" --> E["groupBy"]
+    B -- "No" --> F{"Need to split into two groups?"}
+    F -- "Yes" --> G["partition: get a Pair in one traversal"]
+    F -- "No" --> H{"Does each element produce multiple results?"}
+    H -- "Yes" --> I["flatMap to flatten into one level"]
+    H -- "No" --> J["map for one-to-one transformation"]
+    I --> K{"Are there further operations like filtering?"}
     J --> K
-    K -- "有且数据量大" --> L["改用 asSequence 避免中间集合"]
-    K -- "无" --> M["直接使用结果 List"]
+    K -- "Yes, and the data is large" --> L["Use asSequence to avoid intermediate collections"]
+    K -- "No" --> M["Use the resulting List directly"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例：用 `map` 套 `map` 得到嵌套集合，还要再手写一层循环摊平。
+Bad example: nesting `map` inside `map` yields a nested collection, and you still have to write another loop to flatten it.
 
 ```kotlin
-// 反例：map 之后是 List<List<Order>>，还得手动 flat 一遍
+// Bad example: after map you get List<List<Order>>, and must flatten manually
 fun allItems(users: List<User>): List<Item> {
     val nested: List<List<Order>> = users.map { user ->
-        api.ordersOf(user.id)     // 每个用户对应一组订单
+        api.ordersOf(user.id)     // Each user maps to a group of orders
     }
     val result = mutableListOf<Item>()
-    for (orders in nested) {      // 手写摊平，样板代码
+    for (orders in nested) {      // Hand-written flattening, boilerplate
         for (order in orders) {
             result.addAll(order.items)
         }
@@ -91,68 +91,68 @@ fun allItems(users: List<User>): List<Item> {
 }
 ```
 
-正例一：用 `flatMap` 表达扁平化，配合 `filter` / `distinctBy` 形成清晰的管道。
+Good example 1: use `flatMap` to express flattening, combined with `filter` / `distinctBy` to form a clear pipeline.
 
 ```kotlin
-// 正例：flatMap 一对一映射并摊平，链式表达意图
+// Good example: flatMap maps one-to-one and flattens; the chain expresses intent
 fun allItems(users: List<User>): List<Item> =
     users.flatMap { user -> api.ordersOf(user.id) }
         .flatMap { order -> order.items }
-        .filter { it.price > 0 }       // 过滤脏数据
-        .distinctBy { it.sku }         // 按 sku 去重，保留首次出现
+        .filter { it.price > 0 }       // Filter out dirty data
+        .distinctBy { it.sku }         // Deduplicate by sku, keeping the first occurrence
 
-// 每个用户 -> 一个订单列表 -> 所有订单的 item，一趟逻辑写完
+// Each user -> a list of orders -> items of all orders, expressed in one pass
 fun orderCountByUser(users: List<User>): Map<String, Int> =
-    users.groupBy { it.city }          // 按城市分组
+    users.groupBy { it.city }          // Group by city
         .mapValues { (_, group) -> group.sumOf { it.orderCount } }
 ```
 
-正例二：`partition` / `zip` / `windowed` 处理二分、配对与滑动窗口。
+Good example 2: `partition` / `zip` / `windowed` for binary splits, pairing, and sliding windows.
 
 ```kotlin
 data class Task(val name: String, val done: Boolean)
 
 val tasks: List<Task> = loadTasks()
 
-// partition：一次遍历把列表分成「完成」与「未完成」
+// partition: split the list into "done" and "to-do" in one traversal
 val (done, todo) = tasks.partition { it.done }
-println("完成 ${done.size} 个，待办 ${todo.size} 个")
+println("Done: ${done.size}, todo: ${todo.size}")
 
-// zip：把两个等长列表配对；长度不同时以短的为准，多余元素被丢弃
+// zip: pair two equally long lists; if lengths differ, the shorter wins and extra elements are dropped
 val labels = listOf("A", "B", "C")
 val values = listOf(1, 2)
 val pairs: List<Pair<String, Int>> = labels.zip(values)   // [A to 1, B to 2]
 
-// zip 也可以传变换函数，直接产出结果而非 Pair
+// zip can also take a transform function to produce results directly instead of Pair
 val combined = labels.zip(values) { label, v -> "$label=$v" }
 
-// windowed：滑动窗口，size=3 步长 1，用于计算移动平均
+// windowed: sliding window, size=3 with step 1, useful for moving averages
 val prices = listOf(10.0, 11.0, 13.0, 12.0, 15.0)
 val movingAvg = prices.windowed(size = 3, step = 1)
     .map { window -> window.average() }
 
-// chunked：固定大小分块，适合分批上传
-val batches: List<List<Int>> = (1..100).toList().chunked(20)   // 5 批
+// chunked: fixed-size chunks, good for batched uploads
+val batches: List<List<Int>> = (1..100).toList().chunked(20)   // 5 batches
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| `map` 返回的是一层 `List` | 若 lambda 返回集合，`map` 得到的是 `List<List<T>>`，要摊平必须用 `flatMap` |
-| `associateBy` 遇到重复 key 会抛异常 | 不抛，后者静默覆盖前者；需要保留全部就必须用 `groupBy` |
-| `zip` 会自动补 null 对齐长度 | 不会，以较短者为准，多余元素被丢弃；需要补齐用 `zip` 前先填充 |
-| `windowed` 默认不产生不完整窗口 | `partialWindows` 默认 `false`，末尾不足窗口大小的部分会被丢弃，需要时显式传 `true` |
-| 链式操作越多越清晰 | 每步都创建新集合，`Iterable` 上多步链在数据量大时开销明显，应评估换 `Sequence` |
-| `filter` 后再 `map` 与 `map` 后 `filter` 等价 | 结果可能不同：先 `filter` 能减少 `map` 的执行次数，但若 `map` 会改变过滤依据的类型，必须调换顺序 |
+| `map` returns a single flat `List` | If the lambda returns a collection, `map` yields `List<List<T>>`; flattening requires `flatMap` |
+| `associateBy` throws on duplicate keys | It does not; the later value silently overwrites the earlier one. If you need to keep all values, you must use `groupBy` |
+| `zip` pads with nulls to match lengths | It does not: the shorter list wins and extra elements are dropped; pad before `zip` if needed |
+| `windowed` never produces incomplete windows by default | `partialWindows` defaults to `false`, so trailing elements smaller than the window are dropped; pass `true` explicitly when needed |
+| More chained operations means clearer code | Every step creates a new collection; multi-step chains on `Iterable` are costly for large data, so consider switching to `Sequence` |
+| `filter` then `map` is equivalent to `map` then `filter` | Results may differ: filtering first reduces how many times `map` runs, but if `map` changes the type used by the filter, you must swap the order |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能准确区分 `map` 与 `flatMap` 的返回类型，并各举一个真实场景。
-- [ ] 能说出 `associateBy`、`associateWith`、`groupBy` 三者的 key / value 来源差异。
-- [ ] 能写出用 `partition`、`zip`、`windowed` 解决实际问题的代码片段。
-- [ ] 能解释为什么多步链式操作在高数据量下要改用 `Sequence`。
+- [ ] I can accurately distinguish the return types of `map` and `flatMap`, and give a real scenario for each.
+- [ ] I can describe how `associateBy`, `associateWith`, and `groupBy` differ in where their keys and values come from.
+- [ ] I can write snippets using `partition`, `zip`, and `windowed` to solve real problems.
+- [ ] I can explain why multi-step chains should switch to `Sequence` when the data volume is large.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

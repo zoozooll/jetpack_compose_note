@@ -1,0 +1,155 @@
+---
+title: "HttpLoggingInterceptor：BASIC、HEADERS、BODY 与上线关闭策略"
+sidebar_position: 13
+sidebar_label: "HttpLoggingInterceptor"
+description: "说明 HttpLoggingInterceptor 四个日志级别的输出内容与性能代价，并给出按构建类型自动降级的上线策略。"
+---
+
+# HttpLoggingInterceptor
+
+> 首页条目：**HttpLoggingInterceptor —— BASIC / HEADERS / BODY 级别与上线关闭策略**
+
+## 一、核心结论
+
+1. `HttpLoggingInterceptor` 来自独立构件 `com.squareup.okhttp3:logging-interceptor`，通过 `level` 控制输出量，共 `NONE`、`BASIC`、`HEADERS`、`BODY` 四级，默认是 `NONE`。
+2. `BODY` 会把请求体与响应体**完整读进内存**再打印，大文件下载、图片列表接口极易造成内存抖动，是线上日志事故的主要来源。
+3. 必须按构建类型控制：Debug 用 `BODY`，Release 用 `NONE`；涉及登录态的字段用 `redactHeader()` 打码，不要指望人工检查日志。
+
+## 二、原理拆解
+
+四个级别的差别是"打多少字段"，代价也随之上升：
+
+| 级别 | 输出内容 | 性能与风险 | 适用阶段 |
+| --- | --- | --- | --- |
+| `NONE` | 不输出 | 无 | 生产默认 |
+| `BASIC` | 请求方法、URL、响应码、耗时、报文大小 | 极低 | 灰度包、线上问题初查 |
+| `HEADERS` | `BASIC` 加上请求头与响应头 | 低 | 联调排查鉴权、缓存、压缩问题 |
+| `BODY` | `HEADERS` 加上请求体与响应体全文 | 高，body 全文进内存 | 本地开发 |
+
+实现细节决定了它的开销位置：
+
+- `BASIC` 与 `HEADERS` 只读元信息，不碰数据流，所以对性能几乎没有影响。
+- `BODY` 会把 `RequestBody` 写入 `Buffer`、把 `ResponseBody` 读进 `Buffer` 再打印。请求体被写到内存缓冲区通常还有 `contentLength()` 兜底，但响应体是全量读取，一个 20MB 的接口就是 20MB 的额外内存。
+- 自定义输出通过 `HttpLoggingInterceptor.Logger` 接口实现，默认实现走 `Platform.get().log`，Android 上会分块输出到 Logcat，超长日志会被截断。
+- `redactHeader("Authorization")` 只影响 `HEADERS` 与 `BODY` 级别里的请求头输出，值会被替换为 `██`。
+
+放置位置也影响内容：放在应用拦截器（`addInterceptor`）只能看到业务发出的请求与最终响应；放在网络拦截器（`addNetworkInterceptor`）能看到每一次重定向与重试的真实报文，但同一条请求会被打印多次，日志量翻倍。
+
+### 用 Logger 接管输出
+
+默认实现走 `Platform.get().log`，在 Android 上分块写入 Logcat，单条过长会被系统截断。工程上更常见的是自己实现 `HttpLoggingInterceptor.Logger`：
+
+- 加上统一前缀与线程名，便于在大量日志里筛选；
+- 只在调试包写入文件，方便复现偶现问题；
+- 对超长报文只保留头尾，避免日志文件膨胀。
+
+需要提醒的是，`Logger` 只决定"往哪写"，不改变"打多少"；打多少仍然由 `level` 控制。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["请求进入 HttpLoggingInterceptor"] --> B{"level 是否为 NONE"}
+    B -->|是| C["直接 proceed 不输出任何内容"]
+    B -->|否| D["记录开始时间与请求方法"]
+    D --> E{"level 是否达到 HEADERS"}
+    E -->|是| F["拼接请求头 敏感头按 redactHeader 打码"]
+    E -->|否| G["只记录 URL 与请求方法"]
+    F --> H{"level 是否为 BODY"}
+    G --> H
+    H -->|是| I["把请求体写入 Buffer 并输出 注意内存占用"]
+    H -->|否| J["proceed 拿到响应"]
+    I --> J
+    J --> K["记录响应码 耗时 与响应头"]
+    K --> L{"level 是否为 BODY"}
+    L -->|是| M["读取响应体全文打印 再交还给业务"]
+    L -->|否| N["直接返回响应"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例：不分构建类型固定 `BODY`，并且把日志直接打在 `println` 里。
+
+```kotlin
+// 反例：线上也开 BODY，大响应直接进内存；Token 明文出现在日志里
+val client = OkHttpClient.Builder()
+    .addInterceptor(
+        HttpLoggingInterceptor().apply {
+            level = HttpLoggingInterceptor.Level.BODY   // 生产环境同样生效
+        }
+    )
+    .build()
+
+// 反例二：自己用 println 打印，无法分级也无法关闭
+client.newCall(request).execute().use {
+    println("响应=${it.body?.string()}")   // 读掉了 body，业务代码拿到的就是 null
+}
+```
+
+正例一：按构建类型自动降级，并对敏感头打码。
+
+```kotlin
+// 正例一：只有在 Debug 构建才输出 BODY
+private fun loggingInterceptor(): HttpLoggingInterceptor {
+    val logger = HttpLoggingInterceptor.Logger { message ->
+        // 自定义输出，便于统一收集或写入文件
+        Log.d("OkHttp", message)
+    }
+    return HttpLoggingInterceptor(logger).apply {
+        level = if (BuildConfig.DEBUG) {
+            HttpLoggingInterceptor.Level.BODY
+        } else {
+            HttpLoggingInterceptor.Level.NONE
+        }
+        // 打码敏感头，HEADERS 与 BODY 级别都会生效
+        redactHeader("Authorization")
+        redactHeader("Cookie")
+    }
+}
+
+val client = OkHttpClient.Builder()
+    .addInterceptor(loggingInterceptor())
+    .build()
+```
+
+正例二：只对特定域名的网络流量做观测，并且限制在调试包里。
+
+```kotlin
+// 正例二：用网络拦截器观测真实报文，但只针对测试域名
+val debugClient = OkHttpClient.Builder()
+    .addInterceptor(AuthInterceptor(tokenStore))
+    .addNetworkInterceptor { chain ->
+        val host = chain.request().url.host
+        // 只对测试环境域名开启，避免业务日志被污染
+        if (host.endsWith("test.example.com")) {
+            HttpLoggingInterceptor(::println)
+                .setLevel(HttpLoggingInterceptor.Level.HEADERS)
+                .intercept(chain)
+        } else {
+            chain.proceed(chain.request())
+        }
+    }
+    .build()
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 日志级别只影响日志量，不影响性能 | `BODY` 会把整个响应体读进内存，大响应会造成明显内存抖动 |
+| 上线保留 `BODY` 便于查问题 | 生产应关闭或降到 `NONE`，需要时用 `BASIC` 排查耗时与状态码 |
+| `redactHeader` 能打码所有级别 | 它只作用于输出请求头的级别，`BODY` 仍会打印业务数据里的敏感字段 |
+| 打日志后再读 body 不影响业务 | 自己 `body.string()` 会消费并关闭 body，业务侧再读就是 `null` |
+| 放网络拦截器更好，能看到更多 | 重定向与重试会让同一条请求被打印多次，日志量成倍增加 |
+| 默认级别是 `BASIC` | 默认是 `NONE`，不显式设置就什么都不输出 |
+
+## 六、自测清单
+
+- [ ] 能说出四个级别的名称、输出内容与适用阶段。
+- [ ] 能解释 `BODY` 级别为什么会带来内存风险。
+- [ ] 能用 `redactHeader` 给敏感请求头打码，并说明它的作用范围。
+- [ ] 能写出按 `BuildConfig.DEBUG` 切换级别、线上自动关闭的方案。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

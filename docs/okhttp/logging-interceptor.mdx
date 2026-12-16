@@ -1,98 +1,98 @@
 ---
-title: "HttpLoggingInterceptor：BASIC、HEADERS、BODY 与上线关闭策略"
+title: "HttpLoggingInterceptor: BASIC, HEADERS, BODY, and the Strategy for Disabling It in Production"
 sidebar_position: 13
 sidebar_label: "HttpLoggingInterceptor"
-description: "说明 HttpLoggingInterceptor 四个日志级别的输出内容与性能代价，并给出按构建类型自动降级的上线策略。"
+description: "Explains what the four log levels of HttpLoggingInterceptor output and their performance cost, and gives a release strategy that automatically degrades by build type."
 ---
 
 # HttpLoggingInterceptor
 
-> 首页条目：**HttpLoggingInterceptor —— BASIC / HEADERS / BODY 级别与上线关闭策略**
+> Home entry: **HttpLoggingInterceptor — BASIC / HEADERS / BODY levels and the strategy for disabling it in production**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. `HttpLoggingInterceptor` 来自独立构件 `com.squareup.okhttp3:logging-interceptor`，通过 `level` 控制输出量，共 `NONE`、`BASIC`、`HEADERS`、`BODY` 四级，默认是 `NONE`。
-2. `BODY` 会把请求体与响应体**完整读进内存**再打印，大文件下载、图片列表接口极易造成内存抖动，是线上日志事故的主要来源。
-3. 必须按构建类型控制：Debug 用 `BODY`，Release 用 `NONE`；涉及登录态的字段用 `redactHeader()` 打码，不要指望人工检查日志。
+1. `HttpLoggingInterceptor` comes from the separate artifact `com.squareup.okhttp3:logging-interceptor` and controls output volume via `level`, with four levels: `NONE`, `BASIC`, `HEADERS`, and `BODY`; the default is `NONE`.
+2. `BODY` reads the request body and response body **fully into memory** before printing; large file downloads and image list APIs easily cause memory churn, making it the main source of production logging incidents.
+3. It must be controlled by build type: use `BODY` in Debug and `NONE` in Release; mask login-state fields with `redactHeader()`, and do not rely on manually inspecting logs.
 
-## 二、原理拆解
+## 2. How It Works
 
-四个级别的差别是"打多少字段"，代价也随之上升：
+The difference between the four levels is "how many fields get printed", and the cost rises accordingly:
 
-| 级别 | 输出内容 | 性能与风险 | 适用阶段 |
+| Level | Output | Performance and risk | Suitable stage |
 | --- | --- | --- | --- |
-| `NONE` | 不输出 | 无 | 生产默认 |
-| `BASIC` | 请求方法、URL、响应码、耗时、报文大小 | 极低 | 灰度包、线上问题初查 |
-| `HEADERS` | `BASIC` 加上请求头与响应头 | 低 | 联调排查鉴权、缓存、压缩问题 |
-| `BODY` | `HEADERS` 加上请求体与响应体全文 | 高，body 全文进内存 | 本地开发 |
+| `NONE` | Nothing | None | Production default |
+| `BASIC` | Request method, URL, response code, duration, message size | Very low | Staged rollouts, initial production troubleshooting |
+| `HEADERS` | `BASIC` plus request and response headers | Low | Integration debugging of auth, caching, and compression issues |
+| `BODY` | `HEADERS` plus the full request and response bodies | High; the whole body goes into memory | Local development |
 
-实现细节决定了它的开销位置：
+Implementation details determine where the cost comes from:
 
-- `BASIC` 与 `HEADERS` 只读元信息，不碰数据流，所以对性能几乎没有影响。
-- `BODY` 会把 `RequestBody` 写入 `Buffer`、把 `ResponseBody` 读进 `Buffer` 再打印。请求体被写到内存缓冲区通常还有 `contentLength()` 兜底，但响应体是全量读取，一个 20MB 的接口就是 20MB 的额外内存。
-- 自定义输出通过 `HttpLoggingInterceptor.Logger` 接口实现，默认实现走 `Platform.get().log`，Android 上会分块输出到 Logcat，超长日志会被截断。
-- `redactHeader("Authorization")` 只影响 `HEADERS` 与 `BODY` 级别里的请求头输出，值会被替换为 `██`。
+- `BASIC` and `HEADERS` only read metadata and never touch the data stream, so they have almost no performance impact.
+- `BODY` writes the `RequestBody` into a `Buffer` and reads the `ResponseBody` into a `Buffer` before printing. Writing the request body to a memory buffer usually has `contentLength()` to bound it, but the response body is read in full: a 20MB API response means 20MB of extra memory.
+- Custom output is implemented via the `HttpLoggingInterceptor.Logger` interface; the default implementation goes through `Platform.get().log`, which writes to Logcat in chunks on Android, and overly long logs get truncated.
+- `redactHeader("Authorization")` only affects request header output at the `HEADERS` and `BODY` levels; the value is replaced with `██`.
 
-放置位置也影响内容：放在应用拦截器（`addInterceptor`）只能看到业务发出的请求与最终响应；放在网络拦截器（`addNetworkInterceptor`）能看到每一次重定向与重试的真实报文，但同一条请求会被打印多次，日志量翻倍。
+Placement also affects content: placed in an application interceptor (`addInterceptor`) it only sees the request issued by the business code and the final response; placed in a network interceptor (`addNetworkInterceptor`) it sees the real messages of every redirect and retry, but the same request gets printed multiple times, doubling the log volume.
 
-### 用 Logger 接管输出
+### Taking Over Output with a Logger
 
-默认实现走 `Platform.get().log`，在 Android 上分块写入 Logcat，单条过长会被系统截断。工程上更常见的是自己实现 `HttpLoggingInterceptor.Logger`：
+The default implementation goes through `Platform.get().log`, writing to Logcat in chunks on Android, and overly long entries get truncated by the system. In practice it is more common to implement `HttpLoggingInterceptor.Logger` yourself:
 
-- 加上统一前缀与线程名，便于在大量日志里筛选；
-- 只在调试包写入文件，方便复现偶现问题；
-- 对超长报文只保留头尾，避免日志文件膨胀。
+- Add a unified prefix and thread name to make filtering through large logs easier;
+- Write to a file only in debug builds to help reproduce intermittent issues;
+- Keep only the head and tail of oversized messages to avoid bloating log files.
 
-需要提醒的是，`Logger` 只决定"往哪写"，不改变"打多少"；打多少仍然由 `level` 控制。
+It is worth noting that `Logger` only decides "where to write", not "how much to print"; the amount printed is still controlled by `level`.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["请求进入 HttpLoggingInterceptor"] --> B{"level 是否为 NONE"}
-    B -->|是| C["直接 proceed 不输出任何内容"]
-    B -->|否| D["记录开始时间与请求方法"]
-    D --> E{"level 是否达到 HEADERS"}
-    E -->|是| F["拼接请求头 敏感头按 redactHeader 打码"]
-    E -->|否| G["只记录 URL 与请求方法"]
-    F --> H{"level 是否为 BODY"}
+    A["Request enters HttpLoggingInterceptor"] --> B{"Is level NONE"}
+    B -->|Yes| C["proceed directly without printing anything"]
+    B -->|No| D["Record start time and request method"]
+    D --> E{"Is level at least HEADERS"}
+    E -->|Yes| F["Assemble request headers and mask sensitive headers per redactHeader"]
+    E -->|No| G["Log only URL and request method"]
+    F --> H{"Is level BODY"}
     G --> H
-    H -->|是| I["把请求体写入 Buffer 并输出 注意内存占用"]
-    H -->|否| J["proceed 拿到响应"]
+    H -->|Yes| I["Write request body to Buffer and log it, watching memory usage"]
+    H -->|No| J["proceed to get the response"]
     I --> J
-    J --> K["记录响应码 耗时 与响应头"]
-    K --> L{"level 是否为 BODY"}
-    L -->|是| M["读取响应体全文打印 再交还给业务"]
-    L -->|否| N["直接返回响应"]
+    J --> K["Log response code, duration, and response headers"]
+    K --> L{"Is level BODY"}
+    L -->|Yes| M["Read and print the full response body, then hand it back to the business code"]
+    L -->|No| N["Return the response directly"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例：不分构建类型固定 `BODY`，并且把日志直接打在 `println` 里。
+Anti-pattern: hard-coding `BODY` regardless of build type, and printing logs directly with `println`.
 
 ```kotlin
-// 反例：线上也开 BODY，大响应直接进内存；Token 明文出现在日志里
+// Anti-pattern: BODY stays on in production, so large responses go straight into memory; tokens appear in logs in plaintext
 val client = OkHttpClient.Builder()
     .addInterceptor(
         HttpLoggingInterceptor().apply {
-            level = HttpLoggingInterceptor.Level.BODY   // 生产环境同样生效
+            level = HttpLoggingInterceptor.Level.BODY   // Also active in production
         }
     )
     .build()
 
-// 反例二：自己用 println 打印，无法分级也无法关闭
+// Anti-pattern 2: printing with println yourself, with no way to level or disable it
 client.newCall(request).execute().use {
-    println("响应=${it.body?.string()}")   // 读掉了 body，业务代码拿到的就是 null
+    println("response=${it.body?.string()}")   // Consumes the body, so the business code gets null
 }
 ```
 
-正例一：按构建类型自动降级，并对敏感头打码。
+Correct approach 1: automatically degrade by build type and mask sensitive headers.
 
 ```kotlin
-// 正例一：只有在 Debug 构建才输出 BODY
+// Good 1: only log BODY in Debug builds
 private fun loggingInterceptor(): HttpLoggingInterceptor {
     val logger = HttpLoggingInterceptor.Logger { message ->
-        // 自定义输出，便于统一收集或写入文件
+        // Custom output to make collection or file writing easier
         Log.d("OkHttp", message)
     }
     return HttpLoggingInterceptor(logger).apply {
@@ -101,7 +101,7 @@ private fun loggingInterceptor(): HttpLoggingInterceptor {
         } else {
             HttpLoggingInterceptor.Level.NONE
         }
-        // 打码敏感头，HEADERS 与 BODY 级别都会生效
+        // Mask sensitive headers; applies to both HEADERS and BODY levels
         redactHeader("Authorization")
         redactHeader("Cookie")
     }
@@ -112,15 +112,15 @@ val client = OkHttpClient.Builder()
     .build()
 ```
 
-正例二：只对特定域名的网络流量做观测，并且限制在调试包里。
+Correct approach 2: observe network traffic only for specific hosts, and only in debug builds.
 
 ```kotlin
-// 正例二：用网络拦截器观测真实报文，但只针对测试域名
+// Good 2: use a network interceptor to observe real messages, but only for test hosts
 val debugClient = OkHttpClient.Builder()
     .addInterceptor(AuthInterceptor(tokenStore))
     .addNetworkInterceptor { chain ->
         val host = chain.request().url.host
-        // 只对测试环境域名开启，避免业务日志被污染
+        // Enable only for test-environment hosts to avoid polluting business logs
         if (host.endsWith("test.example.com")) {
             HttpLoggingInterceptor(::println)
                 .setLevel(HttpLoggingInterceptor.Level.HEADERS)
@@ -132,24 +132,24 @@ val debugClient = OkHttpClient.Builder()
     .build()
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| 日志级别只影响日志量，不影响性能 | `BODY` 会把整个响应体读进内存，大响应会造成明显内存抖动 |
-| 上线保留 `BODY` 便于查问题 | 生产应关闭或降到 `NONE`，需要时用 `BASIC` 排查耗时与状态码 |
-| `redactHeader` 能打码所有级别 | 它只作用于输出请求头的级别，`BODY` 仍会打印业务数据里的敏感字段 |
-| 打日志后再读 body 不影响业务 | 自己 `body.string()` 会消费并关闭 body，业务侧再读就是 `null` |
-| 放网络拦截器更好，能看到更多 | 重定向与重试会让同一条请求被打印多次，日志量成倍增加 |
-| 默认级别是 `BASIC` | 默认是 `NONE`，不显式设置就什么都不输出 |
+| Log level only affects log volume, not performance | `BODY` reads the entire response body into memory, and large responses cause noticeable memory churn |
+| Keeping `BODY` in production helps troubleshoot | Production should disable it or drop to `NONE`; use `BASIC` when you need to investigate timing and status codes |
+| `redactHeader` masks everything at every level | It only applies to levels that output request headers; `BODY` still prints sensitive fields inside business data |
+| Reading the body after logging does not affect the business code | Calling `body.string()` yourself consumes and closes the body, so the business side reads `null` |
+| Putting it in a network interceptor is better because it sees more | Redirects and retries print the same request multiple times, multiplying log volume |
+| The default level is `BASIC` | The default is `NONE`; if you do not set it explicitly, nothing is output |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能说出四个级别的名称、输出内容与适用阶段。
-- [ ] 能解释 `BODY` 级别为什么会带来内存风险。
-- [ ] 能用 `redactHeader` 给敏感请求头打码，并说明它的作用范围。
-- [ ] 能写出按 `BuildConfig.DEBUG` 切换级别、线上自动关闭的方案。
+- [ ] Can name the four levels, what each outputs, and the stage each suits.
+- [ ] Can explain why the `BODY` level brings memory risk.
+- [ ] Can mask sensitive request headers with `redactHeader` and explain its scope.
+- [ ] Can write a solution that switches levels based on `BuildConfig.DEBUG` and automatically disables logging in production.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

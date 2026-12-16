@@ -1,78 +1,78 @@
 ---
-title: "重试与连接：retryOnConnectionFailure 与多 IP 路由尝试"
+title: "Retries & Connections: retryOnConnectionFailure and Multi-IP Route Attempts"
 sidebar_position: 3
-sidebar_label: "重试与连接"
-description: "区分连接层重试与业务层重试，讲清 RouteSelector 的多 IP 尝试、RouteDatabase 的失败记忆，以及哪些请求重试会出事。"
+sidebar_label: "Retries & Connections"
+description: "Distinguishes connection-layer retries from application-layer retries, explains RouteSelector's multi-IP attempts and RouteDatabase's failure memory, and covers which requests are unsafe to retry."
 ---
 
-# 重试与连接
+# Retries & Connections
 
-> 首页条目：**重试与连接 —— retryOnConnectionFailure、连接失败路由与多 IP 尝试**
+> Home entry: **Retries & Connections — retryOnConnectionFailure, connection-failure routes, and multi-IP attempts**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. `retryOnConnectionFailure` 默认 `true`，它让 `RetryAndFollowUpInterceptor` 在**连接层失败**（DNS 失败、连接被拒、TLS 握手失败、请求未发出就断开）时换下一个路由重试，直到 `RouteSelector` 里的路由耗尽。
-2. 它**不负责业务失败**：HTTP 5xx 与 4xx 不会因为这一项被重试；`408`、`503`、重定向、`401` 属于同一个拦截器的 follow-up 逻辑，总次数受常量 `MAX_FOLLOW_UPS = 20` 限制，且不可配置。
-3. 一次 DNS 返回多个 IP 时是**逐个尝试**的，单次 `connectTimeout` 会按路由重复计时；因此"多 IP 容灾"的代价是耗时成倍，必须配合 `callTimeout` 兜住最坏情况。
+1. `retryOnConnectionFailure` defaults to `true`. It lets `RetryAndFollowUpInterceptor` switch to the next route and retry on a **connection-layer failure** (DNS failure, connection refused, TLS handshake failure, connection dropped before the request is sent), until the routes in `RouteSelector` are exhausted.
+2. It does **not handle application-layer failures**: HTTP 5xx and 4xx are not retried because of this flag; `408`, `503`, redirects, and `401` belong to the follow-up logic of the same interceptor, with the total number of attempts bounded by the constant `MAX_FOLLOW_UPS = 20`, which is not configurable.
+3. When a single DNS lookup returns multiple IPs, they are **tried one by one**, and `connectTimeout` is timed separately per route; so "multi-IP failover" costs multiplied latency and must be paired with `callTimeout` to cap the worst case.
 
-## 二、原理拆解
+## 2. How It Works
 
-OkHttp 把"重试"拆成了两层，二者触发条件完全不同：
+OkHttp splits "retrying" into two layers with completely different trigger conditions:
 
-| 失败类型 | 是否自动重试 | 原因 |
+| Failure type | Automatically retried? | Reason |
 | --- | --- | --- |
-| DNS 解析失败 | 是 | `RouteSelector` 换下一个地址继续尝试 |
-| `ConnectException` 连接被拒 | 是 | 视为路由不可用，记入 `RouteDatabase` |
-| `SocketTimeoutException` 且请求尚未发出 | 是 | 属于连接阶段失败，可安全重试 |
-| `SocketTimeoutException` 且请求已发出 | 否 | 请求可能已到达服务端，重试有重复提交风险 |
-| TLS 证书校验失败 | 否 | 证书问题换路由也没用，直接抛 `SSLHandshakeException` |
-| 响应 `408` / `503` | 是，走 follow-up | `followUpRequest` 返回带 `Retry-After` 的新请求 |
-| 响应其他 `5xx` / `4xx` | 否 | 交业务层判断，OkHttp 不替你重试 |
+| DNS resolution failure | Yes | `RouteSelector` moves on to the next address |
+| `ConnectException` (connection refused) | Yes | Treated as an unavailable route and recorded in `RouteDatabase` |
+| `SocketTimeoutException` before the request is sent | Yes | It is a connection-phase failure and safe to retry |
+| `SocketTimeoutException` after the request is sent | No | The request may have reached the server; retrying risks duplicate submission |
+| TLS certificate verification failure | No | Switching routes won't fix a certificate problem; `SSLHandshakeException` is thrown directly |
+| Response `408` / `503` | Yes, via follow-up | `followUpRequest` returns a new request with `Retry-After` |
+| Other `5xx` / `4xx` responses | No | Left to the application layer; OkHttp does not retry for you |
 
-`RouteSelector` 的选择顺序是：先按 `Dns` 返回顺序，再按 HTTP 代理、`ProxySelector`、`InetSocketAddress` 组合出候选 Route，最后过滤掉 `RouteDatabase` 里记录为失败的条目。注意过滤只影响**排序与跳过**，不是永久禁用，客户端重启后记录清空。
+`RouteSelector` picks routes in this order: first following the order returned by `Dns`, then combining the HTTP proxy, `ProxySelector`, and `InetSocketAddress` into candidate routes, and finally filtering out entries recorded as failed in `RouteDatabase`. Note that filtering only affects **ordering and skipping**, not a permanent ban; the record is cleared after the client restarts.
 
-重试还有一个隐含前提：请求体必须**可重放**。`RequestBody.isOneShot()` 返回 `false` 时才允许再次写入；用 `File` 或 `String` 构造的 body 天然可重放，而包装了一次性 `InputStream` 的自定义 body 如果没实现 `isOneShot()`，重试时可能写出空 body 或直接抛异常。
+Retrying also has an implicit prerequisite: the request body must be **replayable**. Writes are only allowed again when `RequestBody.isOneShot()` returns `false`; bodies built from a `File` or `String` are naturally replayable, while a custom body wrapping a one-shot `InputStream` that doesn't implement `isOneShot()` may write an empty body or throw on retry.
 
-至于"每次多 IP 尝试都要等满超时"，这是 `connectTimeout` 按路由计时的直接后果。示例：DNS 返回 3 个 IPv6 与 IPv4 地址，前两个黑洞，`connectTimeout` 设 10 秒，用户就要等 20 多秒才拿到响应。生产环境通常把 `connectTimeout` 压到 3-5 秒，再用 `callTimeout` 作为总闸。
+As for "every multi-IP attempt waits for the full timeout", that is a direct consequence of `connectTimeout` being timed per route. Example: DNS returns 3 IPv6 and IPv4 addresses, the first two are black holes, and `connectTimeout` is set to 10 seconds — the user has to wait more than 20 seconds before getting a response. Production setups usually squeeze `connectTimeout` down to 3-5 seconds and use `callTimeout` as the master limit.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["发起请求"] --> B["RouteSelector 生成候选路由"]
-    B --> C{"RouteDatabase 是否标记失败"}
-    C -->|已失败| D["跳过 取下一个路由"]
-    C -->|未失败| E["尝试建立连接 受 connectTimeout 约束"]
-    E --> F{"连接结果"}
-    F -->|成功| G["写请求 读响应"]
-    F -->|失败| H["记录路由失败"]
-    H --> I{"请求体是否可重放 且 还有路由"}
-    I -->|是| D
-    I -->|否| J["抛出 IOException 结束"]
-    G --> K{"响应是否需要 follow-up"}
-    K -->|408 或 503 或重定向| L["重建请求 次数加一"]
-    L --> M{"是否超过 20 次"}
-    M -->|否| B
-    M -->|是| N["抛 ProtocolException"]
-    K -->|普通响应| O["返回 Response 给业务层"]
+    A["Send request"] --> B["RouteSelector generates candidate routes"]
+    B --> C{"RouteDatabase marks it as failed"}
+    C -->|Failed| D["Skip and take the next route"]
+    C -->|Not failed| E["Try to connect, bounded by connectTimeout"]
+    E --> F{"Connection result"}
+    F -->|Success| G["Write request, read response"]
+    F -->|Failure| H["Record route failure"]
+    H --> I{"Body replayable and routes remain"}
+    I -->|Yes| D
+    I -->|No| J["Throw IOException and finish"]
+    G --> K{"Does response need follow-up"}
+    K -->|408 or 503 or redirect| L["Rebuild request, increment count"]
+    L --> M{"More than 20 times"}
+    M -->|No| B
+    M -->|Yes| N["Throw ProtocolException"]
+    K -->|Normal response| O["Return Response to application layer"]
     D --> E
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From the Problematic Version to the Correct Version
 
-反例：在拦截器里对 POST 无脑重试，既没有次数上限也不判断幂等性。
+Counter-example: blindly retrying POST inside an interceptor, with no attempt limit and no idempotency check.
 
 ```kotlin
-// 反例：任何异常都重试 3 次，包括已经到达服务端的下单请求
+// Counter-example: retry 3 times on any exception, including an order request that already reached the server
 class BlindRetryInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         var lastError: IOException? = null
         repeat(3) {
             try {
-                // 请求已经发出后重试，可能造成重复下单
+                // Retrying after the request has been sent may create duplicate orders
                 return chain.proceed(chain.request())
             } catch (e: IOException) {
-                lastError = e      // 旧响应没有关闭，也没有退避
+                lastError = e      // The previous response is not closed, and there is no backoff
             }
         }
         throw lastError!!
@@ -80,32 +80,32 @@ class BlindRetryInterceptor : Interceptor {
 }
 ```
 
-正例一：依赖内置连接重试，用 `callTimeout` 控制最坏耗时；对不可重放的场景显式关闭内置重试。
+Good example 1: rely on the built-in connection retry, use `callTimeout` to bound the worst-case latency, and explicitly disable built-in retries for scenarios that cannot be replayed.
 
 ```kotlin
-// 正例一：常规客户端保留默认的连接层重试，靠 callTimeout 限制总耗时
+// Good example 1: a regular client keeps the default connection-layer retry and uses callTimeout to cap total latency
 val client = OkHttpClient.Builder()
-    .connectTimeout(5, TimeUnit.SECONDS)     // 单个 IP 快速失败，尽快切换
-    .callTimeout(20, TimeUnit.SECONDS)       // 多 IP 尝试的总预算
-    .retryOnConnectionFailure(true)          // 默认值，写出来是为了表达意图
+    .connectTimeout(5, TimeUnit.SECONDS)     // Fail fast on a single IP and switch quickly
+    .callTimeout(20, TimeUnit.SECONDS)       // Total budget for multi-IP attempts
+    .retryOnConnectionFailure(true)          // Default value; written out to express intent
     .build()
 
-// 支付类客户端：关闭连接层重试，宁可失败也不冒重复扣款风险
+// Payment client: disable connection-layer retries; prefer failure over a double charge
 val paymentClient = client.newBuilder()
     .retryOnConnectionFailure(false)
     .build()
 ```
 
-正例二：只对幂等的 GET 做有上限的指数退避重试，并在重试前关闭旧响应。
+Good example 2: apply bounded exponential backoff retries only to idempotent GET requests, and close the previous response before retrying.
 
 ```kotlin
-// 正例二：应用拦截器里做业务重试，限定方法、次数与退避
+// Good example 2: application-level retries in an application interceptor, with method, count, and backoff limits
 class SafeRetryInterceptor(
     private val maxAttempts: Int = 3,
 ) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
-        // 只有 GET 与 HEAD 天然幂等，才允许重试
+        // Only GET and HEAD are naturally idempotent and allowed to retry
         val retryable = request.method == "GET" || request.method == "HEAD"
         var attempt = 0
         while (true) {
@@ -114,10 +114,10 @@ class SafeRetryInterceptor(
                 chain.proceed(request)
             } catch (e: IOException) {
                 if (!retryable || attempt >= maxAttempts) throw e
-                Thread.sleep(200L * attempt)   // 线性退避，避免瞬间打满
+                Thread.sleep(200L * attempt)   // Linear backoff to avoid hammering the server in an instant
                 continue
             }
-            // 5xx 且还有重试额度时才重试，重试前必须关闭旧响应
+            // Retry only on 5xx while attempts remain; the previous response must be closed before retrying
             if (retryable && response.code >= 500 && attempt < maxAttempts) {
                 response.close()
                 Thread.sleep(200L * attempt)
@@ -129,24 +129,24 @@ class SafeRetryInterceptor(
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| `retryOnConnectionFailure(false)` 能关掉所有重试 | 只关闭连接层重试；重定向、`401`、`408` 与 `503` 的 follow-up 依然生效 |
-| 重试总是安全的 | 请求已发出后断连时重试，非幂等 POST 可能重复下单、重复扣款 |
-| 重试次数可以配置 | OkHttp 不暴露次数，连接重试上限取决于路由数量，follow-up 上限是 20 次 |
-| 多个 IP 只计一次超时 | 每个 Route 独立计时，黑洞 IP 会让耗时成倍增长 |
-| 关闭重试能提升成功率 | 反而失去节点故障切换能力，正确做法是压低 `connectTimeout` 并用 `callTimeout` 兜底 |
-| 在拦截器里重试不会影响内置重试 | 两者会叠加，必须自己限制次数，并在重试前 `response.close()` |
+| `retryOnConnectionFailure(false)` turns off all retries | It only disables connection-layer retries; follow-ups for redirects, `401`, `408`, and `503` still apply |
+| Retrying is always safe | If you retry after the connection drops post-send, a non-idempotent POST may create duplicate orders or double charges |
+| The retry count is configurable | OkHttp does not expose a retry count; the connection retry limit depends on the number of routes, and the follow-up limit is 20 |
+| Multiple IPs count as only one timeout | Each route is timed independently; black-hole IPs multiply the latency |
+| Disabling retries improves the success rate | It actually loses failover across nodes; the right approach is a lower `connectTimeout` with `callTimeout` as a backstop |
+| Retrying in an interceptor doesn't affect built-in retries | The two stack; you must limit attempts yourself and call `response.close()` before retrying |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能区分"连接层重试"与"follow-up 重试"，并各举一个触发场景。
-- [ ] 能解释为什么请求发出后的 `SocketTimeoutException` 不再安全重试。
-- [ ] 知道多 IP 场景下总耗时如何估算，以及用哪个参数限制最坏情况。
-- [ ] 能写出只对幂等方法重试、带次数上限与退避、且先关闭旧响应的拦截器。
+- [ ] Be able to distinguish "connection-layer retries" from "follow-up retries" and give a trigger scenario for each.
+- [ ] Be able to explain why a `SocketTimeoutException` after the request is sent is no longer safe to retry.
+- [ ] Know how to estimate total latency in multi-IP scenarios and which parameter caps the worst case.
+- [ ] Be able to write an interceptor that retries only idempotent methods, has an attempt limit and backoff, and closes the previous response first.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

@@ -1,100 +1,100 @@
 ---
-title: "图片加载链路：Coil / Glide 底层复用 OkHttp 客户端与缓存"
+title: "Image Loading Pipeline: How Coil / Glide Reuse the OkHttp Client and Cache Under the Hood"
 sidebar_position: 36
-sidebar_label: "图片加载链路"
-description: "讲清 Coil 与 Glide 如何把网络请求交给 OkHttp，以及内存、磁盘、连接池三层缓存如何避免重复下载与双份存储。"
+sidebar_label: "Image Loading Pipeline"
+description: "Explains how Coil and Glide hand network requests to OkHttp, and how memory, disk, and connection-pool caches avoid duplicate downloads and double storage."
 ---
 
-# 图片加载链路
+# Image Loading Pipeline
 
-> 首页条目：**图片加载链路 —— Coil / Glide 底层复用 OkHttp 客户端与缓存**
+> Home entry: **Image Loading Pipeline — Coil / Glide reuse the OkHttp client and cache under the hood**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. Coil 与 Glide 默认都自带一个 OkHttpClient，如果不显式注入共享实例，App 里就会出现 3~4 套连接池、线程池和 DNS 缓存，图片与接口各自重新握手，首屏时间明显变长。
-2. 图片的内存缓存由 Coil 的 `MemoryCache` / Glide 的 `LruResourceCache` 负责，磁盘层却常常**重复**：OkHttp 的 `Cache` 与图片库自己的磁盘缓存会把同一个 JPEG 存两份，正确做法是只保留一层。
-3. 复用共享 client 时要注意：图片请求量大、并发高，必须给图片单独一份限流更严的 Dispatcher，或者在共享 client 上把 `maxRequestsPerHost` 调小，否则会把接口请求挤到队列里排队。
+1. Coil and Glide both ship with a default OkHttpClient; without explicitly injecting a shared instance, an app ends up with 3–4 sets of connection pools, thread pools, and DNS caches, with images and API calls each re-handshaking, which noticeably increases first-screen time.
+2. Image memory caching is handled by Coil's `MemoryCache` / Glide's `LruResourceCache`, but the disk layer is often **duplicated**: OkHttp's `Cache` and the image library's own disk cache store the same JPEG twice; the right approach is to keep only one layer.
+3. When reusing a shared client, note that image requests are high-volume and highly concurrent; you must either give images a separate, more strictly throttled Dispatcher, or lower `maxRequestsPerHost` on the shared client, otherwise API requests get squeezed into the queue.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 两个库的接入点
+### 2.1 Integration Points of the Two Libraries
 
-| 库 | 依赖 | 注入方式 |
+| Library | Dependency | Injection |
 | --- | --- | --- |
 | Coil 2.x | `io.coil-kt:coil` | `ImageLoader.Builder(context).okHttpClient(sharedClient)` |
 | Coil 3.x | `io.coil-kt.coil3:coil` + `coil-network-okhttp` | `components { add(OkHttpNetworkFetcherFactory(callFactory = { sharedClient })) }` |
-| Glide 4.x | `com.github.bumptech.glide:okhttp3-integration` | `AppGlideModule.registerComponents` 里 `registry.replace(GlideUrl, InputStream, OkHttpUrlLoader.Factory(client))` |
+| Glide 4.x | `com.github.bumptech.glide:okhttp3-integration` | In `AppGlideModule.registerComponents`, `registry.replace(GlideUrl, InputStream, OkHttpUrlLoader.Factory(client))` |
 
-Coil 内部把 `OkHttpNetworkFetcher` 的执行结果写进 `SourceResult`，再交给 `Decoder`；Glide 的 `OkHttpUrlLoader` 则把 `ResponseBody.byteStream()` 包成 `InputStream` 返回给引擎。两者最终都依赖 OkHttp 的 `Response`，因此**关闭 body 的责任在图片库内部**，这也是自定义拦截器不能随意替换 body 的原因。
+Internally, Coil writes the result of `OkHttpNetworkFetcher` into a `SourceResult` and then hands it to a `Decoder`; Glide's `OkHttpUrlLoader` wraps `ResponseBody.byteStream()` into an `InputStream` and returns it to the engine. Both ultimately depend on OkHttp's `Response`, so **the responsibility for closing the body lies inside the image library**, which is also why custom interceptors must not arbitrarily replace the body.
 
-### 2.2 三层缓存与"谁该被关掉"
+### 2.2 The Three Cache Layers and "Which One Should Be Turned Off"
 
-| 层 | 归属 | 命中成本 | 典型默认值 |
+| Layer | Owner | Hit cost | Typical default |
 | --- | --- | --- | --- |
-| 内存位图缓存 | Coil `MemoryCache` / Glide `LruResourceCache` | 微秒级 | 按可用内存百分比计算 |
-| 磁盘原图缓存 | Coil `DiskCache` / Glide `DiskCache` | 毫秒级 | 100~250 MB |
-| HTTP 缓存 | OkHttp `Cache` | 毫秒级 | 需自己显式设置大小 |
+| Memory bitmap cache | Coil `MemoryCache` / Glide `LruResourceCache` | Microseconds | Computed as a percentage of available memory |
+| Disk original-image cache | Coil `DiskCache` / Glide `DiskCache` | Milliseconds | 100–250 MB |
+| HTTP cache | OkHttp `Cache` | Milliseconds | You must set its size explicitly |
 
-Coil 2 默认 `respectCacheHeaders = true`，即会尊重 `Cache-Control`。若同时开启 OkHttp `Cache`，同一张图会先命中图片库磁盘缓存，OkHttp 缓存几乎永不命中，白占磁盘。反过来，只留 OkHttp 缓存时，图片库的磁盘解码缓存被关闭，二次解码成本上升——推荐保留图片库磁盘缓存、**不**给图片 client 配 OkHttp `Cache`，或显式 `diskCache(null)` 之一，二者选一。
+Coil 2 defaults to `respectCacheHeaders = true`, meaning it honors `Cache-Control`. If you also enable OkHttp `Cache`, the same image hits the image library's disk cache first, the OkHttp cache almost never hits, and it wastes disk space for nothing. Conversely, if you keep only the OkHttp cache, the image library's disk decode cache is disabled and re-decoding costs more — the recommendation is to keep the image library's disk cache and **not** configure OkHttp `Cache` for the image client, or explicitly use `diskCache(null)`; pick one of the two.
 
-### 2.3 并发与队列
+### 2.3 Concurrency and Queues
 
-图片列表页一次可能发起 30 个请求，全部落在同域（CDN 也可能只有 1~2 个 host）。`maxRequestsPerHost = 5` 的默认值意味着绝大多数图片在 `readyAsyncCalls` 里排队。Coil 自身有 `CoroutineDispatcher` 与请求去重（同一个 URL 的并发请求会合并），Glide 也有 `RequestManager` 级别去重，但**跨库之间不会去重**，因此"头像先用 Coil 加载、详情页用 Glide 加载"是典型的重复下载来源。
+An image list page may fire 30 requests at once, all to the same host (even a CDN may only have 1–2 hosts). The default `maxRequestsPerHost = 5` means the vast majority of images queue up in `readyAsyncCalls`. Coil itself has a `CoroutineDispatcher` and request deduplication (concurrent requests for the same URL are merged), and Glide also has `RequestManager`-level deduplication, but **there is no deduplication across libraries**, so "avatars loaded with Coil, detail pages loaded with Glide" is a classic source of duplicate downloads.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["业务发起图片请求"] --> B{"内存缓存是否命中"}
-    B -- "是" --> C["直接返回 Bitmap"]
-    B -- "否" --> D{"图片库磁盘缓存是否命中"}
-    D -- "是" --> E["读取文件并解码"]
-    D -- "否" --> F["OkHttpNetworkFetcher 或 OkHttpUrlLoader 发起请求"]
-    F --> G{"OkHttp Cache 是否命中"}
-    G -- "是" --> H["返回缓存响应 不再走网络"]
-    G -- "否" --> I["连接池复用或新建 RealConnection"]
-    I --> J["下载图片字节流"]
-    H --> K["解码为 Bitmap"]
+    A["App starts an image request"] --> B{"Memory cache hit"}
+    B -- "Yes" --> C["Return Bitmap directly"]
+    B -- "No" --> D{"Image library disk cache hit"}
+    D -- "Yes" --> E["Read file and decode"]
+    D -- "No" --> F["OkHttpNetworkFetcher or OkHttpUrlLoader issues the request"]
+    F --> G{"OkHttp Cache hit"}
+    G -- "Yes" --> H["Return cached response without hitting the network"]
+    G -- "No" --> I["Reuse pooled connection or create a new RealConnection"]
+    I --> J["Download image byte stream"]
+    H --> K["Decode to Bitmap"]
     J --> K
-    K --> L["写入图片库磁盘缓存"]
-    L --> M["放入内存缓存并回调 UI"]
+    K --> L["Write to image library disk cache"]
+    L --> M["Put into memory cache and notify UI"]
     E --> M
     C --> M
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-下面这种写法让图片库使用默认 client、接口使用另一个 client，两套连接池互不共享，且磁盘缓存存了两份。
+The style below makes the image library use a default client and the API use a different client, so the two connection pools are not shared and the disk cache stores two copies.
 
 ```kotlin
-// 反例：图片库走默认 OkHttpClient，接口走自定义 client
+// Anti-pattern: image library uses the default OkHttpClient, API uses a custom client
 val apiClient = OkHttpClient.Builder()
     .cache(Cache(File(context.cacheDir, "http"), 50L * 1024 * 1024))
     .build()
 
 val imageLoader = ImageLoader.Builder(context)
-    .build()          // 内部自己 new 一个 OkHttpClient，连接池与缓存全部独立
+    .build()          // Internally creates its own OkHttpClient with independent connection pool and cache
 
-val glide = Glide.with(context).load(url)   // 又是第三个 client
+val glide = Glide.with(context).load(url)   // Yet another, third client
 ```
 
-正确写法一：Coil 注入共享 client，并显式关闭重复的磁盘层。
+Correct approach 1: inject the shared client into Coil and explicitly disable the duplicate disk layer.
 
 ```kotlin
-// 正例：共享连接池，图片库负责磁盘缓存，OkHttp 不再配 Cache
+// Good: share the connection pool, let the image library own the disk cache, and give OkHttp no Cache
 val sharedClient = OkHttpClient.Builder()
     .dispatcher(
         Dispatcher().apply {
-            maxRequests = 16          // 图片并发更激进，但要有上限
+            maxRequests = 16          // Image concurrency can be more aggressive, but must be bounded
             maxRequestsPerHost = 6
         }
     )
-    // 不设置 .cache()，避免与 Coil 的 DiskCache 双写同一张图
+    // Do not set .cache(), to avoid double-writing the same image alongside Coil's DiskCache
     .build()
 
 val imageLoader = ImageLoader.Builder(context)
-    .okHttpClient(sharedClient)                            // Coil 2.x 写法
-    .respectCacheHeaders(true)                              // 尊重服务端 Cache-Control
+    .okHttpClient(sharedClient)                            // Coil 2.x style
+    .respectCacheHeaders(true)                              // Honor server Cache-Control
     .diskCache {
         DiskCache.Builder()
             .directory(context.cacheDir.resolve("image_cache"))
@@ -103,54 +103,54 @@ val imageLoader = ImageLoader.Builder(context)
     }
     .build()
 
-// 若使用 Coil 3.x，则改为在组件里注册 fetcher：
+// With Coil 3.x, register the fetcher in components instead:
 // ImageLoader.Builder(context)
 //     .components { add(OkHttpNetworkFetcherFactory(callFactory = { sharedClient })) }
 //     .build()
 ```
 
-正确写法二：Glide 通过 `AppGlideModule` 替换网络栈，并关掉重复的 OkHttp 缓存。
+Correct approach 2: replace the network stack in Glide via `AppGlideModule`, and turn off the duplicate OkHttp cache.
 
 ```kotlin
-// 正例：Glide 全局复用同一个 OkHttpClient
+// Good: Glide reuses the same OkHttpClient globally
 @GlideModule
 class OkHttpGlideModule : AppGlideModule() {
     override fun registerComponents(context: Context, glide: Glide, registry: Registry) {
-        // 替换默认的 HttpUrlConnection 加载器
+        // Replace the default HttpUrlConnection loader
         registry.replace(
             GlideUrl::class.java,
             InputStream::class.java,
-            OkHttpUrlLoader.Factory(sharedClient)      // 与接口共用连接池
+            OkHttpUrlLoader.Factory(sharedClient)      // Share the connection pool with API calls
         )
     }
 
     override fun isManifestParsingEnabled(): Boolean = false
 }
 
-// 加载时按需关闭 Glide 自己的磁盘缓存，让唯一磁盘层归属 OkHttp 缓存
+// Disable Glide's own disk cache at load time as needed, leaving the sole disk layer to the OkHttp cache
 Glide.with(context)
     .load(url)
-    .diskCacheStrategy(DiskCacheStrategy.NONE)   // 只用 OkHttp 的 HTTP 缓存
+    .diskCacheStrategy(DiskCacheStrategy.NONE)   // Use only OkHttp's HTTP cache
     .into(imageView)
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| 让图片库和接口各用一个 OkHttpClient | 两套连接池与线程池，TLS 握手与 DNS 全部重来，首屏耗时和内存都会变差 |
-| OkHttp `Cache` 与图片库磁盘缓存同时开启 | 同一张 JPEG 存两份，缓存大小翻倍且命中率互相稀释 |
-| 共享 client 后不给图片单独限流 | 30 张图会占满 `maxRequests`，接口请求被迫在 `readyAsyncCalls` 排队 |
-| 在共享 client 上装 body 替换型拦截器 | 图片库依赖原始字节流，替换 body 会导致解码失败或 OOM |
-| 认为 Coil 与 Glide 的请求会互相去重 | 去重只在各自库内部生效，跨库加载同一 URL 会真实发起两次下载 |
+| Giving the image library and the API one OkHttpClient each | Two sets of connection pools and thread pools, with TLS handshakes and DNS all redone; first-screen time and memory both get worse |
+| Enabling OkHttp `Cache` and the image library disk cache at the same time | The same JPEG is stored twice, doubling cache size and diluting each other's hit rate |
+| Sharing the client without separate throttling for images | 30 images will fill `maxRequests`, forcing API requests to queue in `readyAsyncCalls` |
+| Installing body-replacing interceptors on the shared client | The image library depends on the raw byte stream; replacing the body causes decode failures or OOM |
+| Assuming Coil and Glide deduplicate requests across each other | Deduplication only works within each library; loading the same URL across libraries really does download it twice |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能写出 Coil 2.x / 3.x 与 Glide 注入共享 `OkHttpClient` 的代码。
-- [ ] 能说清内存缓存、图片库磁盘缓存、OkHttp HTTP 缓存三层的关系与取舍。
-- [ ] 知道为什么不建议同时开启 OkHttp `Cache` 与图片库磁盘缓存。
-- [ ] 能解释共享 client 后为什么需要单独考虑图片的并发上限。
+- [ ] Can write the code to inject a shared `OkHttpClient` into Coil 2.x / 3.x and Glide.
+- [ ] Can explain the relationship and trade-offs among the memory cache, the image library disk cache, and the OkHttp HTTP cache.
+- [ ] Knows why enabling OkHttp `Cache` alongside the image library disk cache is not recommended.
+- [ ] Can explain why image concurrency limits need separate consideration after sharing the client.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

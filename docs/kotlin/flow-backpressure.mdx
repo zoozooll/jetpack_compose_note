@@ -1,170 +1,170 @@
 ---
-title: "Flow 背压与缓冲：buffer、conflate、collectLatest 的语义差异"
+title: "Flow Backpressure & Buffering: Semantic Differences Between buffer, conflate, and collectLatest"
 sidebar_position: 34
-sidebar_label: "Flow 背压与缓冲"
-description: "从生产者与消费者串行执行这一前提出发，讲清 buffer、conflate、collectLatest、onBufferOverflow 各自丢不丢数据、丢哪一条、会不会阻塞上游。"
+sidebar_label: "Flow Backpressure & Buffering"
+description: "Starting from the premise that producer and consumer run serially, explains whether buffer, conflate, collectLatest, and onBufferOverflow drop data, which item they drop, and whether they block the upstream."
 ---
 
-# Flow 背压与缓冲
+# Flow Backpressure & Buffering
 
-> 首页条目：**Flow 背压与缓冲 —— buffer / conflate / collectLatest 的语义差异**
+> Home entry: **Flow Backpressure & Buffering — semantic differences between buffer / conflate / collectLatest**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. 默认情况下 Flow 的生产与消费在**同一个协程里串行**执行，消费慢就会直接拖慢上游 `emit`，这是一种"天然背压"，不会丢数据但吞吐极低。
-2. `buffer(n)` 在中间插一个 `Channel`，让上下游并发执行；`Channel.BUFFERED` 的默认容量是 **64**（`DEFAULT_BUFFER_SIZE`），缓冲满时上游挂起。
-3. `conflate()` 等价于容量为 1 且 `onBufferOverflow = DROP_OLDEST` 的缓冲，**只保留最新值**；`collectLatest` 则是取消上一次的处理块——前者丢的是"未处理的值"，后者丢的是"未完成的处理"。
+1. By default, Flow production and consumption run **serially in the same coroutine**; slow consumption directly slows down upstream `emit`, which is a kind of "natural backpressure" — no data is lost, but throughput is very low.
+2. `buffer(n)` inserts a `Channel` in the middle so upstream and downstream run concurrently; `Channel.BUFFERED` has a default capacity of **64** (`DEFAULT_BUFFER_SIZE`), and upstream suspends when the buffer is full.
+3. `conflate()` is equivalent to a buffer with capacity 1 and `onBufferOverflow = DROP_OLDEST`, **keeping only the latest value**; `collectLatest` instead cancels the previous processing block — the former drops "unprocessed values", the latter drops "unfinished processing".
 
-## 二、原理拆解
+## 2. How It Works
 
-### 1. 为什么默认会互相拖累
+### 1. Why the Default Drags Each Other Down
 
-`flow { emit(x) }` 中 `emit` 的实现是 `collector.emit(value)`，它是**挂起函数**且直接调用下游的 lambda。所以整条链是一条同步调用栈：
+In `flow { emit(x) }`, `emit` is implemented as `collector.emit(value)`; it is a **suspending function** that directly invokes the downstream lambda. So the whole chain is one synchronous call stack:
 
 ```
-flow 构建器 → map → filter → collect 的 lambda
+flow builder → map → filter → collect's lambda
 ```
 
-这条栈上没有并发点，消费耗时 100ms，上游每 emit 一个就要等 100ms。这就是"没有 buffer 的 Flow"。
+There is no concurrency point on this stack; if consumption takes 100ms, upstream waits 100ms for every `emit`. This is "Flow without a buffer".
 
-### 2. buffer 做了什么
+### 2. What buffer Does
 
-`buffer(capacity, onBufferOverflow)` 返回 `ChannelFlowOperator`，它在内部用 `produceIn` 把上游跑在一个独立协程里，再通过 `Channel` 把元素交给下游。于是上下游跑在不同协程，形成并发。`flowOn` 实际上是 `buffer + 切换调度器` 的语法糖，所以**写了 `flowOn` 就已经有了一层默认容量 64 的缓冲**——这是很多人没意识到的隐式行为。
+`buffer(capacity, onBufferOverflow)` returns a `ChannelFlowOperator`, which internally uses `produceIn` to run the upstream in a separate coroutine and hands elements to downstream through a `Channel`. Upstream and downstream then run in different coroutines, creating concurrency. `flowOn` is actually syntactic sugar for `buffer + switching dispatcher`, so **writing `flowOn` already introduces a layer of buffering with default capacity 64** — an implicit behavior many people are unaware of.
 
-### 3. 四种策略的精确语义
+### 3. Exact Semantics of the Four Strategies
 
-| 策略 | 是否丢数据 | 丢哪一条 | 是否阻塞上游 | 典型场景 |
+| Strategy | Drops data? | Which item is dropped | Blocks upstream? | Typical scenario |
 | --- | --- | --- | --- | --- |
-| 默认（无 buffer） | 不丢 | 不适用 | 是，完全同步 | 必须逐条处理的顺序任务 |
-| `buffer(64)` | 缓冲满时阻塞，不丢 | 不丢 | 缓冲满就挂起 | 短时突发流量，要求不丢 |
-| `buffer(n, DROP_OLDEST)` | 丢 | 最旧的未消费值 | 不阻塞 | 实时性优先，如传感器数据 |
-| `buffer(n, DROP_LATEST)` | 丢 | 最新到达的那条 | 不阻塞 | 需要保留开头一批 |
-| `conflate()` | 丢 | 中间所有未消费值，只留最新 | 不阻塞 | UI 状态刷新 |
-| `collectLatest` | 处理被取消，值不丢 | 上一次未完成的处理 | 上游不阻塞 | 渲染结果只保留最后一次 |
+| Default (no buffer) | No | Not applicable | Yes, fully synchronous | Sequential tasks that must process every item |
+| `buffer(64)` | Blocks when full, no drops | None | Suspends when buffer is full | Short bursts, no data loss allowed |
+| `buffer(n, DROP_OLDEST)` | Yes | The oldest unconsumed value | No | Real-time first, such as sensor data |
+| `buffer(n, DROP_LATEST)` | Yes | The most recently arrived item | No | Need to keep the initial batch |
+| `conflate()` | Yes | All intermediate unconsumed values, keeping only the latest | No | UI state refresh |
+| `collectLatest` | Processing is cancelled, values are not dropped | The previous unfinished processing | Upstream not blocked | Render result keeps only the latest |
 
-`onBufferOverflow` 与 `conflate` 有一个硬性限制：**`DROP_LATEST` / `DROP_OLDEST` 要求容量大于 0，或者处于 conflate 模式**，否则会抛 `IllegalArgumentException: Attempt to use a non-suspending buffer with a suspending...` 之类的参数校验错误。
+`onBufferOverflow` and `conflate` have a hard constraint: **`DROP_LATEST` / `DROP_OLDEST` require capacity greater than 0, or conflate mode**, otherwise parameter validation fails with errors like `IllegalArgumentException: Attempt to use a non-suspending buffer with a suspending...`.
 
-### 4. `collectLatest` 取消的到底是哪一段
+### 4. Which Part Does collectLatest Cancel Exactly
 
-`collectLatest` 为每个元素启动一个子协程执行 lambda，新元素到达时对旧子协程 `cancel`。因此：
+`collectLatest` starts a child coroutine for each element to run the lambda, and cancels the old child coroutine when a new element arrives. Therefore:
 
-- 上游不受影响，继续按自己的节奏 `emit`；
-- 被取消的 lambda 里如果有 `try/finally`，`finally` 会执行（可用于关流、释放）；
-- lambda 里如果是不可取消的阻塞调用（如 `Thread.sleep`、不响应中断的 IO），取消不会立即生效，旧的处理仍会跑完——这是 `collectLatest` 失效的最常见原因。
+- Upstream is unaffected and keeps calling `emit` at its own pace;
+- If the cancelled lambda has `try/finally`, `finally` executes (usable for closing streams or releasing resources);
+- If the lambda contains a non-cancellable blocking call (such as `Thread.sleep` or IO that ignores interrupts), cancellation does not take effect immediately and the old processing still runs to completion — this is the most common reason `collectLatest` appears to fail.
 
-## 三、执行流程图
+## 3. Execution Flowchart
 
 ```mermaid
 flowchart TD
-    A["上游 flow 每 10ms emit 一个元素"] --> B{"下游处理耗时 100ms，如何选择"}
-    B -- "不加任何操作符" --> C["emit 挂起等待处理完成"]
-    C --> D["吞吐量等于处理速度，可能堆积在更上游"]
-    B -- "buffer 64" --> E["写入容量 64 的通道"]
-    E --> F{"通道满了吗"}
-    F -- "未满" --> G["上游继续 emit，与消费并发"]
-    F -- "已满" --> H["上游挂起直到有空位"]
-    B -- "conflate" --> I["只保留最新值，旧的被覆盖"]
-    I --> J["上游永不阻塞，但中间值丢失"]
-    B -- "collectLatest" --> K["新值到达即取消上一次处理块"]
-    K --> L["取消会传播到该 lambda 内的挂起点"]
-    G --> M["下游按自己的速度消费"]
+    A["Upstream flow emits an element every 10ms"] --> B{"Downstream processing takes 100ms, which option to choose"}
+    B -- "No operator at all" --> C["emit suspends waiting for processing to finish"]
+    C --> D["Throughput equals processing speed; may pile up further upstream"]
+    B -- "buffer 64" --> E["Write into a channel of capacity 64"]
+    E --> F{"Is the channel full"}
+    F -- "Not full" --> G["Upstream keeps emitting, concurrent with consumption"]
+    F -- "Full" --> H["Upstream suspends until a slot is free"]
+    B -- "conflate" --> I["Keep only the latest value; older ones are overwritten"]
+    I --> J["Upstream never blocks, but intermediate values are lost"]
+    B -- "collectLatest" --> K["New value arrives and cancels the previous processing block"]
+    K --> L["Cancellation propagates to suspension points inside that lambda"]
+    G --> M["Downstream consumes at its own speed"]
     H --> M
     J --> M
     L --> M
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-### 反例：高频事件 + 慢处理，整条链被拖慢
+### Counterexample: High-Frequency Events + Slow Processing Drags the Whole Chain Down
 
 ```kotlin
-// 反例：每 10ms 产生一个事件，处理要 100ms
-// 没有缓冲，emit 会一直等下游，实际上变成"每 100ms 处理一个、事件队列无限堆积"
+// Counterexample: one event every 10ms, processing takes 100ms
+// With no buffer, emit keeps waiting for downstream, effectively becoming "process one every 100ms, with an endlessly growing event queue"
 fun observeTouch(events: Flow<Touch>): Flow<Result> = events
     .map { touch ->
-        val r = heavyCompute(touch) // 100ms 的 CPU 计算
+        val r = heavyCompute(touch) // 100ms of CPU computation
         r
     }
 ```
 
-更糟的是把这类处理放在主线程收集：`collect` 在 `Dispatchers.Main` 上执行，直接造成掉帧。
+Worse still is collecting such processing on the main thread: `collect` runs on `Dispatchers.Main`, directly causing dropped frames.
 
-### 正例 1：buffer 让上下游并发
+### Good Example 1: buffer Lets Upstream and Downstream Run Concurrently
 
 ```kotlin
 fun observeTouch(events: Flow<Touch>): Flow<Result> = events
-    .buffer(capacity = 64)              // 上下游跑在不同协程，最多积压 64 条
+    .buffer(capacity = 64)              // Upstream and downstream run in different coroutines, at most 64 items pending
     .map { heavyCompute(it) }
-    .flowOn(Dispatchers.Default)        // 注意：flowOn 本身也隐含一层缓冲
+    .flowOn(Dispatchers.Default)        // Note: flowOn itself also implies a layer of buffering
 ```
 
-### 正例 2：UI 刷新用 conflate，只渲染最新
+### Good Example 2: Use conflate for UI Refresh, Rendering Only the Latest
 
 ```kotlin
-// 进度类数据只需要最新值，中间过程没有意义
+// Progress-like data only needs the latest value; intermediate steps are meaningless
 viewModelScope.launch(Dispatchers.Main) {
     downloadProgress
-        .conflate()                     // 等价 buffer(1, DROP_OLDEST)
+        .conflate()                     // Equivalent to buffer(1, DROP_OLDEST)
         .collect { progress -> renderProgress(progress) }
 }
 ```
 
-### 正例 3：collectLatest 保证渲染只跟最新状态
+### Good Example 3: collectLatest Keeps Rendering in Sync with the Latest State
 
 ```kotlin
-// 每个新状态到达时取消上一轮渲染，避免慢渲染覆盖新结果
+// Cancel the previous render round whenever a new state arrives, so slow renders do not overwrite newer results
 viewModelScope.launch {
     stateFlow
         .map { it.filter }
         .collectLatest { filter ->
             try {
-                val items = repo.query(filter)   // 可取消的挂起调用
+                val items = repo.query(filter)   // Cancellable suspending call
                 render(items)
             } finally {
-                // 被取消时也会执行，用于清理临时资源
+                // Also executes when cancelled, used to clean up temporary resources
                 releaseTempBuffer()
             }
         }
 }
 ```
 
-### 正例 4：丢弃策略用显式的 onBufferOverflow
+### Good Example 4: Use Explicit onBufferOverflow for Dropping Strategies
 
 ```kotlin
-// 明确表达"旧的可以丢"，并给出容量
+// Explicitly expresses "old values may be dropped" and specifies the capacity
 sensorFlow
     .buffer(capacity = 32, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     .collect { sample -> chart.append(sample) }
 ```
 
-### 正例 5：cpu 密集任务交给 Default 并控制并发
+### Good Example 5: Hand CPU-Intensive Tasks to Default and Control Concurrency
 
 ```kotlin
-// 逐条处理但限制并发数是另一个维度的问题：用 flatMapMerge 的并发参数
+// Processing items one by one while limiting concurrency is a different concern: use flatMapMerge's concurrency parameter
 fun processAll(files: Flow<File>): Flow<Result> = files
     .flatMapMerge(concurrency = 4) { file ->
         flow { emit(parse(file)) }.flowOn(Dispatchers.Default)
     }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| 加了 `flowOn` 只是换线程，不影响背压 | `flowOn` 内部就是 `buffer`，会引入默认 64 容量的缓冲，上游不再被下游同步阻塞 |
-| `conflate` 只是"合并相同值" | 它丢弃的是消费不过来的**所有**中间值，与值是否相同无关；去重是 `distinctUntilChanged` |
-| `collectLatest` 能中断耗时计算 | 只在挂起点响应取消；纯 CPU 循环或不可中断的阻塞 IO 仍会跑完 |
-| `buffer(0)` 表示不缓冲 | 容量 0 是 `RENDEZVOUS`，即必须上下游同时就绪，通常不是想要的效果 |
-| `onBufferOverflow = DROP_LATEST` 可以直接加 | 容量为 0 且非 conflate 时参数非法，必须配合正容量使用 |
-| 处理慢就应该无脑加 `buffer` | 缓冲只是把压力转移到内存；长期生产快于消费，最终仍会堆积或丢数据 |
+| Adding `flowOn` only switches threads and does not affect backpressure | `flowOn` is internally `buffer`, introducing a buffer of default capacity 64; upstream is no longer synchronously blocked by downstream |
+| `conflate` just "merges identical values" | It drops **all** intermediate values that cannot be consumed in time, regardless of whether values are equal; deduplication is `distinctUntilChanged` |
+| `collectLatest` can interrupt expensive computation | It only responds to cancellation at suspension points; pure CPU loops or uninterruptible blocking IO still run to completion |
+| `buffer(0)` means no buffering | Capacity 0 is `RENDEZVOUS`, meaning upstream and downstream must be ready at the same time, which is usually not the desired effect |
+| `onBufferOverflow = DROP_LATEST` can be added freely | With capacity 0 and no conflate, the parameters are invalid; it must be used with a positive capacity |
+| Slow processing means you should always add `buffer` | Buffering only shifts pressure into memory; if production stays faster than consumption for long, it still piles up or drops data eventually |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能解释"Flow 默认的背压"是怎么产生的，以及为什么它不丢数据但吞吐低。
-- [ ] 能说出 `buffer`、`conflate`、`collectLatest` 三者分别丢什么、不丢什么。
-- [ ] 能解释 `flowOn` 为什么隐含一层缓冲，以及它的默认容量是多少。
-- [ ] 能举出一个 `collectLatest` 失效的真实例子，并给出修复思路。
+- [ ] Can explain how "Flow's default backpressure" arises, and why it loses no data but has low throughput.
+- [ ] Can state what `buffer`, `conflate`, and `collectLatest` each drop and do not drop.
+- [ ] Can explain why `flowOn` implies a layer of buffering, and what its default capacity is.
+- [ ] Can give a real example where `collectLatest` appears to fail, and suggest a fix.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

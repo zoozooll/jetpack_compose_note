@@ -1,35 +1,35 @@
 ---
-title: "LazyColumn 与 LazyRow：按需组合的列表模型"
+title: "LazyColumn and LazyRow: The On-Demand Composition List Model"
 sidebar_position: 18
 sidebar_label: "LazyColumn / LazyRow"
-description: "从惰性组合模型出发讲清 items、key、contentType 的作用，以及滚动位置为什么能自动恢复、什么时候会丢。"
+description: "Starts from the lazy composition model to explain items, key, and contentType, and why scroll position can be restored automatically and when it gets lost."
 ---
 
 # LazyColumn / LazyRow
 
-> 首页条目：**LazyColumn / LazyRow —— items、key、contentType、rememberLazyListState、滚动位置恢复**
+> Overview entry: **LazyColumn / LazyRow — items, key, contentType, rememberLazyListState, scroll position restoration**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. `LazyColumn` 只**组合、测量、绘制当前可见的 item**，屏幕外的 item 根本不存在于组合树中。因此它的内存与首屏耗时与"可见数量"相关，而不是与"数据总量"相关。
-2. `key` 决定 item 的**身份**：给了稳定且唯一的 key，`remember` 状态、动画、焦点、滚动位置都会跟着数据走；不给 key 时身份按索引推断，在列表头部插入或删除会造成状态错位。
-3. `contentType` 告诉框架"哪些 item 可以互相复用"，多类型列表里让类型相同的 item 共享回收池，避免每次滚动都重建组合结构。
+1. `LazyColumn` only **composes, measures, and draws currently visible items**; off-screen items don't exist in the composition tree at all. So its memory use and first-frame cost depend on "the visible count", not "the total data size".
+2. `key` determines an item's **identity**: with a stable, unique key, `remember` state, animations, focus, and scroll position all follow the data; without a key, identity is inferred from the index, so inserting or deleting at the head of the list misaligns state.
+3. `contentType` tells the framework "which items can be recycled into each other". In multi-type lists, items of the same type share a recycling pool, avoiding rebuilding the composition structure on every scroll.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 与 `Column` + `verticalScroll` 的本质差别
+### The fundamental difference from `Column` + `verticalScroll`
 
-| 维度 | `Column` + `verticalScroll` | `LazyColumn` |
+| Dimension | `Column` + `verticalScroll` | `LazyColumn` |
 | --- | --- | --- |
-| 组合行为 | 所有子项一次性全部组合 | 只组合可见区间（外加少量预取） |
-| 测量行为 | 全部子项都测量，才能算出可滚动高度 | 只测量可见项，滚动时增量测量 |
-| 状态管理 | `remember` 在滚动中不会回收 | 滚出屏幕的 item 状态会被销毁 |
-| 适用规模 | 十几到几十个固定子项 | 成百上千、数据驱动 |
-| 分隔线 | 自己写 `Divider` | 用 `item { Divider() }` 或 `horizontalArrangement = Arrangement.spacedBy()` |
+| Composition behavior | All children composed at once | Only the visible range (plus a little prefetch) is composed |
+| Measurement behavior | All children measured to compute scrollable height | Only visible items measured, incrementally on scroll |
+| State management | `remember` is never discarded during scrolling | State of items scrolled off screen is destroyed |
+| Scale | A dozen to a few dozen fixed children | Hundreds or thousands, data-driven |
+| Dividers | Write your own `Divider` | Use `item { Divider() }` or `horizontalArrangement = Arrangement.spacedBy()` |
 
-一次性组合全部子项是致命点：`Column` 里有 500 个 item 就是 500 个组合节点，全部参与测量。`LazyColumn` 把这件事变成"按视口 + 预取缓冲区分批处理"。
+Composing all children at once is the fatal flaw: 500 items in a `Column` means 500 composition nodes, all involved in measurement. `LazyColumn` turns this into "batching by viewport + prefetch buffer".
 
-### DSL 结构
+### DSL structure
 
 ```kotlin
 LazyColumn(
@@ -43,55 +43,55 @@ LazyColumn(
 )
 ```
 
-`LazyListScope` 提供四种入口：
+`LazyListScope` provides four entry points:
 
-| 入口 | 用途 | 是否自动带 key |
+| Entry point | Purpose | Automatic key? |
 | --- | --- | --- |
-| `item(key, contentType, content)` | 单个特殊项（头部、空态、加载更多） | 需手动给 key |
-| `items(count) { index -> }` | 纯数量驱动 | 索引即身份 |
-| `items(list, key, contentType) { item -> }` | 最常见的列表 | 建议显式给 `key` |
-| `itemsIndexed(list) { index, item -> }` | 需要索引参与渲染 | 建议显式给 `key` |
+| `item(key, contentType, content)` | A single special item (header, empty state, load more) | Key must be supplied manually |
+| `items(count) { index -> }` | Purely count-driven | Index is the identity |
+| `items(list, key, contentType) { item -> }` | The most common list | Explicit `key` recommended |
+| `itemsIndexed(list) { index, item -> }` | When the index participates in rendering | Explicit `key` recommended |
 
-### 滚动位置为什么能"自动恢复"
+### Why scroll position "restores automatically"
 
-`rememberLazyListState()` 内部用 `rememberSaveable` 保存 `firstVisibleItemIndex` 与 `firstVisibleItemScrollOffset`，所以：
+`rememberLazyListState()` internally uses `rememberSaveable` to save `firstVisibleItemIndex` and `firstVisibleItemScrollOffset`, so:
 
-| 场景 | 位置是否保留 | 原因 |
+| Scenario | Position preserved? | Reason |
 | --- | --- | --- |
-| 屏幕旋转 / 进程内配置变化 | 保留 | `rememberSaveable` 走 `SavedStateRegistry` |
-| 同一组合内切换 Tab 又切回（用 `rememberSaveableStateHolder`） | 保留 | 状态被 holder 保存 |
-| 导航跳走再返回，`NavHost` 重建 destination | 通常保留 | Navigation 会保存 back stack entry 的状态 |
-| 列表数据被清空后重新加载 | 丢失 | 位置索引超出新数据范围会被夹到 0 |
-| 用 `remember { LazyListState() }` 手写 | 旋转后丢失 | 没走 `rememberSaveable` |
+| Screen rotation / in-process configuration change | Preserved | `rememberSaveable` goes through `SavedStateRegistry` |
+| Switching tabs and back within the same composition (using `rememberSaveableStateHolder`) | Preserved | State kept by the holder |
+| Navigating away and back, with `NavHost` recreating the destination | Usually preserved | Navigation saves the back stack entry state |
+| List data cleared and reloaded | Lost | The index is out of range for the new data and gets clamped to 0 |
+| Hand-written with `remember { LazyListState() }` | Lost after rotation | Doesn't go through `rememberSaveable` |
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["LazyColumn 拿到数据与 LazyListState"] --> B["计算可见区间<br/>firstVisibleItemIndex 到视口底部"]
-    B --> C["对区间内每个索引求 content"]
-    C --> D["按 key 查找可复用的组合槽位"]
-    D --> E{"key 是否命中已有槽位"}
-    E -- "命中" --> F["复用旧槽位的 remember 状态<br/>只更新参数"]
-    E -- "未命中" --> G["按 contentType 从回收池取节点<br/>没有则新建组合"]
-    F --> H["测量可见项并摆放"]
+    A["LazyColumn gets data and LazyListState"] --> B["Compute the visible range<br/>firstVisibleItemIndex to the bottom of the viewport"]
+    B --> C["Evaluate content for each index in the range"]
+    C --> D["Look up a reusable composition slot by key"]
+    D --> E{"Does the key hit an existing slot"}
+    E -- "Hit" --> F["Reuse the old slot's remember state<br/>only update parameters"]
+    E -- "Miss" --> G["Take a node from the pool by contentType<br/>create a new composition if none"]
+    F --> H["Measure and place visible items"]
     G --> H
-    H --> I["滚动时索引变化"]
-    I --> J["滚出缓冲区的 item 从组合树移除<br/>其 remember 状态被销毁"]
-    J --> K["新进入的 item 组合并测量"]
+    H --> I["Index changes while scrolling"]
+    I --> J["Items scrolled out of the buffer are removed from the tree<br/>their remember state is destroyed"]
+    J --> K["Newly entered items compose and measure"]
     K --> B
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From the Problematic Version to the Correct Version
 
-先看反例：没有 key、把 `index` 当身份、在 item 内部直接创建对象。删除第一条数据后，所有 `remember` 状态都会跟着索引错位。
+First the counterexample: no key, using `index` as identity, and creating objects directly inside the item. After deleting the first entry, all `remember` state shifts with the index.
 
 ```kotlin
-// 反例：无 key，列表头插入或删除后复选框状态错位
+// Counterexample: no key, checkbox state shifts after inserting or deleting at the head of the list
 @Composable
 fun BadList(items: List<Message>) {
     LazyColumn {
-        items(items.size) { index ->          // 索引即身份
+        items(items.size) { index ->          // Index is the identity
             val message = items[index]
             var checked by remember { mutableStateOf(false) }
             Row {
@@ -103,10 +103,10 @@ fun BadList(items: List<Message>) {
 }
 ```
 
-正例一给每一项稳定 key，并把 `contentType` 显式声明，多类型列表滚动时不会反复重建。
+Correct example 1 gives each item a stable key and declares `contentType` explicitly, so multi-type lists aren't rebuilt repeatedly while scrolling.
 
 ```kotlin
-// 正例一：稳定 key + contentType，状态跟着数据而不是位置
+// Correct example 1: stable key + contentType, state follows data instead of position
 @Composable
 fun GoodList(items: List<Message>) {
     LazyColumn(
@@ -115,12 +115,12 @@ fun GoodList(items: List<Message>) {
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         item(key = "header", contentType = "header") {
-            Text("共 ${items.size} 条", style = MaterialTheme.typography.titleMedium)
+            Text("${items.size} messages", style = MaterialTheme.typography.titleMedium)
         }
         items(
             items = items,
-            key = { it.id },            // 唯一且稳定
-            contentType = { it.type }   // 同类型共享回收池
+            key = { it.id },            // Unique and stable
+            contentType = { it.type }   // Same type shares a pool
         ) { message ->
             ItemRow(message)
         }
@@ -128,10 +128,10 @@ fun GoodList(items: List<Message>) {
 }
 ```
 
-正例二处理"从详情页返回仍停在原位置"：用 `rememberSaveable` 保存索引与偏移，再交给 `rememberLazyListState` 初始化。
+Correct example 2 handles "returning from a detail page keeps the original position": save the index and offset with `rememberSaveable`, then pass them to `rememberLazyListState` for initialization.
 
 ```kotlin
-// 正例二：把滚动位置存进 SavedStateHandle，返回时还原
+// Correct example 2: store scroll position in SavedStateHandle and restore it on return
 @Composable
 fun RestoredList(
     items: List<Message>,
@@ -144,7 +144,7 @@ fun RestoredList(
         initialFirstVisibleItemScrollOffset = savedOffset
     )
 
-    // snapshotFlow 只在索引或偏移真正变化时才回调，避免高频写状态
+    // snapshotFlow only emits when the index or offset actually changes, avoiding high-frequency state writes
     LaunchedEffect(listState) {
         snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
             .collect { (index, offset) -> onScroll(index, offset) }
@@ -156,24 +156,24 @@ fun RestoredList(
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| `LazyColumn` 里的 item 状态会一直保留 | 滚出缓冲区就会被销毁，需要保留的状态要提升到列表外或用 `rememberSaveable` |
-| 用 `index` 作为 key 也够用 | 只对"只追加、不删除、不重排"的列表成立，一旦增删头部就错位 |
-| `LazyColumn` 可以直接嵌在 `Column` 里 | 需要给嵌套方向一个确定高度（`height` 或 `weight`），否则会抛无限约束异常 |
-| `contentType` 是可选装饰 | 多类型列表里它是让框架正确挑选复用池的关键 |
-| `animateItem()` 加在 item 内部即可 | 要加在 `LazyItemScope` 的 Modifier 上，且依赖稳定 key 才能正确识别移动 |
-| `scrollToItem` 和 `animateScrollToItem` 等价 | 前者瞬间跳转，后者是挂起函数且会被用户手势打断 |
+| Item state in `LazyColumn` is kept forever | It is destroyed once scrolled out of the buffer; state that must persist should be hoisted out of the list or use `rememberSaveable` |
+| Using `index` as the key is good enough | Only holds for append-only lists with no deletions or reordering; inserting or deleting at the head misaligns state |
+| `LazyColumn` can be nested directly in a `Column` | Nested scrolling needs a definite height (`height` or `weight`) in the nested direction, otherwise an infinite-constraint exception is thrown |
+| `contentType` is an optional decoration | In multi-type lists it is key to the framework picking the right recycling pool |
+| `animateItem()` can be added inside the item | It must be added to the `LazyItemScope` modifier and relies on stable keys to detect moves |
+| `scrollToItem` and `animateScrollToItem` are equivalent | The former jumps instantly; the latter is a suspend function and can be interrupted by user gestures |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能对比 `Column + verticalScroll` 与 `LazyColumn` 在组合、测量上的差异。
-- [ ] 能说明 `key` 缺失时，为什么在列表头插入数据会导致复选框状态错位。
-- [ ] 能讲出 `contentType` 的回收池含义，并在多类型列表中正确使用。
-- [ ] 能解释 `rememberLazyListState` 为什么能扛住旋转，以及导航返回时位置丢失的常见原因。
+- [ ] Can compare `Column + verticalScroll` and `LazyColumn` in composition and measurement.
+- [ ] Can explain why inserting at the head of a list without `key`s misaligns checkbox state.
+- [ ] Can explain the recycling-pool meaning of `contentType` and use it correctly in multi-type lists.
+- [ ] Can explain why `rememberLazyListState` survives rotation, and common reasons position is lost when navigating back.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

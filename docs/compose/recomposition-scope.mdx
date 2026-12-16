@@ -1,104 +1,104 @@
 ---
-title: "重组范围与跳过：restartable、skippable 与延迟读取"
+title: "Recomposition Scope and Skipping: restartable, skippable, and Deferred Reads"
 sidebar_position: 42
-sidebar_label: "重组范围与跳过"
-description: "讲清重组作用域的边界由什么决定、为什么读取位置比数据结构更影响性能，以及 deferReads 的三种落地写法。"
+sidebar_label: "Recomposition Scope & Skipping"
+description: "Explains what determines the boundaries of a recomposition scope, why read location matters more for performance than data structure, and the three practical ways to apply deferReads."
 ---
 
-# 重组范围与跳过
+# Recomposition Scope and Skipping
 
-> 首页条目：**重组范围与跳过 —— restartable / skippable、deferReads、lambda 参数延迟读取**
+> Home entry: **Recomposition Scope and Skipping — restartable / skippable, deferReads, deferred reads via lambda parameters**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. 每个**可组合函数调用点**都是一个重组作用域，状态变化只会让"读了它的最小作用域"失效并重启，不会顺着父链全量重跑。所以"在哪读"比"存成什么"更决定性能。
-2. `restartable` 表示该函数可作为作用域被独立重启，`skippable` 表示参数都没变时可以整体跳过。编译器报告里两者都标上的函数才是最省的状态；只有 `restartable` 没有 `skippable`，说明参数里混了不稳定类型。
-3. 把 `State` 的读取从组合阶段推迟到布局/绘制阶段（`Modifier.offset { }`、`Modifier.graphicsLayer { }`、`drawBehind { }`），就是官方说的 deferReads：动画与滚动这类高频变化因此**完全不触发重组**，只重跑布局或绘制。
+1. Every **composable function call site** is a recomposition scope. A state change only invalidates and restarts the "smallest scope that read it", not the entire parent chain. So "where you read" matters more for performance than "what you store it as".
+2. `restartable` means the function can be restarted independently as a scope; `skippable` means it can be skipped entirely when none of its parameters have changed. Functions marked with both in the compiler report are the most efficient with respect to state; having only `restartable` without `skippable` means unstable types are mixed into the parameters.
+3. Deferring reads of a `State` from the composition phase to the layout/draw phase (`Modifier.offset { }`, `Modifier.graphicsLayer { }`, `drawBehind { }`) is what the official docs call deferReads: high-frequency changes like animations and scrolling therefore **do not trigger recomposition at all**, only rerunning layout or draw.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 同一个值，不同读取位置
+### The Same Value, Different Read Locations
 
-| 写法 | 读取阶段 | 高频变化时的代价 |
+| Approach | Read phase | Cost under high-frequency change |
 | --- | --- | --- |
-| `val y = scrollState.value; Modifier.offset(y.dp)` | 组合 | 每帧重组该作用域及其子项 |
-| `Modifier.offset { IntOffset(0, scrollState.value) }` | 布局 | 每帧只重新布局 |
-| `Modifier.graphicsLayer { translationY = scrollState.value.toFloat() }` | 绘制 | 每帧只重绘，最省 |
-| `Modifier.drawBehind { drawCircle(radius = size.minDimension / 2) }` | 绘制 | 同上 |
-| `Text("${scrollState.value}")` | 组合 | 文本节点必须重建，无法避免 |
+| `val y = scrollState.value; Modifier.offset(y.dp)` | Composition | Recomposes that scope and its children every frame |
+| `Modifier.offset { IntOffset(0, scrollState.value) }` | Layout | Only relayouts every frame |
+| `Modifier.graphicsLayer { translationY = scrollState.value.toFloat() }` | Draw | Only redraws every frame, the cheapest |
+| `Modifier.drawBehind { drawCircle(radius = size.minDimension / 2) }` | Draw | Same as above |
+| `Text("${scrollState.value}")` | Composition | The text node must be rebuilt; cannot be avoided |
 
-注意最后一行：有些读取**无法推迟**，因为文本内容本身就是组合产物。这时要做的不是硬推迟，而是缩小读取它的作用域——把 `Text` 抽成独立的、只接收 `Int` 的小函数。
+Note the last row: some reads **cannot be deferred**, because the text content itself is a composition product. In that case what you should do is not force deferral, but shrink the scope that reads it—extract `Text` into a small standalone function that only accepts an `Int`.
 
-### 常见修饰符的两套版本
+### Two Versions of Common Modifiers
 
-| 组合阶段版 | 延迟版 | 延迟到 |
+| Composition-phase version | Deferred version | Deferred to |
 | --- | --- | --- |
-| `Modifier.alpha(a)` | `Modifier.graphicsLayer { alpha = a }` | 绘制 |
-| `Modifier.offset(x.dp, y.dp)` | `Modifier.offset { IntOffset(x, y) }` | 布局 |
-| `Modifier.background(color)` | `Modifier.drawBehind { drawRect(color) }` | 绘制 |
-| `Modifier.rotate(deg)` | `Modifier.graphicsLayer { rotationZ = deg }` | 绘制 |
-| `Modifier.scale(s)` | `Modifier.graphicsLayer { scaleX = s; scaleY = s }` | 绘制 |
+| `Modifier.alpha(a)` | `Modifier.graphicsLayer { alpha = a }` | Draw |
+| `Modifier.offset(x.dp, y.dp)` | `Modifier.offset { IntOffset(x, y) }` | Layout |
+| `Modifier.background(color)` | `Modifier.drawBehind { drawRect(color) }` | Draw |
+| `Modifier.rotate(deg)` | `Modifier.graphicsLayer { rotationZ = deg }` | Draw |
+| `Modifier.scale(s)` | `Modifier.graphicsLayer { scaleX = s; scaleY = s }` | Draw |
 
-### 作用域是怎么被"划小"的
+### How Scopes Are "Shrunk"
 
-| 手段 | 原理 |
+| Technique | How it works |
 | --- | --- |
-| 抽出子可组合函数 | 调用点形成新作用域，状态只在子作用域里被读 |
-| lambda 参数延迟读取 | 把 `() -> Float` 传进去，读取发生在子作用域或布局阶段 |
-| `derivedStateOf` | 把高频原始值折叠成低频结果，只在结果变化时触发 |
-| 传 `State<T>` 而非 `T` | 让接收方自己决定何时读，父作用域不再因值变化而失效 |
-| `rememberUpdatedState` | 让长生命周期协程读最新回调，而不必把回调放进 key 重启 |
+| Extract a child composable function | The call site forms a new scope; state is only read in the child scope |
+| Deferred reads via lambda parameters | Pass a `() -> Float`; the read happens in the child scope or the layout phase |
+| `derivedStateOf` | Folds high-frequency raw values into a low-frequency result, triggering only when the result changes |
+| Pass `State<T>` instead of `T` | Lets the receiver decide when to read; the parent scope is no longer invalidated by value changes |
+| `rememberUpdatedState` | Lets long-lived coroutines read the latest callback without putting the callback in the key and restarting |
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["状态被写入 如 scrollState.value 改变"] --> B["Snapshot 系统记录该状态的读取者列表"]
-    B --> C["向读取者所在的重组作用域发出失效通知"]
-    C --> D{"读取发生在哪个阶段"}
-    D -- "组合阶段" --> E["标记对应作用域为需重组"]
-    D -- "布局阶段" --> F["只标记需重新布局"]
-    D -- "绘制阶段" --> G["只标记需重绘"]
-    E --> H["下一帧 Flush 时按失效列表重组"]
-    H --> I{"该作用域每个参数是否都未变"}
-    I -- "是 且可跳过" --> J["跳过函数体 直接复用上次结果"]
-    I -- "否 或不可跳过" --> K["执行函数体 生成新的节点更新指令"]
-    K --> L["子作用域若参数未变则继续被跳过"]
-    F --> M["执行 measure 与 layout"]
-    G --> N["执行 draw 不触碰组合"]
+    A["State is written, e.g. scrollState.value changes"] --> B["The snapshot system records the list of readers of that state"]
+    B --> C["Notifies the recomposition scope where each reader lives"]
+    C --> D{"In which phase does the read happen"}
+    D -- "Composition phase" --> E["Mark the corresponding scope as needing recomposition"]
+    D -- "Layout phase" --> F["Only mark as needing relayout"]
+    D -- "Draw phase" --> G["Only mark as needing redraw"]
+    E --> H["On the next frame's flush, recompose according to the invalidation list"]
+    H --> I{"Is every parameter of this scope unchanged"}
+    I -- "Yes and skippable" --> J["Skip the function body and reuse the previous result"]
+    I -- "No or not skippable" --> K["Execute the function body and generate new node update instructions"]
+    K --> L["Child scopes continue to be skipped if their parameters are unchanged"]
+    F --> M["Run measure and layout"]
+    G --> N["Run draw without touching composition"]
     J --> M
     L --> M
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例在顶层组合里读滚动位置，把整页都变成了高频重组的受害者。
+The bad example reads the scroll position in the top-level composition, making the whole page a victim of high-frequency recomposition.
 
 ```kotlin
-// 反例：滚动位置在组合阶段被读取，滚动一下整页都在重组
+// Bad: the scroll position is read during composition; scrolling once recomposes the entire page
 @Composable
 fun BadParallaxHeader(listState: LazyListState) {
-    val offset = listState.firstVisibleItemScrollOffset   // 组合阶段读取
+    val offset = listState.firstVisibleItemScrollOffset   // Read during composition
 
     Column(modifier = Modifier.fillMaxSize()) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(200.dp)
-                .offset(y = (offset / 2).dp)                // dp 版 offset，也是组合阶段
+                .offset(y = (offset / 2).dp)                // The dp-based offset is also composition phase
                 .background(MaterialTheme.colorScheme.primaryContainer)
         )
         LazyColumn(state = listState) {
-            items(50) { index -> Text("第 $index 行", modifier = Modifier.padding(16.dp)) }
+            items(50) { index -> Text("Line $index", modifier = Modifier.padding(16.dp)) }
         }
     }
 }
 ```
 
-正例一把读取推进到布局与绘制阶段，滚动时组合阶段完全不动。
+Good example 1 pushes reads into the layout and draw phases, so composition doesn't move at all while scrolling.
 
 ```kotlin
-// 正例一：延迟读取，滚动只触发布局或绘制
+// Good 1: deferred reads; scrolling only triggers layout or draw
 @Composable
 fun ParallaxHeader(listState: LazyListState) {
     Column(modifier = Modifier.fillMaxSize()) {
@@ -106,9 +106,9 @@ fun ParallaxHeader(listState: LazyListState) {
             modifier = Modifier
                 .fillMaxWidth()
                 .height(200.dp)
-                // 布局阶段读取，只触发 remeasure
+                // Read during layout; only triggers remeasure
                 .offset { IntOffset(0, -listState.firstVisibleItemScrollOffset / 2) }
-                // 绘制阶段读取透明度，只触发重绘
+                // Read alpha during draw; only triggers redraw
                 .graphicsLayer {
                     alpha = (1f - listState.firstVisibleItemScrollOffset / 400f)
                         .coerceIn(0.3f, 1f)
@@ -116,45 +116,45 @@ fun ParallaxHeader(listState: LazyListState) {
                 .background(MaterialTheme.colorScheme.primaryContainer)
         )
         LazyColumn(state = listState) {
-            items(50) { index -> Text("第 $index 行", modifier = Modifier.padding(16.dp)) }
+            items(50) { index -> Text("Line $index", modifier = Modifier.padding(16.dp)) }
         }
     }
 }
 ```
 
-正例二用"缩小作用域 + 延迟读取"处理无法推迟的文本更新，并用 `derivedStateOf` 折叠高频状态。
+Good example 2 combines "shrinking the scope + deferred reads" for text updates that cannot be deferred, and folds high-frequency state with `derivedStateOf`.
 
 ```kotlin
-// 正例二之一：文本必须重建，就把读取限制在最小的子作用域里
+// Good 2a: text must be rebuilt, so restrict the read to the smallest child scope
 @Composable
 fun ScrollIndicator(listState: LazyListState) {
-    // 只有这个很小的函数会因为滚动而重组，兄弟节点不受影响
+    // Only this tiny function recomposes on scroll; siblings are unaffected
     Text(
-        text = "已滚动 ${listState.firstVisibleItemIndex} 项",
+        text = "Scrolled ${listState.firstVisibleItemIndex} items",
         style = MaterialTheme.typography.labelMedium
     )
 }
 
-// 正例二之二：把高频 Int 折叠成低频 Boolean
+// Good 2b: fold a high-frequency Int into a low-frequency Boolean
 @Composable
 fun ScrollToTopButton(listState: LazyListState, onToTop: () -> Unit) {
     val scope = rememberCoroutineScope()
     val visible by remember {
-        // 只在跨越阈值时输出新值，其余帧不产生失效
+        // Only outputs a new value when crossing the threshold; other frames cause no invalidation
         derivedStateOf { listState.firstVisibleItemIndex > 5 }
     }
 
     AnimatedVisibility(visible = visible) {
         Button(onClick = { scope.launch { listState.animateScrollToItem(0) } }) {
-            Text("回到顶部")
+            Text("Back to top")
         }
     }
 }
 
-// 正例二之三：把 Setter 作为 lambda 传下去，读取留在子作用域
+// Good 2c: pass the setter down as a lambda so the read stays in the child scope
 @Composable
 fun ProgressSlider(progress: () -> Float, onProgressChange: (Float) -> Unit) {
-    // progress 是函数而非值，本作用域不会因为进度变化而失效
+    // progress is a function, not a value, so this scope isn't invalidated when progress changes
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -170,24 +170,24 @@ fun ProgressSlider(progress: () -> Float, onProgressChange: (Float) -> Unit) {
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Myth | Fact |
 | --- | --- |
-| 缩小数据结构就能减少重组 | 决定重组范围的是读取位置，不是数据容器本身 |
-| `Modifier.offset(dp)` 和 `offset { }` 只是写法差异 | 前者组合阶段读取，后者布局阶段读取，高频动画下差一个数量级 |
-| 把状态传成 `State<T>` 是"更底层的写法" | 它把读取权交给接收方，是主动缩小作用域的手段，但会增加内层重组的隐蔽性 |
-| `derivedStateOf` 用来替代 `remember` | 它解决的是"高频输入折叠为低频输出"，无变化时用 `remember` 即可 |
-| 所有读取都应该塞进 `graphicsLayer` | 它只影响绘制，会改变布局的必须用 `offset { }` 或 `layout { }` |
-| 可跳过重组等于不执行子项 | 父项被跳过时子项也不会被重新调用，但子项若自己读了 State 仍会独立重组 |
+| Shrinking the data structure reduces recomposition | What determines the recomposition scope is the read location, not the data container itself |
+| `Modifier.offset(dp)` and `offset { }` differ only in syntax | The former reads in the composition phase, the latter in the layout phase; under high-frequency animation they differ by an order of magnitude |
+| Passing state as `State<T>` is "a lower-level style" | It hands the read permission to the receiver and is a way to actively shrink the scope, but it makes inner recomposition less obvious |
+| `derivedStateOf` is a replacement for `remember` | It solves "folding high-frequency input into low-frequency output"; if nothing changes, `remember` is enough |
+| All reads should be stuffed into `graphicsLayer` | It only affects drawing; anything that changes layout must use `offset { }` or `layout { }` |
+| Skipping a recomposition means children don't execute | When a parent is skipped its children are not re-invoked either, but a child that reads State itself still recomposes independently |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能说出一个可组合函数调用点为什么就是一个重组作用域。
-- [ ] 能列出至少三种把状态读取从组合阶段推迟到布局/绘制阶段的写法。
-- [ ] 会用 `derivedStateOf` 与"传 `State` / 传 lambda"两种方式缩小失效范围。
-- [ ] 能读懂编译器报告里的 `restartable` 与 `skippable` 标记，并判断缺少 `skippable` 的原因。
+- [ ] You can explain why a composable function call site is a recomposition scope.
+- [ ] You can list at least three ways to defer state reads from the composition phase to the layout/draw phase.
+- [ ] You can shrink the invalidation range using both `derivedStateOf` and "passing `State` / passing a lambda".
+- [ ] You can read the `restartable` and `skippable` markers in the compiler report and judge why `skippable` is missing.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

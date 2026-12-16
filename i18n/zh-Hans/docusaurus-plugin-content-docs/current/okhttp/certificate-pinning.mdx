@@ -1,0 +1,163 @@
+---
+title: "证书固定：CertificatePinner 挡中间人，也会伤到自己"
+sidebar_position: 18
+sidebar_label: "证书固定"
+description: "讲清 OkHttp CertificatePinner 的固定对象、通配规则与轮换风险，给出可运维的多 pin 方案。"
+---
+
+# 证书固定
+
+> 首页条目：**证书固定 —— CertificatePinner 防中间人攻击与证书轮换风险**
+
+## 一、核心结论
+
+1. `CertificatePinner` 固定的是**证书公钥（SubjectPublicKeyInfo）的摘要**，不是整张证书；格式为 `"sha256/Base64(SPKI)"`。算错对象是最常见的"pin 永远不匹配"原因。
+2. 握手成功后 OkHttp 在 `RealConnection` 里自动执行 `certificatePinner.check(hostname, handshake.peerCertificates)`，不匹配抛 `SSLPeerUnverifiedException: Certificate pinning failure`——**异常发生在连接阶段**，业务层的 try/catch 常常抓不到预期位置。
+3. 固定的最大风险不是被绕过，而是**证书轮换导致全量用户请求失败**：至少同时 pin 当前公钥与备用公钥，并优先 pin 中间 CA，或把 pin-set 做成可下发的配置。
+
+## 二、原理拆解
+
+配置入口与固定规则：
+
+```kotlin
+val pinner = CertificatePinner.Builder()
+    .add("api.example.com", "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+    .add("**.example.com", "sha256/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=")
+    .build()
+
+val client = OkHttpClient.Builder()
+    .certificatePinner(pinner)   // 默认值为 CertificatePinner.DEFAULT，即不做任何固定
+    .build()
+```
+
+主机名模式与 OkHttp 其它场景一致：
+
+| 模式 | 匹配 | 不匹配 |
+| --- | --- | --- |
+| `api.example.com` | 精确匹配该域名 | 子域、其它域名 |
+| `*.example.com` | 单层子域，如 `img.example.com` | `example.com`、`a.b.example.com` |
+| `**.example.com` | 任意层级子域，含 `example.com` | 其它域名 |
+| `*` | 不做主机名约束 | —— |
+
+固定层级的选择直接决定运维成本：
+
+| 固定对象 | 抗中间人强度 | 轮换敏感度 | 说明 |
+| --- | --- | --- | --- |
+| 叶子证书公钥 | 最强 | 极高，续期即失效 | 只能配合自动化下发 pin 使用 |
+| 中间 CA 公钥 | 强 | 中，CA 更换才失效 | **推荐**，多数大厂做法 |
+| 根 CA 公钥 | 一般 | 低 | 根证书变化少，但同根下其它证书被信任 |
+| 不固定 | 无 | 无 | 依赖系统根证书库 |
+
+pin 值不是随便取证书文件的哈希，正确命令（以 PEM 证书为例）：
+
+```bash
+# 取 SPKI 的 DER，再 SHA-256，再 Base64
+openssl x509 -in server.pem -pubkey -noout \
+  | openssl pkey -pubin -outform der \
+  | openssl dgst -sha256 -binary \
+  | openssl enc -base64
+```
+
+输出结果前面拼上 `sha256/` 就是可以写进 `add()` 的字符串。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["完成 TLS 握手"] --> B["拿到 handshake peerCertificates"]
+    B --> C["按 hostname 查找配置的 pin 集合"]
+    C --> D{"是否有匹配的 pin 规则"}
+    D -->|"否"| E["跳过固定 继续请求"]
+    D -->|"是"| F["逐个证书计算 SPKI 的 SHA-256"]
+    F --> G{"是否命中任一 pin"}
+    G -->|"是"| H["握手成功 继续发送请求"]
+    G -->|"否"| I["抛 SSLPeerUnverifiedException"]
+    I --> J["Call 失败 业务层收到 IOException"]
+```
+
+注意 `D` 分支：没有配置 pin 规则的主机是**完全不校验**的，所以 pin 只覆盖你写进 `add()` 的域名。
+
+## 四、代码：从问题写法到正确写法
+
+反例：只 pin 一张叶子证书，且哈希算的是整张证书文件——两个错误叠加，上线即全量失败。
+
+```kotlin
+// 反例：单 pin + 错误对象
+val badPinner = CertificatePinner.Builder()
+    // 1. 只固定一张叶子证书：证书续期当天全量用户请求失败
+    // 2. 这里的值来自对整张 cert.pem 做 sha256，而不是对 SPKI 做摘要，永远不匹配
+    .add("api.example.com", "sha256/3+0qFq1kPqk1kPqk1kPqk1kPqk1kPqk1kPqk1kPqk=")
+    .build()
+
+val client = OkHttpClient.Builder()
+    .certificatePinner(badPinner)
+    .build()
+// 结果：所有请求抛 SSLPeerUnverifiedException: Certificate pinning failure
+```
+
+正例一：同时固定当前与备用公钥，并对通配子域统一处理。
+
+```kotlin
+// 正例一：双 pin 覆盖轮换窗口
+val pinner = CertificatePinner.Builder()
+    // pin 值由打包脚本从证书链自动生成，避免手抄出错
+    .add("api.example.com", BuildConfig.PIN_PRIMARY, BuildConfig.PIN_BACKUP)
+    // 图片与静态资源走同一张中间 CA 证书，用通配减少维护量
+    .add("**.example.com", BuildConfig.PIN_INTERMEDIATE)
+    .build()
+
+val client = OkHttpClient.Builder()
+    .certificatePinner(pinner)
+    .build()
+
+// 排查用：失败时把服务端实际公钥摘要打出来，便于核对配置
+fun pinOf(certificate: Certificate): String {
+    val spki = certificate.publicKey.encoded          // 已经是 SPKI 的 DER
+    val digest = MessageDigest.getInstance("SHA-256").digest(spki)
+    return "sha256/" + Base64.encodeToString(digest, Base64.NO_WRAP)
+}
+```
+
+正例二：把 pin 集合做成可配置项，用 `newBuilder()` 在运行时替换，避免"配置错误只能发版"。
+
+```kotlin
+// 正例二：pin 集合来自远端配置，可热替换
+class PinProvider(private val remoteConfig: RemoteConfig) {
+
+    fun applyTo(base: OkHttpClient): OkHttpClient {
+        val pins = remoteConfig.pinSet()          // 形如 map of host to list of sha256/...
+        val builder = base.newBuilder()
+
+        // OkHttpClient 不可变：只能 newBuilder 重建，不能改已构建的 client
+        if (pins.isEmpty()) return builder.build()
+
+        val pinner = CertificatePinner.Builder().apply {
+            pins.forEach { (host, values) -> add(host, *values.toTypedArray()) }
+        }.build()
+
+        return builder.certificatePinner(pinner).build()
+    }
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 对整张证书文件做 SHA-256 | OkHttp 比对的是 SPKI 摘要，必须按 `openssl x509 -pubkey` 流程取公钥再摘要 |
+| 只 pin 一张当前证书 | 证书续期或换 CA 后全量失败，至少要有一个备用 pin 形成轮换窗口 |
+| 认为 pin 失败能被 `try/catch` 在响应处捕获 | 异常在连接建立阶段抛出，表现为 `IOException`，需在读响应前后都做兜底 |
+| 以为 pin 会覆盖所有域名 | 只有写进 `add()` 的域名被校验，未配置的主机完全不做固定 |
+| 用 `**` 匹配根域却期望精确匹配 | 通配符有明确层级语义，`*.example.com` 不匹配 `example.com` |
+| 抓包时代仍保留 pin | 代理证书与被固定公钥不符，抓包必然失败；调试包应通过构建变体关闭 pin |
+
+## 六、自测清单
+
+- [ ] 能说出念 pin 固定的是 SPKI 摘要，并写出 `sha256/` + Base64 的格式。
+- [ ] 知道 OkHttp 默认 `CertificatePinner.DEFAULT` 不做任何固定。
+- [ ] 能区分 `*.example.com` 与 `**.example.com` 的匹配范围。
+- [ ] 能给出双 pin + 中间 CA 的运维方案，并说明为什么不要只 pin 叶子证书。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

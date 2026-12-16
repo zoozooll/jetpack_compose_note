@@ -1,105 +1,105 @@
 ---
-title: "图片加载：Image、painterResource 与 Coil"
+title: "Image Loading: Image, painterResource, and Coil"
 sidebar_position: 28
-sidebar_label: "图片加载"
-description: "讲清本地资源与网络图片两条路径、contentScale 的裁切规则，以及 Coil 的占位、错误态与 crossfade 配置。"
+sidebar_label: "Image Loading"
+description: "Explains the two paths for local resources and network images, contentScale's cropping rules, and Coil's placeholder, error state, and crossfade configuration."
 ---
 
-# 图片加载
+# Image Loading
 
-> 首页条目：**图片加载 —— Image + painterResource、Coil AsyncImage、contentScale、crossfade**
+> Homepage entry: **Image Loading — Image + painterResource, Coil AsyncImage, contentScale, crossfade**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. 本地资源用 `Image(painter = painterResource(R.drawable.x), ...)`，它走同步解码，**不支持占位与错误态**；网络与本地文件统一交给 Coil 的 `AsyncImage`，它把请求、缓存、采样、生命周期都封好了。
-2. `contentScale` 决定"图片尺寸与容器尺寸不匹配时怎么处理"，默认 `ContentScale.Fit` 会留白。头像/缩略图几乎总是 `ContentScale.Crop` + 固定 `aspectRatio`，否则布局会随图片比例跳动。
-3. `crossfade(true)` 只解决"图片出现得太生硬"，真正的体验问题在**占位尺寸**：不给容器固定尺寸，占位图与真实图尺寸不同就会产生跳变。容器尺寸应该由布局决定，而不是由图片决定。
+1. Local resources use `Image(painter = painterResource(R.drawable.x), ...)`, which decodes synchronously and **does not support placeholders or error states**; network and local files are both handled by Coil's `AsyncImage`, which encapsulates requests, caching, sampling, and lifecycle.
+2. `contentScale` decides "how to handle a mismatch between image size and container size"; the default `ContentScale.Fit` leaves blank space. Avatars and thumbnails almost always use `ContentScale.Crop` + a fixed `aspectRatio`, otherwise the layout jumps with the image's aspect ratio.
+3. `crossfade(true)` only solves "the image appears too abruptly"; the real experience problem is **placeholder dimensions**: without a fixed container size, the placeholder and the real image differ in size and cause a jump. Container size should be decided by the layout, not by the image.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 两条加载路径
+### The two loading paths
 
-| 维度 | `painterResource` | Coil `AsyncImage` |
+| Dimension | `painterResource` | Coil `AsyncImage` |
 | --- | --- | --- |
-| 数据源 | `drawable` / `mipmap` / 矢量图 | URL、`Uri`、`File`、`ByteArray`、`Drawable` |
-| 解码时机 | 组合期同步解码（矢量图更轻） | 协程异步，不阻塞组合 |
-| 内存缓存 | 依赖 `Drawable` 缓存 | `MemoryCache` + `DiskCache` |
-| 占位 / 错误态 | 不支持，需自己做 | `placeholder` / `error` / `fallback` |
-| 采样按容器尺寸 | 不支持 | 支持，按 `Modifier.size` 自动计算 |
-| 适用 | 图标、静态插图、矢量图 | 所有来自网络的图片 |
+| Data source | `drawable` / `mipmap` / vector drawables | URL, `Uri`, `File`, `ByteArray`, `Drawable` |
+| Decoding timing | Synchronous decode during composition (vector drawables are lighter) | Asynchronous in a coroutine, does not block composition |
+| Memory cache | Relies on the `Drawable` cache | `MemoryCache` + `DiskCache` |
+| Placeholder / error state | Not supported; you have to build it yourself | `placeholder` / `error` / `fallback` |
+| Sampling by container size | Not supported | Supported; computed automatically from `Modifier.size` |
+| Use for | Icons, static illustrations, vector drawables | All images that come from the network |
 
-关键点：`painterResource` 载入的位图是**按原图分辨率**解码进内存的，一张 2000×2000 的封面图哪怕只显示 100dp，也会完整占用内存。大图必须走 Coil，或在 `drawable-nodpi` 里预缩放。
+Key point: bitmaps loaded by `painterResource` are **decoded into memory at their original resolution**; a 2000×2000 cover image occupies the full memory even if it is only displayed at 100dp. Large images must go through Coil, or be pre-scaled in `drawable-nodpi`.
 
-### contentScale 的裁切规则
+### contentScale cropping rules
 
-| 值 | 行为 | 典型场景 |
+| Value | Behavior | Typical scenario |
 | --- | --- | --- |
-| `ContentScale.Fit`（默认） | 等比缩放至完整可见，可能留白 | 图表、长图预览 |
-| `ContentScale.Crop` | 等比缩放至填满容器，超出部分裁掉 | 头像、封面缩略图 |
-| `ContentScale.FillBounds` | 非等比拉伸填满，会变形 | 极少使用 |
-| `ContentScale.Inside` | 只在图片大于容器时缩小，不放大 | 小图不糊的场景 |
-| `ContentScale.None` | 原始尺寸，居中 | 像素级预览 |
-| `ContentScale.FillWidth` / `FillHeight` | 单方向填满，另一方向等比 | 横幅图 |
+| `ContentScale.Fit` (default) | Scales proportionally until fully visible; may leave blank space | Charts, long image previews |
+| `ContentScale.Crop` | Scales proportionally to fill the container and crops the overflow | Avatars, cover thumbnails |
+| `ContentScale.FillBounds` | Stretches non-proportionally to fill; distorts | Rarely used |
+| `ContentScale.Inside` | Only shrinks when the image is larger than the container; never enlarges | Cases where small images must not be blurry |
+| `ContentScale.None` | Original size, centered | Pixel-level previews |
+| `ContentScale.FillWidth` / `FillHeight` | Fills one dimension and scales the other proportionally | Banner images |
 
-### AsyncImage 的关键参数
+### Key parameters of AsyncImage
 
-| 参数 | 类型 | 说明 |
+| Parameter | Type | Description |
 | --- | --- | --- |
-| `model` | `Any?` | 图片源，可直接传 URL 字符串或 `ImageRequest` |
-| `contentDescription` | `String?` | 无障碍描述，装饰性图片传 `null` |
-| `placeholder` / `error` / `fallback` | `Painter?` | 加载中 / 失败 / `model` 为 null 时显示 |
-| `contentScale` | `ContentScale` | 同 `Image` |
-| `alpha` / `colorFilter` | `Float` / `ColorFilter?` | 透明度与染色 |
-| `onState` | `(AsyncImagePainter.State) -> Unit` | 观察 Loading / Success / Error |
+| `model` | `Any?` | Image source; you can pass a URL string or an `ImageRequest` directly |
+| `contentDescription` | `String?` | Accessibility description; pass `null` for decorative images |
+| `placeholder` / `error` / `fallback` | `Painter?` | Shown while loading / on failure / when `model` is null |
+| `contentScale` | `ContentScale` | Same as `Image` |
+| `alpha` / `colorFilter` | `Float` / `ColorFilter?` | Opacity and tinting |
+| `onState` | `(AsyncImagePainter.State) -> Unit` | Observe Loading / Success / Error |
 
-`crossfade` 不是 `AsyncImage` 的直接参数，而是在 `ImageRequest.Builder(context).crossfade(true)` 里开启；用字符串模型时无法配置 crossfade，需要构造 `ImageRequest`。
+`crossfade` is not a direct parameter of `AsyncImage`; instead it is enabled in `ImageRequest.Builder(context).crossfade(true)`. With a string model you cannot configure crossfade; you need to construct an `ImageRequest`.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["AsyncImage 收到 model"] --> B{"内存缓存是否命中"}
-    B -- "命中" --> C["直接返回 Bitmap，无网络请求"]
-    B -- "未命中" --> D{"磁盘缓存是否命中"}
-    D -- "命中" --> E["读磁盘并解码"]
-    D -- "未命中" --> F["发起网络请求下载"]
+    A["AsyncImage receives a model"] --> B{"Memory cache hit?"}
+    B -- "Hit" --> C["Return the Bitmap directly, no network request"]
+    B -- "Miss" --> D{"Disk cache hit?"}
+    D -- "Hit" --> E["Read from disk and decode"]
+    D -- "Miss" --> F["Start a network request to download"]
     F --> E
-    E --> G["按容器尺寸计算采样比例"]
+    E --> G["Compute the sampling ratio from the container size"]
     C --> G
-    G --> H["解码为 Bitmap 并写入内存缓存"]
-    H --> I{"结果状态"}
-    I -- "成功" --> J["若开启 crossfade 则渐变显示"]
-    I -- "失败" --> K["显示 error painter"]
-    J --> L["按 contentScale 裁切或留白绘制"]
+    G --> H["Decode to a Bitmap and write it to the memory cache"]
+    H --> I{"Result state"}
+    I -- "Success" --> J["Fade in if crossfade is enabled"]
+    I -- "Failure" --> K["Show the error painter"]
+    J --> L["Draw cropped or letterboxed per contentScale"]
     K --> L
-    L --> M{"请求所属组合是否已离开"}
-    M -- "已离开" --> N["取消请求，避免无效解码"]
-    M -- "仍在" --> O["保持当前帧"]
+    L --> M{"Has the composition that owns the request left?"}
+    M -- "Left" --> N["Cancel the request to avoid useless decoding"]
+    M -- "Still active" --> O["Keep the current frame"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From the Problematic Version to the Correct Version
 
-反例用 `painterResource` 加载网络图片位置（先手动下载到本地资源），并对每次重组都新建一个 `ImageRequest`。
+The counter-example loads network images from a `painterResource` location (after manually downloading them to local resources) and creates a new `ImageRequest` on every recomposition.
 
 ```kotlin
-// 反例：每次重组都新建 ImageRequest，且图片没有固定容器尺寸
+// Counter-example: creates a new ImageRequest on every recomposition, and the image has no fixed container size
 @Composable
 fun BadAvatar(url: String, context: Context) {
     AsyncImage(
         model = ImageRequest.Builder(context)
             .data(url)
             .crossfade(true)
-            .build(),                 // 每个组合帧都新建一个请求对象
-        contentDescription = "头像",
-        modifier = Modifier.width(48.dp)   // 只给宽度，高度由图片决定 → 布局跳动
+            .build(),                 // A new request object is created on every composition frame
+        contentDescription = "Avatar",
+        modifier = Modifier.width(48.dp)   // Only width is given; height is decided by the image → layout jumps
     )
 }
 ```
 
-正例一用 `remember` 缓存请求，并给出固定的容器尺寸与 `Crop` 裁切。
+Correct example 1 caches the request with `remember` and provides a fixed container size and `Crop` cropping.
 
 ```kotlin
-// 正例一：请求只建一次，尺寸由布局决定，图片按 Crop 填满
+// Correct example 1: the request is built once, size is decided by layout, and the image fills with Crop
 @Composable
 fun Avatar(url: String) {
     val context = LocalContext.current
@@ -112,10 +112,10 @@ fun Avatar(url: String) {
 
     AsyncImage(
         model = request,
-        contentDescription = "用户头像",
+        contentDescription = "User avatar",
         modifier = Modifier
             .size(48.dp)
-            .clip(CircleShape),                 // 圆形头像用 clip 而不是 scale
+            .clip(CircleShape),                 // For circular avatars use clip, not scale
         contentScale = ContentScale.Crop,
         placeholder = ColorPainter(MaterialTheme.colorScheme.surfaceVariant),
         error = painterResource(R.drawable.ic_broken_image)
@@ -123,15 +123,15 @@ fun Avatar(url: String) {
 }
 ```
 
-正例二展示封面图的三件套：`aspectRatio` 固定比例、`placeholder` 与 `error` 分别兜底、`SubcomposeAsyncImage` 只在确实需要"加载中显示骨架"时使用（它有子组合开销）。
+Correct example 2 shows the cover image trio: a fixed `aspectRatio`, `placeholder` and `error` as separate fallbacks, and `SubcomposeAsyncImage` only when you genuinely need "show a skeleton while loading" (it has subcomposition overhead).
 
 ```kotlin
-// 正例二：固定比例封面 + 加载骨架，避免布局跳动
+// Correct example 2: fixed-ratio cover + loading skeleton to avoid layout jumps
 @Composable
 fun CoverImage(url: String) {
     SubcomposeAsyncImage(
         model = url,
-        contentDescription = "封面",
+        contentDescription = "Cover",
         modifier = Modifier
             .fillMaxWidth()
             .aspectRatio(16f / 9f)
@@ -151,33 +151,33 @@ fun CoverImage(url: String) {
                     .background(MaterialTheme.colorScheme.errorContainer),
                 contentAlignment = Alignment.Center
             ) {
-                Text("加载失败", color = MaterialTheme.colorScheme.onErrorContainer)
+                Text("Failed to load", color = MaterialTheme.colorScheme.onErrorContainer)
             }
         }
     )
 }
 ```
 
-如果只是要"占位色 + 渐变出现"，用普通 `AsyncImage` 配 `placeholder` 与 `crossfade(true)` 就够了，不必引入 `SubcomposeAsyncImage` 的子组合成本。
+If you only need "a placeholder color + fade-in", plain `AsyncImage` with `placeholder` and `crossfade(true)` is enough; there is no need to pay the subcomposition cost of `SubcomposeAsyncImage`.
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| `painterResource` 会按显示尺寸采样 | 它按原图分辨率解码，大图放小尺寸控件里仍占完整内存 |
-| `ContentScale` 会影响测量尺寸 | 它只影响绘制时的缩放，容器尺寸仍由 `Modifier` 决定 |
-| `crossfade(true)` 能解决布局跳动 | 跳动来自占位与真实图尺寸不一致，要用固定 `size` / `aspectRatio` 解决 |
-| 在组合里 new `ImageRequest` 无所谓 | 每帧新建会破坏缓存与跳过逻辑，应 `remember(url)` |
-| `SubcomposeAsyncImage` 是更"完整"的 `AsyncImage` | 它引入子组合，列表里大量使用会显著增加开销 |
-| 圆形头像要用 `contentScale` 裁成圆 | 圆形靠 `Modifier.clip(CircleShape)`，`contentScale` 只处理矩形裁切 |
+| `painterResource` samples according to the display size | It decodes at the original resolution, so a large image in a small control still occupies the full memory |
+| `ContentScale` affects the measured size | It only affects scaling while drawing; the container size is still decided by `Modifier` |
+| `crossfade(true)` solves layout jumps | Jumps come from a size mismatch between the placeholder and the real image; fix them with a fixed `size` / `aspectRatio` |
+| Creating a new `ImageRequest` inside composition is fine | Creating one every frame breaks caching and skipping; use `remember(url)` |
+| `SubcomposeAsyncImage` is a more complete `AsyncImage` | It introduces subcomposition; heavy use in lists significantly increases overhead |
+| Circular avatars should use `contentScale` to crop a circle | Circles come from `Modifier.clip(CircleShape)`; `contentScale` only handles rectangular cropping |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能说出 `painterResource` 与 Coil `AsyncImage` 在解码时机、缓存与占位能力上的差别。
-- [ ] 能按场景选择正确的 `ContentScale`，并说明 `Fit` 与 `Crop` 的视觉差异。
-- [ ] 能写出带 `placeholder`、`error`、`crossfade` 与固定 `aspectRatio` 的封面图。
-- [ ] 知道 `ImageRequest` 为什么需要 `remember`，以及 `SubcomposeAsyncImage` 的代价。
+- [ ] You can describe how `painterResource` and Coil `AsyncImage` differ in decoding timing, caching, and placeholder capabilities.
+- [ ] You can choose the right `ContentScale` for a scenario and explain the visual difference between `Fit` and `Crop`.
+- [ ] You can write a cover image with `placeholder`, `error`, `crossfade`, and a fixed `aspectRatio`.
+- [ ] You know why `ImageRequest` needs `remember` and the cost of `SubcomposeAsyncImage`.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

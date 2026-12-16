@@ -1,85 +1,85 @@
 ---
-title: "强跳过模式：Kotlin 2.0 默认开启，稳定 key 依旧不能省"
+title: "Strong Skipping: On by Default in Kotlin 2.0, but Stable Keys Are Still Essential"
 sidebar_position: 43
-sidebar_label: "强跳过模式"
-description: "强跳过模式让不稳定参数的 Composable 也能被跳过、自动缓存 lambda，但它不负责稳定列表 key，也不免除数据类稳定性设计。"
+sidebar_label: "Strong Skipping"
+description: "Strong skipping lets Composables with unstable parameters be skipped and automatically memoizes lambdas, but it does not handle stable list keys or remove the need for data class stability design."
 ---
 
-# 强跳过模式
+# Strong Skipping
 
-> 首页条目：**强跳过模式 —— Kotlin 2.0 默认开启 strong skipping，不稳定参数也能跳过，但稳定 key 依旧重要**
+> Homepage entry: **Strong Skipping — strong skipping is on by default in Kotlin 2.0; unstable parameters can be skipped, but stable keys still matter**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. Kotlin 2.0 起（Compose Compiler 2.0.0+）**强跳过模式默认开启**，不再需要 `enableStrongSkippingMode = true`。它带来的三个变化是：不稳定参数的 Composable 变为可跳过、不稳定参数用**引用相等**比较、传进 Composable 的 **lambda 自动被记忆化**。
-2. 它解决的是"参数类型没有 `@Stable` 标注所以整块重组"的问题，**不解决**"参数对象每次都是新实例"的问题。`List<T>`、`data class` 里的可变集合、每次重组新建的对象，仍然会让跳过失败。
-3. Lazy 列表的 `key` 与强跳过是两套独立机制：`key` 决定**状态归属与 DOM 复用**，跳过决定**是否重新执行**。关掉强跳过不会丢 key，开了强跳过也不会替你保住 `rememberSaveable` 的滚动位置。
+1. Starting with Kotlin 2.0 (Compose Compiler 2.0.0+), **strong skipping mode is on by default**, and `enableStrongSkippingMode = true` is no longer needed. It brings three changes: Composables with unstable parameters become skippable; unstable parameters are compared with **reference equality**; and **lambdas passed into a Composable are automatically memoized**.
+2. It solves the problem of "the parameter type has no `@Stable` annotation, so the whole block recomposes"; it does **not** solve the problem of "the parameter object is a new instance every time". `List<T>`, mutable collections inside a `data class`, and objects created anew on each recomposition still make skipping fail.
+3. `key` in Lazy lists and strong skipping are two independent mechanisms: `key` determines **state ownership and DOM reuse**, while skipping determines **whether to re-execute**. Turning off strong skipping does not lose keys, and turning on strong skipping does not preserve the scroll position of `rememberSaveable` for you.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 跳过的判定规则
+### 2.1 Skipping Rules
 
-Compose 运行时在重组一个 Composable 前会比较参数：全部参数与前一次"相等"，且没有读取到已失效的状态，就跳过这次执行。所谓"相等"，取决于编译器给这个 Composable 生成的比较代码：
+Before recomposing a Composable, the Compose runtime compares its parameters: if all parameters are "equal" to the previous ones and no invalidated state was read, it skips this execution. "Equal" depends on the comparison code the compiler generates for the Composable:
 
-| 模式 | 稳定参数比较 | 不稳定参数比较 | 不稳定参数的 Composable |
+| Mode | Stable parameter comparison | Unstable parameter comparison | Composable with unstable parameters |
 | --- | --- | --- | --- |
-| 弱跳过（旧默认） | `equals` | `equals` | 一律**不生成**跳过逻辑，必然重组 |
-| 强跳过（2.0 默认） | `equals` | `===`（引用相等） | 也会生成跳过逻辑 |
+| Weak skipping (old default) | `equals` | `equals` | **No** skipping logic is generated at all; it always recomposes |
+| Strong skipping (2.0 default) | `equals` | `===` (reference equality) | Skipping logic is generated as well |
 
-弱跳过时代，只要有一个参数类型没被推断为稳定（例如来自未标注的第三方库、`List`、`var` 字段），编译器就干脆不给这个函数生成跳过能力。一个参数"脏"掉整棵子树，这是当年最常见的性能抱怨来源。
+In the weak skipping era, as long as a single parameter type was not inferred as stable (for example from an unannotated third-party library, a `List`, or a `var` field), the compiler simply did not generate skipping for that function. One "dirty" parameter poisoned the whole subtree, which was the most common source of performance complaints back then.
 
-### 2.2 强跳过的三项改动
+### 2.2 The Three Changes in Strong Skipping
 
-1. **可跳过性放宽**：不稳定参数不再剥夺跳过资格。
-2. **不稳定参数用引用比较**：拿不到可靠的 `equals` 时，用 `===` 判断，代价低且不会误判。
-3. **lambda 记忆化**：`onClick = { ... }` 这类内联 lambda 被自动包进 `remember`，捕获值不变则实例不变。这一项的收益最大，因为历史上"父组件重组导致子组件 lambda 变化"是最常见的跳过失效原因。
+1. **Relaxed skippability**: unstable parameters no longer disqualify a Composable from being skipped.
+2. **Reference comparison for unstable parameters**: when a reliable `equals` is unavailable, use `===`, which is cheap and does not misjudge.
+3. **Lambda memoization**: inline lambdas such as `onClick = { ... }` are automatically wrapped in `remember`; if the captured values do not change, the instance stays the same. This is the biggest win, because historically "parent recomposition changing child lambdas" was the most common reason skipping failed.
 
-### 2.3 稳定性到底由谁决定
+### 2.3 What Actually Determines Stability
 
-| 情况 | 是否稳定 | 处理方式 |
+| Case | Stable? | How to handle |
 | --- | --- | --- |
-| `String`、`Int`、`Boolean` 等基本类型 | 稳定 | 无需处理 |
-| `data class` 且所有字段为 `val` 且字段类型稳定 | 稳定 | 保持不可变 |
-| `data class` 含 `var` 字段或非稳定字段 | 不稳定 | 改 `val`，或加 `@Immutable` 承诺 |
-| `List`、`Map`、`Set` 接口 | 不稳定 | 用 `kotlinx.collections.immutable` 的 `ImmutableList` |
-| 被 `@Stable` 标注的接口实现 | 稳定 | 用于模型层抽象 |
-| 匿名 object、每次新建的实例 | 不稳定且每次新引用 | 用 `remember` 或提到 ViewModel |
+| Primitives such as `String`, `Int`, `Boolean` | Stable | No action needed |
+| A `data class` whose fields are all `val` and whose field types are stable | Stable | Keep it immutable |
+| A `data class` containing `var` fields or unstable fields | Unstable | Change to `val`, or promise with `@Immutable` |
+| `List`, `Map`, `Set` interfaces | Unstable | Use `ImmutableList` from `kotlinx.collections.immutable` |
+| An interface implementation annotated with `@Stable` | Stable | Use for model-layer abstractions |
+| Anonymous objects, instances created every time | Unstable and a new reference every time | Use `remember` or hoist to the ViewModel |
 
-强跳过让最后一行从"必然重组"变成"引用不同仍然重组"——**结果一样**，只是不再因为类型没标注而给整个函数判死刑。
+Strong skipping changes the last row from "always recomposes" to "still recomposes because the reference differs" — **the result is the same**; it just no longer condemns the whole function because a type lacks annotation.
 
-### 2.4 稳定 key 为什么仍然重要
+### 2.4 Why Stable Keys Still Matter
 
-Lazy 列表里 `items(list, key = { it.id })` 的 key 有三个不可替代的作用：一是滚动与 item 内部状态跟随数据项而不是索引；二是增删排序时避免状态串位；三是 `animateItem()` 的移动动画依赖 key 识别身份。强跳过完全不涉及这三件事。
+The key in a Lazy list's `items(list, key = { it.id })` has three irreplaceable roles: first, scroll position and item internal state follow the data item rather than the index; second, additions, removals and reordering avoid state mix-ups; third, `animateItem()`'s move animation relies on the key to identify items. Strong skipping does not touch any of these three things.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["父组件重组，生成新的参数值"] --> B{"参数类型是否稳定"}
-    B -- "稳定" --> C["用 equals 逐个比较参数"]
-    B -- "不稳定" --> D["用引用相等 === 逐个比较"]
-    C --> E{"全部相等且未读取失效状态"}
+    A["Parent recomposes, producing new parameter values"] --> B{"Is the parameter type stable"}
+    B -- "Stable" --> C["Compare parameters one by one with equals"]
+    B -- "Unstable" --> D["Compare one by one with reference equality ==="]
+    C --> E{"All equal and no invalidated state read"}
     D --> E
-    E -- "是" --> F["跳过本次执行，复用上次的 UI 描述"]
-    E -- "否" --> G["执行 Composable 函数体"]
-    G --> H["记录本次参数快照，供下次比较"]
-    F --> I["Lazy 列表内部按 key 匹配数据项"]
+    E -- "Yes" --> F["Skip this execution and reuse the previous UI description"]
+    E -- "No" --> G["Execute the Composable function body"]
+    G --> H["Record this parameter snapshot for the next comparison"]
+    F --> I["Lazy list matches data items by key internally"]
     H --> I
-    I --> J["key 相同则复用 item 状态与滚动位置"]
+    I --> J["When the key is the same, reuse item state and scroll position"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-下面的反例在强跳过已开启的前提下依然每次重组，原因是参数对象的引用每次都变。
+The anti-pattern below still recomposes every time even with strong skipping enabled, because the parameter objects' references change every time.
 
 ```kotlin
-// 反例：强跳过也救不了 —— 每次重组都新建列表与对象
+// Anti-pattern: not even strong skipping can save this — a new list and objects on every recomposition
 @Composable
 fun BadMessageList(messages: List<Message>) {
-    // 每次重组都创建新 List 实例，引用相等判断必然失败
+    // A new List instance is created on every recomposition, so reference equality always fails
     val filtered = messages.filter { !it.isDeleted }
     LazyColumn {
-        items(filtered) { msg ->        // 缺少 key，增删会串状态
+        items(filtered) { msg ->        // Missing key: additions and removals mix up state
             MessageRow(msg)
         }
     }
@@ -88,27 +88,27 @@ fun BadMessageList(messages: List<Message>) {
 @Composable
 fun BadScreen(viewModel: MessageViewModel) {
     val messages = viewModel.messages.collectAsState().value
-    // 每次重组都新建 lambda 之外的实参对象，EnabledConfig 也不稳定
+    // New argument objects are created on every recomposition, and EnabledConfig is unstable too
     BadMessageList(messages = messages)
 }
 ```
 
-正例一：把派生计算移出重组路径，并给列表补上稳定 key。
+Good example 1: move derived computation out of the recomposition path and add stable keys to the list.
 
 ```kotlin
-// 正例 1：派生数据用 remember 缓存，列表用稳定 key
+// Good example 1: cache derived data with remember; use stable keys for the list
 @Composable
 fun MessageList(
-    messages: List<Message>,   // 建议改为 ImmutableList<Message> 以获得稳定性
+    messages: List<Message>,   // Recommended to change to ImmutableList<Message> for stability
     modifier: Modifier = Modifier,
 ) {
-    // 只在 messages 变化时重新过滤，重组不再重复创建集合
+    // Re-filter only when messages changes; recomposition no longer creates the collection repeatedly
     val visible = remember(messages) {
         messages.filter { !it.isDeleted }
     }
 
     LazyColumn(modifier = modifier) {
-        // key 让 item 状态跟随数据身份，而不是索引位置
+        // key makes item state follow data identity rather than index position
         items(items = visible, key = { it.id }) { msg ->
             MessageRow(message = msg)
         }
@@ -117,17 +117,17 @@ fun MessageList(
 
 @Composable
 private fun MessageRow(message: Message) {
-    // 强跳过下这个 lambda 会被自动记忆化，捕获值不变则实例复用
-    Row(Modifier.fillMaxWidth().clickable { /* 打开详情 */ }) {
+    // Under strong skipping this lambda is memoized automatically; the instance is reused when captured values are unchanged
+    Row(Modifier.fillMaxWidth().clickable { /* open details */ }) {
         Text(text = message.title)
     }
 }
 ```
 
-正例二：用 `@Immutable` 与不可变集合，把类型真正变稳定，让 `equals` 快速路径生效。
+Good example 2: use `@Immutable` and immutable collections to genuinely make the types stable, so the `equals` fast path takes effect.
 
 ```kotlin
-// 正例 2：显式承诺不可变，让编译器用 equals 而非引用比较
+// Good example 2: explicitly promise immutability so the compiler uses equals instead of reference comparison
 @Immutable
 data class UiMessage(
     val id: Long,
@@ -137,7 +137,7 @@ data class UiMessage(
 
 @Composable
 fun UnreadBadge(
-    // ImmutableList 是稳定类型，内容相同即判定相等，不依赖引用
+    // ImmutableList is a stable type; equal content is considered equal without relying on references
     messages: ImmutableList<UiMessage>,
     modifier: Modifier = Modifier,
 ) {
@@ -148,36 +148,36 @@ fun UnreadBadge(
 }
 ```
 
-需要临时排查时，可以用编译器报告确认某个函数是否拿到了跳过能力：
+For temporary troubleshooting, use compiler reports to confirm whether a function received skipping capability:
 
 ```kotlin
-// build.gradle.kts 片段：打开编译器指标，输出 composables.txt 与 classes.txt
+// build.gradle.kts snippet: enable compiler metrics to output composables.txt and classes.txt
 composeCompiler {
     reportsDestination = layout.buildDirectory.dir("compose_compiler")
     metricsDestination = layout.buildDirectory.dir("compose_compiler")
 }
 ```
 
-报告里 `skippable` 列为 `0` 表示该函数永远无法跳过；`restartable` 为 `0` 表示没有可重组的状态读取。
+In the report, a `skippable` column value of `0` means the function can never be skipped; `restartable` of `0` means there is no recomposable state read.
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Fact |
 | --- | --- |
-| "开了强跳过就不用管稳定性了" | 强跳过只是把不稳定参数改用引用比较，对象每次新建照样重组；`List` 仍建议换 `ImmutableList` |
-| "强跳过会自动优化 Lazy 列表" | 列表项复用与状态保持依赖 `key`，与跳过机制无关；缺 key 时增删仍会串状态 |
-| "lambda 记忆化后回调里读到的一定是新值" | 记忆化 key 是捕获变量，捕获的是旧值时行为与 `remember` 一致，需注意闭包捕获时机 |
-| "`@Immutable` 加上就万事大吉" | 这是对编译器的**承诺**，若实际持有可变字段会产出不刷新的诡异 UI，属于未定义行为 |
-| "跳过就是没执行重组" | 跳过指复用上次的 UI 描述，父级仍然重组了，只是子函数体没有重新执行 |
-| "强跳过可以关闭以方便调试" | 2.0 之后它是默认行为，团队代码应按默认规则设计，回退到弱跳过会放大性能问题 |
+| "With strong skipping on, stability no longer matters" | Strong skipping only switches unstable parameters to reference comparison; an object newly created each time still recomposes; `List` should still be replaced with `ImmutableList` |
+| "Strong skipping optimizes Lazy lists automatically" | List item reuse and state retention depend on `key` and are unrelated to skipping; without keys, additions and removals still mix up state |
+| "After lambda memoization, callbacks definitely read the latest value" | The memoization key is the captured variable; when the captured value is stale, behavior matches `remember`, so pay attention to closure capture timing |
+| "Adding `@Immutable` solves everything" | It is a **promise** to the compiler; if the object actually holds mutable fields, you get strange UI that fails to refresh, which is undefined behavior |
+| "Skipping means no recomposition happened" | Skipping means reusing the previous UI description; the parent still recomposed, only the child function body was not re-executed |
+| "Strong skipping can be disabled for easier debugging" | Since 2.0 it is the default behavior; team code should be designed against the default rules, and falling back to weak skipping amplifies performance problems |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能说出强跳过相对弱跳过的三项具体改动，并解释 lambda 记忆化解决了什么历史问题。
-- [ ] 拿到一份 `compose_compiler` 报告，能判断某个 Composable 为什么 `skippable = 0`。
-- [ ] 能说明为什么开了强跳过仍然必须给 `items` 传 `key`，并举出一个缺 key 导致的 bug。
-- [ ] 能区分"类型不稳定"与"实例每次都新"，并分别说出对应的修复手段。
+- [ ] Can name the three specific changes of strong skipping compared to weak skipping, and explain which historical problem lambda memoization solved.
+- [ ] Given a `compose_compiler` report, can tell why a particular Composable has `skippable = 0`.
+- [ ] Can explain why `items` still must be given a `key` with strong skipping enabled, and give an example of a bug caused by a missing key.
+- [ ] Can distinguish "the type is unstable" from "the instance is new every time", and name the corresponding fix for each.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

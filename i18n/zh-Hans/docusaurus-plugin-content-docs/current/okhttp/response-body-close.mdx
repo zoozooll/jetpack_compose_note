@@ -1,0 +1,142 @@
+---
+title: "响应体必须关闭：use / close 释放连接，否则连接池耗尽"
+sidebar_position: 28
+sidebar_label: "响应体必须关闭"
+description: "从 RealConnection 归还连接池的机制出发，讲清什么时候必须 close、哪些 API 会自动关闭，以及连接泄漏的排查方法。"
+---
+
+# 响应体必须关闭
+
+> 首页条目：**响应体必须关闭 —— use / close 释放连接，否则连接池耗尽**
+
+## 一、核心结论
+
+1. 一个 `ResponseBody` 背后是一条独占的 socket 连接。只有在 body 被读完或被 `close()` 之后，`RealConnection` 才会归还给连接池；否则它一直处于"占用中"，新请求只能新建连接。
+2. 连接池的默认容量是 `maxIdleConnections = 5`、`keepAliveDuration = 5 分钟`。泄漏的连接不是"空闲连接"，不会被淘汰，最终表现为 fd 耗尽、`SocketException: Too many open files` 或请求排队超时。
+3. `response.body.string()` / `bytes()` 会读完并自动关闭；而 `body.byteStream()`、`body.charStream()`、`body.source()`、`response.peekBody()` **都不会**关闭连接，必须自己 `use { }`。
+
+## 二、原理拆解
+
+### 2.1 关闭动作到底做了什么
+
+`ResponseBody.close()` 的实现是 `source.close()`，最终落到 `Exchange.bodyComplete()` / `Exchange.bodyComplete` 链路：把连接标记为可复用、从 `ExchangeFinder` 的活跃连接列表中释放，然后 `connectionPool.put(connection)` 把 `RealConnection` 放回空闲队列。
+
+未关闭时，`RealConnection` 的引用计数一直不为 0，`ConnectionPool` 里的 `cleanupRunnable` 也不会回收它——它不属于"空闲连接"，因此**永远不会被 5 分钟闲置淘汰**。
+
+### 2.2 OkHttp 各读取 API 的关闭语义
+
+| API | 是否读完 body | 是否关闭连接 | 使用建议 |
+| --- | --- | --- | --- |
+| `body.string()` | 是 | 是（内部 `use`） | 小体量文本，最省心 |
+| `body.bytes()` | 是 | 是 | 小体量二进制 |
+| `body.byteStream()` | 否 | 否 | 下载大文件，必须 `use { }` 包住 |
+| `body.charStream()` | 否 | 否 | 文本流式读取，必须 `use { }` |
+| `body.source()` | 否 | 否 | 交给上游解析器（如 `JsonReader`），由解析器关闭 |
+| `response.peekBody(n)` | 否（只读缓冲副本） | 否 | 日志打印，不消耗原 body，但仍需关闭原 body |
+| `response.close()` | — | 是（等价 `body.close()`） | 提前放弃响应时的兜底 |
+
+### 2.3 两种典型泄漏场景
+
+- **只看状态码就 return**：`if (response.code != 200) return Result.fail()`，错误响应的 body 从未被读取。这类泄漏最隐蔽，因为正常路径的压测完全看不出来。
+- **拦截器替换 body**：`chain.proceed()` 拿到响应后新建 `Response` 返回，却没有关闭原始 `response.body`。日志、加解密、Mock 拦截器最容易犯。
+
+排查手段是 `EventListener`：正常一次调用必然出现 `bodyComplete` 语义对应的 `responseBodyEnd` → `connectionReleased` → `callEnd`；若日志里只有 `callEnd` 而缺少 `connectionReleased`，基本可以判定 body 未关闭。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["client.newCall 发起请求"] --> B["ExchangeFinder 复用或新建 RealConnection"]
+    B --> C["拿到 Response 与 ResponseBody"]
+    C --> D{"业务如何使用 body"}
+    D -- "string 或 bytes" --> E["读完 自动 close"]
+    D -- "byteStream 或 source" --> F{"是否用 use 包裹"}
+    F -- "是" --> E
+    F -- "否" --> G["连接保持占用"]
+    D -- "只判断 code 就 return" --> G
+    G --> H["RealConnection 计数不归零"]
+    H --> I["无法 put 回 ConnectionPool"]
+    I --> J["新请求只能新建连接"]
+    J --> K["连接数持续增长 直至 fd 耗尽或排队超时"]
+    E --> L["connectionReleased"]
+    L --> M["put 回连接池 可被复用"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+下面的写法在错误分支上直接返回，错误响应体永远不会被关闭，是线上连接泄漏的头号来源。
+
+```kotlin
+// 反例：非 2xx 分支直接 return，错误 body 泄漏
+fun loadWrong(url: String): String? {
+    val response = client.newCall(Request.Builder().url(url).build()).execute()
+    if (!response.isSuccessful) {
+        return null          // body 未关闭，连接被永久占用
+    }
+    return response.body.string()
+}
+```
+
+正确写法一：无论成功失败，都用 `use` 包住整个响应。
+
+```kotlin
+// 正例：Response 实现了 Closeable，整体 use 包裹
+fun load(url: String): String? {
+    val request = Request.Builder().url(url).build()
+    return client.newCall(request).execute().use { response ->
+        if (!response.isSuccessful) {
+            // use 结束时会关闭 body，此处可安全返回
+            Log.w("HTTP", "code=${response.code} message=${response.message}")
+            return@use null
+        }
+        response.body.string()
+    }
+}
+```
+
+正确写法二：流式写入文件时逐层 `use`，保证异常路径也能关闭。
+
+```kotlin
+// 正例：下载大文件，body.byteStream 必须放在 use 中
+fun download(url: String, target: File) {
+    val request = Request.Builder().url(url).build()
+    client.newCall(request).execute().use { response ->
+        if (!response.isSuccessful) error("HTTP ${response.code}")
+        val total = response.body.contentLength()      // 可能为 -1
+        var written = 0L
+        response.body.byteStream().use { input ->      // 关键：关闭输入流即关闭连接
+            target.outputStream().use { output ->
+                val buffer = ByteArray(8 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read == -1) break
+                    output.write(buffer, 0, read)
+                    written += read
+                }
+            }
+        }
+        Log.d("HTTP", "downloaded=$written total=$total")
+    }
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 认为连接池会回收未关闭的连接 | 未关闭的连接是"活跃连接"而非"空闲连接"，`ConnectionPool` 的闲置淘汰逻辑管不到它 |
+| 只关闭成功分支的响应 | 错误响应同样持有 socket，健壮写法是 `execute().use { }` 一把梭 |
+| 以为 `peekBody` 之后不用关闭原 body | `peekBody` 只复制最多 `n` 字节到新 Buffer，原 body 仍需 `close()` |
+| 在拦截器里返回新 `Response` 却忘了关旧 body | 旧 body 对应连接泄漏，日志/加解密/Mock 拦截器最容易漏 |
+| 用 `response.close()` 代替读完 body | 可以释放连接，但如果本来要复用连接，提前关闭会导致该连接不复用，多一次 TCP/TLS 握手 |
+
+## 六、自测清单
+
+- [ ] 能列出 `string` / `bytes` / `byteStream` / `source` 四者在关闭语义上的差别。
+- [ ] 知道 `maxIdleConnections = 5`、`keepAliveDuration = 5 分钟` 是连接池默认值，并理解泄漏连接不受其约束。
+- [ ] 能写出 `execute().use { response -> }` 的标准模板，并在错误分支也保证关闭。
+- [ ] 会用 `EventListener` 的 `connectionReleased` 缺失现象判断连接泄漏。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

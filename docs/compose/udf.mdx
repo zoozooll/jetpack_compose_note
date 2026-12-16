@@ -1,96 +1,96 @@
 ---
-title: "单向数据流 UDF：ViewModel 持有状态，UI 只消费与回调"
+title: "Unidirectional Data Flow (UDF): ViewModel Holds State, UI Only Consumes and Sends Callbacks"
 sidebar_position: 7
-sidebar_label: "单向数据流 UDF"
-description: "单向数据流把\"状态从哪来、事件往哪去\"固定成一条单向链路，让 UI 变成状态的纯函数投影。"
+sidebar_label: "Unidirectional Data Flow (UDF)"
+description: "Unidirectional data flow fixes \"where state comes from and where events go\" into a single one-way chain, turning the UI into a pure function projection of state."
 ---
 
-# 单向数据流 UDF
+# Unidirectional Data Flow (UDF)
 
-> 首页条目：**单向数据流 UDF —— ViewModel 持有状态，UI 消费状态并回调事件**
+> Overview entry: **Unidirectional Data Flow (UDF) — ViewModel holds state, UI consumes state and sends events back**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. UDF 的核心是一条闭环：**UI 渲染状态 → 用户产生事件 → 事件交给 ViewModel → ViewModel 算出新状态 → UI 重新渲染**。链路上每一段都只有一个方向，没有反向写回。
-2. UI 层对状态**只读**，对事件**只发**。它能做的只有两件事：把 `UiState` 渲染出来，把用户意图包装成事件交出去。任何"UI 直接改状态"的写法都是在制造第二写入源。
-3. 状态应当是**不可变快照**：用 `data class UiState` 承载，ViewModel 通过 `StateFlow` 暴露。这样状态可以被比较、被缓存、被重放，也天然支持跳过无变化的重组。
+1. The core of UDF is one closed loop: **UI renders state → the user produces events → events are handed to the ViewModel → the ViewModel computes new state → the UI renders again**. Every link in the chain has exactly one direction, with no write-back in reverse.
+2. The UI layer is **read-only** toward state and **write-only** toward events. It can do only two things: render `UiState`, and wrap user intents into events and hand them off. Any "the UI modifies state directly" pattern is creating a second source of writes.
+3. State should be an **immutable snapshot**: carried by `data class UiState` and exposed by the ViewModel via `StateFlow`. This makes state comparable, cacheable, and replayable, and naturally supports skipping recomposition when nothing changed.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 数据流与事件流的分工
+### 2.1 Division of labor between the state stream and event stream
 
-| 流 | 方向 | 载体 | 变化频率 | 谁消费 |
+| Stream | Direction | Carrier | Change frequency | Who consumes it |
 | --- | --- | --- | --- | --- |
-| 状态流 | ViewModel → UI | `StateFlow<UiState>` | 随业务变化 | `collectAsStateWithLifecycle` |
-| 事件流 | UI → ViewModel | 函数调用 / `onEvent(e)` | 随用户操作 | ViewModel 内 `viewModelScope` |
-| 单次效果 | ViewModel → UI | `SharedFlow` / `Channel` | 一次性 | `LaunchedEffect` 收集后消费 |
+| State stream | ViewModel → UI | `StateFlow<UiState>` | As business data changes | `collectAsStateWithLifecycle` |
+| Event stream | UI → ViewModel | Function calls / `onEvent(e)` | As the user interacts | `viewModelScope` inside the ViewModel |
+| One-off effects | ViewModel → UI | `SharedFlow` / `Channel` | One-shot | Collected and consumed in `LaunchedEffect` |
 
-单次效果（弹 Toast、导航、震动）不该塞进 `UiState`：状态会被重复消费，重建后会重放，导致"旋屏后弹两次 Toast"。
+One-off effects (showing a Toast, navigation, vibration) shouldn't be stuffed into `UiState`: state gets consumed multiple times and replayed after recreation, leading to "two Toasts after rotating the screen".
 
-### 2.2 为什么不能双向
+### 2.2 Why not bidirectional
 
-双向绑定（UI 既读又写同一份状态）会带来三个问题：
+Two-way binding (the UI both reads and writes the same state) causes three problems:
 
-| 问题 | 表现 | UDF 的解法 |
+| Problem | Symptom | UDF's answer |
 | --- | --- | --- |
-| 写入源分散 | 同一字段被 UI 与 ViewModel 两处修改，顺序不确定 | 只有 ViewModel 能写 |
-| 状态不可重放 | 状态依赖操作历史，无法从快照恢复 | 状态由事件序列纯函数式推导 |
-| 难以测试 | 必须跑起界面才能验证逻辑 | 直接对 ViewModel 发事件、断言状态 |
+| Scattered write sources | The same field is modified in both the UI and the ViewModel, with non-deterministic order | Only the ViewModel can write |
+| State is not replayable | State depends on operation history and can't be restored from a snapshot | State is derived purely functionally from the event sequence |
+| Hard to test | You must launch the UI to verify logic | Send events directly to the ViewModel and assert on state |
 
-### 2.3 事件的组织方式
+### 2.3 Ways to organize events
 
-| 组织方式 | 写法 | 优点 | 缺点 |
+| Organization | Form | Pros | Cons |
 | --- | --- | --- | --- |
-| 多个独立回调 | `onKeywordChange`、`onRefresh`、`onRetry` | 简单、类型安全 | 参数多，接口膨胀 |
-| 密封接口单一入口 | `onEvent(NoteEvent.Refresh)` | 扩展方便，便于埋点 | 需要 `when` 分支穷举 |
-| 直接把 ViewModel 传进 UI | `screen(vm)` | 上手最快 | UI 与 ViewModel 强耦合，无法预览与测试 |
+| Multiple independent callbacks | `onKeywordChange`, `onRefresh`, `onRetry` | Simple, type-safe | Many parameters, interface bloat |
+| Single entry point with a sealed interface | `onEvent(NoteEvent.Refresh)` | Easy to extend, convenient for analytics | Requires exhaustive `when` branches |
+| Passing the ViewModel straight into the UI | `screen(vm)` | Fastest to get started | UI and ViewModel are tightly coupled, can't be previewed or tested |
 
-中小型页面用独立回调足够；事件多、需要统一埋点时用 `onEvent`。
+For small and medium screens, independent callbacks are enough; when there are many events or you need unified analytics, use `onEvent`.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["UiState 由 ViewModel 通过 StateFlow 暴露"] --> B["UI 收集状态并渲染"]
-    B --> C["用户点击或输入，产生 UiEvent"]
-    C --> D["UI 调用 onEvent 把意图交给 ViewModel"]
-    D --> E["ViewModel 在 viewModelScope 中处理"]
-    E --> F["调用仓库层或更新内部状态"]
-    F --> G["合并出新的 UiState 快照"]
+    A["UiState is exposed by the ViewModel via StateFlow"] --> B["UI collects state and renders"]
+    B --> C["User clicks or types, producing a UiEvent"]
+    C --> D["UI calls onEvent to hand the intent to the ViewModel"]
+    D --> E["ViewModel handles it in viewModelScope"]
+    E --> F["Calls the repository layer or updates internal state"]
+    F --> G["Merges a new UiState snapshot"]
     G --> A
 ```
 
-周而复始的闭环，任何一环都不能反向：UI 不写状态，ViewModel 不碰 UI。
+It's a repeating closed loop, and no link may run in reverse: the UI doesn't write state, and the ViewModel doesn't touch the UI.
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例演示两种破坏单向性的写法：UI 直接调用数据层，以及把一次性提示塞进状态对象。
+The counter-example demonstrates two ways to break unidirectionality: the UI calling the data layer directly, and one-off messages stuffed into the state object.
 
 ```kotlin
-// 反例 1：Composable 里直接调仓库，视图与数据层耦合
+// Counter-example 1: calling the repository directly in a composable couples the view to the data layer
 @Composable
 fun BadNoteList(repository: NoteRepository) {
     var notes by remember { mutableStateOf<List<Note>>(emptyList()) }
 
-    // 每次重组都可能触发一次拉取；错误处理、并发、缓存全部散落在 UI 里
+    // Every recomposition may trigger a fetch; error handling, concurrency, and caching all leak into the UI
     LaunchedEffect(Unit) {
-        notes = repository.fetchNotes()     // UI 直接写数据层结果
+        notes = repository.fetchNotes()     // The UI writes data-layer results directly
     }
 
     Column { notes.forEach { Text(it.title) } }
 }
 
-// 反例 2：一次性提示放进 UiState，重建后重放
+// Counter-example 2: a one-off message stored in UiState is replayed after recreation
 data class BadUiState(
     val notes: List<Note> = emptyList(),
-    val toastMessage: String? = null,      // 状态被多次读取 → 可能弹多次
+    val toastMessage: String? = null,      // State is read multiple times → the Toast may show more than once
 )
 ```
 
-正例一：用密封接口收敛事件，用不可变状态对象承载界面所需的一切。
+Correct example 1: funnel events through a sealed interface, and carry everything the screen needs in an immutable state object.
 
 ```kotlin
-// 正例 1：状态只读、事件单一入口
+// Correct example 1: read-only state, single entry point for events
 data class NoteUiState(
     val notes: List<Note> = emptyList(),
     val isLoading: Boolean = false,
@@ -105,7 +105,7 @@ sealed interface NoteEvent {
 
 class NoteViewModel(private val repository: NoteRepository) : ViewModel() {
     private val _uiState = MutableStateFlow(NoteUiState())
-    val uiState: StateFlow<NoteUiState> = _uiState.asStateFlow()   // 对外只读
+    val uiState: StateFlow<NoteUiState> = _uiState.asStateFlow()   // Read-only to the outside
 
     private var keyword = ""
 
@@ -113,7 +113,7 @@ class NoteViewModel(private val repository: NoteRepository) : ViewModel() {
         refresh()
     }
 
-    // 唯一写入口：UI 只能通过它表达意图
+    // The only write entry point: the UI can express intent only through it
     fun onEvent(event: NoteEvent) {
         when (event) {
             NoteEvent.Refresh -> refresh()
@@ -139,18 +139,18 @@ class NoteViewModel(private val repository: NoteRepository) : ViewModel() {
 }
 ```
 
-正例二演示 UI 层如何只做两件事：渲染状态、转发事件；一次性效果则走独立通道。
+Correct example 2 shows how the UI layer does only two things: render state and forward events; one-off effects travel on a separate channel.
 
 ```kotlin
-// 正例 2：UI 只渲染状态、只转发事件
+// Correct example 2: the UI only renders state and forwards events
 @Composable
 fun NoteRoute(viewModel: NoteViewModel = viewModel()) {
-    // 状态订阅带生命周期感知，后台自动停止收集
+    // State subscription is lifecycle-aware, automatically stopping collection in the background
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
     NoteScreen(
         state = uiState,
-        onEvent = viewModel::onEvent,     // 事件引用直接下沉，UI 不认识 ViewModel
+        onEvent = viewModel::onEvent,     // The event reference is passed down directly; the UI doesn't know the ViewModel
     )
 }
 
@@ -164,7 +164,7 @@ fun NoteScreen(
         when {
             state.isLoading -> CircularProgressIndicator()
             state.error != null -> Button(onClick = { onEvent(NoteEvent.Refresh) }) {
-                Text("重试：${state.error}")
+                Text("Retry: ${state.error}")
             }
             else -> LazyColumn {
                 items(state.notes, key = { it.id }) { note ->
@@ -177,43 +177,43 @@ fun NoteScreen(
     }
 }
 
-// 延伸：一次性效果用 Channel 转成 Flow，保证只被消费一次
+// Extension: convert one-off effects with a Channel to a Flow, guaranteeing they're consumed exactly once
 class EffectViewModel : ViewModel() {
     private val _effects = Channel<String>(Channel.BUFFERED)
-    val effects: Flow<String> = _effects.receiveAsFlow()   // 有且只有一个消费者
+    val effects: Flow<String> = _effects.receiveAsFlow()   // Exactly one consumer
 
     fun onSaved() {
-        viewModelScope.launch { _effects.send("已保存") }
+        viewModelScope.launch { _effects.send("Saved") }
     }
 }
 
 @Composable
 fun EffectHost(viewModel: EffectViewModel = viewModel(), snackbar: SnackbarHostState) {
     LaunchedEffect(viewModel) {
-        // 逐条消费，不放进 UiState，避免重建后重复弹
+        // Consume one by one, not stored in UiState, so they aren't replayed after recreation
         viewModel.effects.collect { message -> snackbar.showSnackbar(message) }
     }
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| "把 ViewModel 直接传给子组件更方便" | 子组件从此无法脱离 ViewModel 预览与测试；应传状态与回调 |
-| "单次提示放进 UiState 也没关系" | 状态会被重复读取，重建后重放；应使用 `Channel` 或 `SharedFlow` 的一次性通道 |
-| "UI 里 `remember` 一份状态副本更省事" | 副本与 ViewModel 状态会分叉；确实需要草稿时明确标注为临时状态并回写 |
-| "事件用 suspend 函数直接暴露给 UI" | 会让 UI 负责协程作用域与异常处理；应由 ViewModel 内部 `viewModelScope` 承担 |
-| "`StateFlow` 暴露 `MutableStateFlow` 也一样" | 暴露可变引用等于开放了第二个写入源，必须 `asStateFlow()` |
-| "事件处理写在 `LaunchedEffect` 里没问题" | 事件是用户触发的，应在回调中直接调用 `onEvent`，放 effect 里会重复触发 |
+| "Passing the ViewModel directly to child components is more convenient" | Child components then can't be previewed or tested without the ViewModel; pass state and callbacks instead |
+| "Putting one-off messages in UiState is fine" | State is read multiple times and replayed after recreation; use a one-shot channel such as `Channel` or `SharedFlow` |
+| "Keeping a `remember` copy of state in the UI is simpler" | The copy diverges from the ViewModel state; if you truly need a draft, mark it clearly as temporary state and write it back |
+| "Expose events directly to the UI as suspend functions" | That makes the UI responsible for the coroutine scope and exception handling; the ViewModel's internal `viewModelScope` should own that |
+| "Exposing `MutableStateFlow` is the same as `StateFlow`" | Exposing a mutable reference opens a second write source; always use `asStateFlow()` |
+| "Handling events inside `LaunchedEffect` is fine" | Events are user-triggered and should call `onEvent` directly in the callback; putting them in an effect causes repeated triggers |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能画出 UDF 的闭环，并指出"UI 写入状态"会在哪一环破坏它。
-- [ ] 能区分三种流：状态流、事件流、单次效果流，并说明各自合适的载体。
-- [ ] 能判断某个提示该放 `UiState` 还是 `Channel`，并解释原因。
-- [ ] 能写出一个不可变 `UiState` 加密封事件接口的 ViewModel，UI 层只接收 `state` 与 `onEvent`。
+- [ ] Can draw the UDF closed loop, and point out which link "the UI writing state" breaks.
+- [ ] Can distinguish the three kinds of streams: state stream, event stream, and one-off effect stream, and explain the right carrier for each.
+- [ ] Can decide whether a given message belongs in `UiState` or a `Channel`, and explain why.
+- [ ] Can write a ViewModel with an immutable `UiState` plus a sealed event interface, where the UI layer only receives `state` and `onEvent`.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

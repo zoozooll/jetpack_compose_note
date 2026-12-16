@@ -11,6 +11,7 @@
 
 import React from 'react';
 import clsx from 'clsx';
+import {translate} from '@docusaurus/Translate';
 import useIsBrowser from '@docusaurus/useIsBrowser';
 import IconLightMode from '@theme/Icon/LightMode';
 import IconDarkMode from '@theme/Icon/DarkMode';
@@ -37,11 +38,20 @@ function getNextColorMode(colorMode, respectPrefersColorScheme) {
 function getColorModeLabel(colorMode) {
   switch (colorMode) {
     case null:
-      return '跟随系统';
+      return translate({
+        id: 'theme.colorToggle.system',
+        message: 'System',
+      });
     case 'light':
-      return '浅色';
+      return translate({
+        id: 'theme.colorToggle.light',
+        message: 'Light',
+      });
     case 'dark':
-      return '深色';
+      return translate({
+        id: 'theme.colorToggle.dark',
+        message: 'Dark',
+      });
     default:
       throw new Error(`unexpected color mode ${colorMode}`);
   }
@@ -90,8 +100,20 @@ function ColorModeToggle({
           onChange(getNextColorMode(value, respectPrefersColorScheme))
         }
         disabled={!isBrowser}
-        title={`主题：${getColorModeLabel(value)}（点击切换）`}
-        aria-label={`切换主题（当前：${getColorModeLabel(value)}）`}>
+        title={translate(
+          {
+            id: 'theme.colorToggle.title',
+            message: 'Theme: {mode} (click to switch)',
+          },
+          {mode: getColorModeLabel(value)},
+        )}
+        aria-label={translate(
+          {
+            id: 'theme.colorToggle.ariaLabel',
+            message: 'Switch theme (current: {mode})',
+          },
+          {mode: getColorModeLabel(value)},
+        )}>
         <CurrentColorModeIcon />
       </button>
     </div>

@@ -1,134 +1,134 @@
 ---
-title: "线程与并发工具：@Volatile、synchronized、AtomicXxx 与 Mutex / Semaphore"
+title: "Threads & Concurrency Tools: @Volatile, synchronized, AtomicXxx, and Mutex / Semaphore"
 sidebar_position: 44
-sidebar_label: "线程与并发工具"
-description: "讲清 @Volatile 的可见性保证与原子性缺口、synchronized 与 @Synchronized 的字节码差异，以及协程侧 Mutex / Semaphore 用挂起替代阻塞的取舍。"
+sidebar_label: "Threads & Concurrency Tools"
+description: "Explains @Volatile's visibility guarantee and atomicity gap, the bytecode differences between synchronized and @Synchronized, and the coroutine-side trade-off of Mutex / Semaphore suspending instead of blocking."
 ---
 
-# 线程与并发工具
+# Threads & Concurrency Tools
 
-> 首页条目：**线程与并发工具 —— @Volatile、synchronized、AtomicXxx、Mutex / Semaphore**
+> Home entry: **Threads & Concurrency Tools — @Volatile, synchronized, AtomicXxx, Mutex / Semaphore**
 
-## 一、核心结论
+## 1. Core Takeaways
 
-1. `@Volatile` 只保证**可见性与禁止指令重排序**，不保证复合操作的原子性；`count++` 依然是"读-改-写"三步，多线程下必然丢更新。
-2. `synchronized(lock) { }` 是 Kotlin 的 inline 函数，编译后等价于 Java 的同步块；`@Synchronized` 标注在方法上则是对 `this`（或类）加锁，两者都**阻塞线程**，在协程里使用会占死线程。
-3. 协程侧应使用 `Mutex`（`withLock`）与 `Semaphore`（`withPermit`）：它们是**挂起**而不是阻塞，等待时不占用线程；但注意 `Mutex` **不可重入**，且只对使用同一个 `Mutex` 实例的代码生效。
+1. `@Volatile` only guarantees **visibility and forbids instruction reordering**; it does not guarantee atomicity of compound operations. `count++` is still a three-step "read-modify-write", so under multithreading updates are inevitably lost.
+2. `synchronized(lock) { }` is a Kotlin inline function that compiles to the equivalent of a Java synchronized block; `@Synchronized` on a method locks on `this` (or the class). Both **block the thread**, so using them inside coroutines will tie up the thread.
+3. On the coroutine side, prefer `Mutex` (`withLock`) and `Semaphore` (`withPermit`): they **suspend** rather than block, so waiting does not occupy a thread. Note however that `Mutex` is **not reentrant** and only protects code that uses the same `Mutex` instance.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 1. 三种保证的层次
+### 1. The Three Levels of Guarantees
 
-| 保证 | 由什么提供 | 说明 |
+| Guarantee | Provided by | Notes |
 | --- | --- | --- |
-| 可见性 | `@Volatile`、`synchronized`、原子类 | 一个线程的写入对其他线程可见 |
-| 原子性 | `AtomicXxx`、`synchronized`、锁 | "读-改-写"整体不可被打断 |
-| 有序性 | `@Volatile`、锁 | 禁止编译器与 CPU 重排序 |
+| Visibility | `@Volatile`, `synchronized`, atomic classes | A write by one thread is visible to other threads |
+| Atomicity | `AtomicXxx`, `synchronized`, locks | The whole "read-modify-write" cannot be interrupted |
+| Ordering | `@Volatile`, locks | Prevents reordering by the compiler and CPU |
 
-`@Volatile` 只覆盖第一与第三项。它最常见的正确用途是"**状态标记**"：一个线程写 `running = false`，另一个线程的循环能及时读到。而"用 `@Volatile` 做计数器"是错误的，因为 `++` 不是原子操作。
+`@Volatile` only covers the first and third items. Its most common correct use is as a **status flag**: one thread writes `running = false`, and a loop in another thread sees it promptly. Using `@Volatile` for a counter is wrong, because `++` is not an atomic operation.
 
-### 2. Kotlin 并发工具对照
+### 2. Kotlin Concurrency Tools Comparison
 
-| 工具 | 包 | 是否阻塞线程 | 可重入 | 适用场景 |
+| Tool | Package | Blocks thread? | Reentrant | Use case |
 | --- | --- | --- | --- | --- |
-| `@Volatile` | `kotlin.jvm` | 否 | 不适用 | 状态标记、双重检查锁的实例字段 |
-| `synchronized(lock) { }` | `kotlin`（stdlib） | 是 | 是（基于监视器） | 短临界区、必须原子的复合操作 |
-| `@Synchronized` | `kotlin.jvm` | 是 | 是 | 整个方法都是临界区 |
-| `AtomicInteger` / `AtomicReference` | `java.util.concurrent.atomic` | 否（CAS 自旋） | 不适用 | 计数器、无锁状态更新 |
-| `kotlinx.coroutines.sync.Mutex` | coroutines | 否（挂起） | **否** | 协程内互斥访问共享资源 |
-| `kotlinx.coroutines.sync.Semaphore` | coroutines | 否（挂起） | 不适用 | 限制并发数，如最多 3 个并发请求 |
-| `Dispatchers.Default` / `IO` | coroutines | — | — | 决定在哪个线程池执行，不解决竞争 |
+| `@Volatile` | `kotlin.jvm` | No | N/A | Status flags, instance fields of double-checked locking |
+| `synchronized(lock) { }` | `kotlin` (stdlib) | Yes | Yes (monitor-based) | Short critical sections, compound operations that must be atomic |
+| `@Synchronized` | `kotlin.jvm` | Yes | Yes | The entire method is a critical section |
+| `AtomicInteger` / `AtomicReference` | `java.util.concurrent.atomic` | No (CAS spin) | N/A | Counters, lock-free state updates |
+| `kotlinx.coroutines.sync.Mutex` | coroutines | No (suspends) | **No** | Mutual exclusion for shared resources inside coroutines |
+| `kotlinx.coroutines.sync.Semaphore` | coroutines | No (suspends) | N/A | Limiting concurrency, e.g. at most 3 concurrent requests |
+| `Dispatchers.Default` / `IO` | coroutines | — | — | Decide which thread pool runs the work; does not solve races |
 
-`Semaphore(permits, acquiredPermits)` 的第二个参数可以让初始已占用的许可数不为 0，用于"先占位再释放"的场景。
+The second parameter of `Semaphore(permits, acquiredPermits)` lets the initial number of acquired permits be nonzero, which is useful for "reserve first, release later" scenarios.
 
-### 3. synchronized 与 Mutex 的语义差别
+### 3. Semantic Differences Between synchronized and Mutex
 
-`synchronized` 是 JVM 监视器：拿不到锁时线程进入 `BLOCKED` 状态，线程被**挂起在操作系统层面**，无法复用来跑其他协程任务。在 `Dispatchers.Default`（线程数 = CPU 核数，至少 2）上做阻塞等待，很容易把整个线程池堵死。
+`synchronized` is a JVM monitor: when the lock is unavailable the thread enters the `BLOCKED` state, and the thread is **suspended at the OS level** and cannot be reused to run other coroutine tasks. Blocking on `Dispatchers.Default` (thread count = CPU cores, at least 2) can easily clog the entire thread pool.
 
-`Mutex` 是协程原语：拿不到锁时当前协程**挂起**，线程立刻回去执行其他任务；锁释放后协程被恢复。因此协程里访问共享资源应优先用 `Mutex`。
+`Mutex` is a coroutine primitive: when the lock is unavailable the current coroutine **suspends**, and the thread immediately goes back to running other tasks; once the lock is released the coroutine resumes. Therefore, accessing shared resources inside coroutines should prefer `Mutex`.
 
-但 `Mutex` 的一个坑是**不可重入**：同一个协程重复 `withLock` 会死锁（因为它不会识别"我已经持有锁"）。而 `synchronized` 可以重入，这是行为差异而非 bug。
+However, one pitfall of `Mutex` is that it is **not reentrant**: calling `withLock` again from the same coroutine deadlocks (it does not recognize "I already hold the lock"). `synchronized`, by contrast, is reentrant; this is a behavioral difference, not a bug.
 
-### 4. 线程池的默认参数
+### 4. Default Thread Pool Parameters
 
-| 调度器 | 并行度 | 何时用 |
+| Dispatcher | Parallelism | When to use |
 | --- | --- | --- |
-| `Dispatchers.Default` | `max(2, CPU 核数)` | CPU 密集计算 |
-| `Dispatchers.IO` | 64（可由 `kotlinx.coroutines.io.parallelism` 调整） | 阻塞 IO |
-| `Dispatchers.Main` | 1（主线程） | UI 更新 |
-| `Dispatchers.Unconfined` | 不切换 | 测试、特殊场景，慎用 |
+| `Dispatchers.Default` | `max(2, CPU cores)` | CPU-intensive computation |
+| `Dispatchers.IO` | 64 (configurable via `kotlinx.coroutines.io.parallelism`) | Blocking IO |
+| `Dispatchers.Main` | 1 (main thread) | UI updates |
+| `Dispatchers.Unconfined` | No thread switch | Tests and special cases; use with caution |
 
-所以"`Dispatchers.Default` 上开 100 个协程就并行 100 个"是错的：真正的并行度受线程数限制，超出的协程会排队。
+So "launching 100 coroutines on `Dispatchers.Default` gives 100-way parallelism" is wrong: real parallelism is limited by the number of threads, and excess coroutines queue up.
 
-## 三、执行流程图
+## 3. Execution Flow Diagram
 
 ```mermaid
 flowchart TD
-    A["多个协程需要访问同一份共享状态"] --> B{"是否在协程内"}
-    B -- "是" --> C{"等待会很久吗"}
-    C -- "可能很久" --> D["Mutex.withLock 挂起等待，线程去跑别的任务"]
-    C -- "极短临界区" --> E["可用 synchronized，但要意识到它阻塞线程"]
-    B -- "否，纯 JVM 线程" --> F{"操作是单个变量的读写吗"}
-    F -- "是，且只需可见性" --> G["@Volatile 足够"]
-    F -- "是，但需要计数或 CAS" --> H["AtomicInteger / AtomicReference"]
-    F -- "否，多步复合操作" --> I["synchronized 或显式锁"]
-    D --> J["临界区结束自动释放"]
+    A["Multiple coroutines need to access the same shared state"] --> B{"Is this inside a coroutine?"}
+    B -- "Yes" --> C{"Could the wait be long?"}
+    C -- "Possibly long" --> D["Mutex.withLock suspends the wait, the thread runs other tasks"]
+    C -- "Very short critical section" --> E["synchronized is fine, but remember it blocks the thread"]
+    B -- "No, plain JVM threads" --> F{"Is the operation a single variable read/write?"}
+    F -- "Yes, and only visibility is needed" --> G["@Volatile is enough"]
+    F -- "Yes, but counting or CAS is needed" --> H["AtomicInteger / AtomicReference"]
+    F -- "No, multi-step compound operation" --> I["synchronized or an explicit lock"]
+    D --> J["Automatically released when the critical section ends"]
     E --> J
-    G --> K["注意：不能用于 count++ 这类复合操作"]
+    G --> K["Note: cannot be used for compound operations like count++"]
     H --> J
     I --> J
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-### 反例 1：用 @Volatile 做计数器
+### Anti-pattern 1: Using @Volatile as a counter
 
 ```kotlin
-// 反例：@Volatile 不保证原子性，count++ 是读-改-写三步
+// Anti-pattern: @Volatile does not guarantee atomicity; count++ is a three-step read-modify-write
 class Counter {
     @Volatile
     var count = 0
 
     fun inc() {
-        count++   // 多线程下会丢更新，结果小于线程数 × 循环次数
+        count++   // Under multithreading updates are lost; the result is less than threads x loop count
     }
 }
 ```
 
-### 反例 2：在协程里用 synchronized 做长等待
+### Anti-pattern 2: Using synchronized for a long wait inside a coroutine
 
 ```kotlin
-// 反例：临界区里有挂起调用或耗时 IO，阻塞的是整个线程
+// Anti-pattern: calling a suspending function or slow IO inside the critical section blocks the whole thread
 suspend fun fetch() {
     synchronized(lock) {
-        val data = api.load()   // 挂起期间仍持有监视器锁
+        val data = api.load()   // Still holds the monitor lock while suspended
         cache = data
     }
 }
 ```
 
-### 正例 1：状态标记用 @Volatile
+### Good Pattern 1: Use @Volatile for a status flag
 
 ```kotlin
-// 只需要"另一个线程能及时看到停止信号"，@Volatile 就够
+// Only needing "another thread sees the stop signal promptly" is enough reason for @Volatile
 class Worker : Runnable {
     @Volatile
     private var running = true
 
-    fun stop() { running = false }   // 单个布尔赋值是原子的
+    fun stop() { running = false }   // A single boolean assignment is atomic
 
     override fun run() {
-        while (running) {             // 每轮都能读到最新值，不会被缓存
+        while (running) {             // Each iteration reads the latest value, never cached
             doWork()
         }
     }
 }
 ```
 
-### 正例 2：计数与状态更新用原子类
+### Good Pattern 2: Use atomic classes for counting and state updates
 
 ```kotlin
-// 原子类通过 CAS 保证"读-改-写"整体原子，且不阻塞线程
+// Atomic classes use CAS to make the whole read-modify-write atomic without blocking threads
 class Stats {
     private val count = AtomicInteger(0)
     private val maxValue = AtomicInteger(0)
@@ -137,19 +137,19 @@ class Stats {
     fun inc() = count.incrementAndGet()
 
     fun transitTo(next: State): Boolean =
-        state.compareAndSet(state.get(), next)   // 失败说明已被别人改过
+        state.compareAndSet(state.get(), next)   // Failure means someone else changed it first
 
-    // 需要基于旧值计算新值时用 updateAndGet，内部会重试
+    // When the new value depends on the old one, use updateAndGet; it retries internally
     fun keepMax(v: Int) = maxValue.updateAndGet { current -> maxOf(current, v) }
 }
 ```
 
-### 正例 3：复合操作用 synchronized
+### Good Pattern 3: Use synchronized for compound operations
 
 ```kotlin
 class Account(private var balance: Long) {
 
-    // 检查与扣减必须是一个原子操作，否则并发下会透支
+    // The check and deduction must be a single atomic operation, otherwise concurrent calls can overdraw
     fun withdraw(amount: Long): Boolean = synchronized(this) {
         if (balance >= amount) {
             balance -= amount
@@ -159,7 +159,7 @@ class Account(private var balance: Long) {
         }
     }
 
-    // 方法级同步，锁对象是 this
+    // Method-level synchronization; the lock object is this
     @Synchronized
     fun deposit(amount: Long) {
         balance += amount
@@ -167,7 +167,7 @@ class Account(private var balance: Long) {
 }
 ```
 
-### 正例 4：协程内用 Mutex 保护共享状态
+### Good Pattern 4: Protect shared state with Mutex inside coroutines
 
 ```kotlin
 class Cache {
@@ -175,46 +175,46 @@ class Cache {
     private val map = mutableMapOf<String, String>()
 
     suspend fun get(key: String): String = mutex.withLock {
-        // withLock 在 finally 中一定 unlock，异常也不会漏锁
+        // withLock always unlocks in a finally block, so locks are never leaked on exceptions
         map[key] ?: loadFromDisk(key).also { map[key] = it }
     }
 }
 ```
 
-注意 `withLock` 的 lambda 是 `suspend` 的，所以里面可以安全地调用挂起函数——这正是它优于 `synchronized` 的地方。
+Note that the lambda passed to `withLock` is `suspend`, so you can safely call suspending functions inside it — that is exactly where it beats `synchronized`.
 
-### 正例 5：Semaphore 限制并发数
+### Good Pattern 5: Limit concurrency with Semaphore
 
 ```kotlin
-// 最多同时 3 个下载任务，其余协程挂起等待许可
+// At most 3 download tasks at once; other coroutines suspend waiting for a permit
 private val semaphore = Semaphore(permits = 3)
 
 suspend fun download(url: String): ByteArray =
     semaphore.withPermit {
-        // 无论成功或异常都会归还许可
+        // The permit is returned whether it succeeds or throws
         api.fetchBytes(url)
     }
 ```
 
-Mutex 还有一条与 `synchronized` 不同的规则：它**不可重入**，同一协程重复 `withLock` 会死锁，因此要把逻辑拆成"加锁的公开方法"与"不加锁的内部方法"两层。
+`Mutex` has one more rule that differs from `synchronized`: it is **not reentrant**, so calling `withLock` again from the same coroutine deadlocks. Therefore split the logic into two layers: a public method that takes the lock and internal methods that do not.
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| `@Volatile` 能保证线程安全 | 只保证可见性与禁止重排序，复合操作仍需要锁或原子类 |
-| `synchronized` 在协程里同样安全 | 它阻塞线程而非挂起协程，临界区内有挂起调用会占死线程 |
-| `Mutex` 与 `synchronized` 一样可重入 | `Mutex` 不可重入，同一协程重复 `withLock` 会死锁 |
-| 原子类在所有场景都比锁快 | 高竞争下 CAS 自旋开销可能超过锁；临界区复杂时锁更合适 |
-| `Dispatchers.Default` 的并行度等于协程数 | 并行度等于线程数，超出的协程排队等待 |
+| `@Volatile` guarantees thread safety | It only guarantees visibility and forbids reordering; compound operations still need locks or atomic classes |
+| `synchronized` is equally safe inside coroutines | It blocks threads instead of suspending coroutines; suspending calls inside the critical section tie up the thread |
+| `Mutex` is reentrant like `synchronized` | `Mutex` is not reentrant; calling `withLock` again from the same coroutine deadlocks |
+| Atomic classes are faster than locks in every scenario | Under high contention, CAS spinning can cost more than locks; locks are better for complex critical sections |
+| `Dispatchers.Default` parallelism equals the number of coroutines | Parallelism equals the number of threads; excess coroutines wait in a queue |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能准确说出 `@Volatile` 提供了哪两项保证、缺失的是哪一项。
-- [ ] 能对比 `synchronized` 与 `Mutex.withLock` 在"阻塞 / 挂起"上的差异及后果。
-- [ ] 知道 `Mutex` 不可重入，并能给出拆分内部方法的写法。
-- [ ] 能说出 `Dispatchers.Default` 与 `Dispatchers.IO` 的默认并行度来源。
+- [ ] Can accurately state which two guarantees `@Volatile` provides and which one is missing.
+- [ ] Can compare `synchronized` and `Mutex.withLock` on "blocking vs suspending" and describe the consequences.
+- [ ] Knows that `Mutex` is not reentrant and can show how to split out internal methods.
+- [ ] Can explain where the default parallelism of `Dispatchers.Default` and `Dispatchers.IO` comes from.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

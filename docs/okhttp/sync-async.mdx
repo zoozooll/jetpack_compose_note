@@ -1,111 +1,111 @@
 ---
-title: "同步与异步请求：execute 阻塞线程，enqueue 走 Dispatcher 线程池"
+title: "Sync & Async Requests: execute Blocks the Thread, enqueue Uses the Dispatcher Thread Pool"
 sidebar_position: 5
-sidebar_label: "同步与异步请求"
-description: "对比 execute 与 enqueue 的线程行为、异常路径与并发上限，讲清 Dispatcher 的 64 与 5 两个默认值是怎么限制并发的。"
+sidebar_label: "Sync & Async Requests"
+description: "Compares execute and enqueue in thread behavior, exception paths, and concurrency limits, and explains how the Dispatcher defaults of 64 and 5 throttle concurrency."
 ---
 
-# 同步与异步请求
+# Sync & Async Requests
 
-> 首页条目：**同步与异步请求 —— execute() 阻塞线程、enqueue() + Callback 回调切线程**
+> Home entry: **Sync & Async Requests — execute() blocks the thread, enqueue() + Callback switches threads**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. `execute()` 在**调用线程**上同步跑完整条链，Android 主线程直接调用会抛 `NetworkOnMainThreadException`；它只能在已经处于后台线程时使用。
-2. `enqueue()` 立刻返回，任务交给 `Dispatcher` 的 `executorService` 执行，`Callback` 在**后台线程**回调，不会帮你切回主线程，界面更新必须自己 `withContext(Main)` 或 `runOnUiThread`。
-3. `Dispatcher` 默认 `maxRequests = 64`、`maxRequestsPerHost = 5`：超出部分进入 `readyAsyncCalls` 队列等待，前一个完成才出队，所以"同时发 100 个请求"并不等于 100 个并发连接。
+1. `execute()` runs the entire chain synchronously on the **calling thread**; calling it directly on the Android main thread throws `NetworkOnMainThreadException`, so it can only be used when already on a background thread.
+2. `enqueue()` returns immediately and hands the task to the `Dispatcher`'s `executorService`; the `Callback` fires on a **background thread** and does not switch back to the main thread for you, so UI updates must use `withContext(Main)` or `runOnUiThread` yourself.
+3. The `Dispatcher` defaults to `maxRequests = 64` and `maxRequestsPerHost = 5`: excess requests wait in the `readyAsyncCalls` queue and only dequeue as earlier ones finish, so "firing 100 requests at once" does not mean 100 concurrent connections.
 
-## 二、原理拆解
+## 2. How It Works
 
-两种调用方式在整条链上的差别集中在"谁来等结果"：
+The difference between the two call styles along the whole chain comes down to "who waits for the result":
 
-| 维度 | `execute()` | `enqueue(callback)` |
+| Dimension | `execute()` | `enqueue(callback)` |
 | --- | --- | --- |
-| 执行线程 | 调用方线程，全程阻塞 | `Dispatcher` 线程池，立即返回 |
-| 结果返回 | 方法返回值 | `onResponse` / `onFailure` 回调 |
-| 异常处理 | 直接抛 `IOException` | 通过 `onFailure` 传递，不会抛给调用方 |
-| 主线程可用 | 不可用，抛 `NetworkOnMainThreadException` | 可用，回调需自行切主线程 |
-| 并发控制 | 不受 `Dispatcher` 限制，自己起多少线程就多少并发 | 受 `maxRequests` 与 `maxRequestsPerHost` 约束 |
-| 适用场景 | 已经在 IO 线程的协程、后台任务、测试 | Android UI 触发、需要排队限流的业务 |
+| Executing thread | Caller's thread, blocks the whole way | `Dispatcher` thread pool, returns immediately |
+| Result delivery | Method return value | `onResponse` / `onFailure` callbacks |
+| Exception handling | Throws `IOException` directly | Delivered via `onFailure`, never thrown to the caller |
+| Usable on main thread | No; throws `NetworkOnMainThreadException` | Yes; the callback must switch to the main thread itself |
+| Concurrency control | Not limited by `Dispatcher`; as many concurrent calls as threads you start | Bounded by `maxRequests` and `maxRequestsPerHost` |
+| Good for | Coroutines already on an IO thread, background jobs, tests | Android UI triggers, workloads needing queuing and rate limiting |
 
-`Dispatcher` 的内部结构值得记住：
+`Dispatcher`'s internals are worth remembering:
 
-- `maxRequests = 64`：全局同时在跑的异步请求上限。
-- `maxRequestsPerHost = 5`：同一 `host` 上的并发上限，防止单域名打满。
-- 线程池是 `SynchronousQueue` + 无上限线程数 + 60 秒空闲回收：请求量上来时线程会增长，空闲后自动回收。
-- `queuedCalls()` 与 `runningCalls()` 可以观测排队与执行中的 `Call`，配合 `Request.tag()` 能定位是谁在占坑。
+- `maxRequests = 64`: global cap on async requests running at the same time.
+- `maxRequestsPerHost = 5`: concurrency cap on the same `host`, preventing one domain from saturating everything.
+- The thread pool is a `SynchronousQueue` + unbounded thread count + 60-second idle reclamation: threads grow as request volume rises and are reclaimed automatically when idle.
+- `queuedCalls()` and `runningCalls()` let you observe queued and running `Call`s; combined with `Request.tag()` you can identify who is holding a slot.
 
-这也解释了为什么"给每个接口都 `enqueue`"比"自己起线程 `execute`"更稳：前者有全局与单域两道上限，后者完全取决于业务代码的线程管理质量。
+This also explains why "calling `enqueue` for every endpoint" is more stable than "spinning up a thread and calling `execute`": the former has both global and per-domain caps, while the latter depends entirely on how well the business code manages threads.
 
-需要注意 `maxRequestsPerHost = 5` 对 HTTP/1.1 是合理保护，但在 HTTP/2 多路复用场景下会白白限制吞吐——同域所有请求其实共享一个连接，5 这个值往往偏低，需要按业务调大。
+Note that `maxRequestsPerHost = 5` is reasonable protection for HTTP/1.1, but under HTTP/2 multiplexing it needlessly limits throughput — all requests to the same domain actually share one connection, and 5 is often too low, so raise it based on your workload.
 
-### 回调线程与结果顺序
+### Callback Thread and Result Ordering
 
-`enqueue` 的回调线程不是固定的某一条，而是 `Dispatcher` 线程池里当前执行该 `Call` 的线程，因此：
+The callback thread for `enqueue` is not some fixed thread; it is whichever `Dispatcher` pool thread is currently executing that `Call`, so:
 
-- 回调里既不能假设自己在主线程，也不能假设与其他回调串行执行；
-- 同一个 `Call` 的 `onResponse` 与 `onFailure` 只会调用其中一个，且只调用一次；
-- 若在回调里继续串请求，此刻已经在线程池内，可以直接 `execute()` 同步执行，省掉一次排队。
+- In a callback you can assume neither that you are on the main thread nor that other callbacks run serially with you;
+- For a given `Call`, only one of `onResponse` and `onFailure` is called, and only once;
+- If you chain another request inside a callback, you are already inside the pool, so you can call `execute()` synchronously and save a queue round-trip.
 
-"请求完成顺序"与"发起顺序"无关：并发请求谁先返回谁先回调，需要保序时要自己携带序号，或改用挂起函数串行等待。
+"Completion order" is unrelated to "initiation order": with concurrent requests, whichever returns first calls back first. If you need ordering, carry a sequence number yourself or switch to suspend functions and wait serially.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 sequenceDiagram
-    participant UI as "主线程 UI"
-    participant D as "Dispatcher 线程池"
+    participant UI as "Main thread UI"
+    participant D as "Dispatcher thread pool"
     participant C as "RealCall"
-    participant S as "服务器"
-    participant CB as "Callback 回调线程"
-    UI->>C: "enqueue 立即返回 不阻塞"
-    C->>D: "提交 AsyncCall 任务"
-    D->>D: "检查 maxRequests 64 与 perHost 5"
-    D->>D: "超出限制则进入 readyAsyncCalls 排队"
-    D->>C: "有空位后开始执行 execute"
-    C->>S: "建立或复用连接 写出请求"
-    S-->>C: "返回响应"
-    C->>CB: "在后台线程回调 onResponse"
-    CB->>UI: "自行切换主线程更新界面"
-    C->>CB: "出现 IOException 时回调 onFailure"
+    participant S as "Server"
+    participant CB as "Callback thread"
+    UI->>C: "enqueue returns immediately without blocking"
+    C->>D: "Submit AsyncCall task"
+    D->>D: "Check maxRequests 64 and perHost 5"
+    D->>D: "Over the limit, queue in readyAsyncCalls"
+    D->>C: "Start execute once a slot is free"
+    C->>S: "Establish or reuse connection, write request"
+    S-->>C: "Return response"
+    C->>CB: "Invoke onResponse on a background thread"
+    CB->>UI: "Switch to main thread to update UI"
+    C->>CB: "Invoke onFailure on IOException"
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From the Problematic Version to the Correct Version
 
-反例：在主线程同步请求，以及在回调里直接更新界面。
+Counter-example: making a synchronous request on the main thread, and updating the UI directly in a callback.
 
 ```kotlin
-// 反例一：主线程直接 execute，Android 上抛 NetworkOnMainThreadException
+// Counter-example 1: calling execute directly on the main thread throws NetworkOnMainThreadException on Android
 fun loadOnMain() {
-    val response = client.newCall(request).execute()   // 直接崩
+    val response = client.newCall(request).execute()   // Crashes immediately
     textView.text = response.body?.string()
 }
 
-// 反例二：回调在后台线程，直接改 View 抛 CalledFromWrongThreadException
+// Counter-example 2: callbacks run on a background thread; touching a View throws CalledFromWrongThreadException
 client.newCall(request).enqueue(object : Callback {
     override fun onFailure(call: Call, e: IOException) {
-        textView.text = "失败"      // 后台线程操作 UI
+        textView.text = "Failed"      // Touching UI from a background thread
     }
 
     override fun onResponse(call: Call, response: Response) {
-        // 没有 use，异常分支上响应体不会关闭
-        textView.text = response.body?.string()   // 同样是后台线程
+        // No use block, so the response body isn't closed on the exception path
+        textView.text = response.body?.string()   // Also a background thread
     }
 })
 ```
 
-正例一：`enqueue` + 回调切主线程，并保证响应体关闭。
+Good example 1: `enqueue` + switch to the main thread in the callback, while guaranteeing the response body is closed.
 
 ```kotlin
-// 正例一：回调线程不确定，统一 post 到主线程
+// Good example 1: callback thread is unspecified; always post to the main thread
 fun loadAsync(onResult: (String) -> Unit) {
     client.newCall(request).enqueue(object : Callback {
         override fun onFailure(call: Call, e: IOException) {
-            mainHandler.post { onResult("网络异常：${e.message}") }
+            mainHandler.post { onResult("Network error: ${e.message}") }
         }
 
         override fun onResponse(call: Call, response: Response) {
-            // use 保证无论成功失败都会关闭响应体
+            // use guarantees the response body is closed on both success and failure
             val text = response.use { it.body?.string().orEmpty() }
             mainHandler.post { onResult(text) }
         }
@@ -113,10 +113,10 @@ fun loadAsync(onResult: (String) -> Unit) {
 }
 ```
 
-正例二：已经在后台线程（协程 IO）时用 `execute()`，代码更直白且异常可控。
+Good example 2: when already on a background thread (coroutine IO), use `execute()`; the code is more straightforward and exceptions are controllable.
 
 ```kotlin
-// 正例二：在 IO 线程同步执行，异常可以 try-catch 精确处理
+// Good example 2: execute synchronously on an IO thread so exceptions can be handled precisely with try-catch
 suspend fun loadProfile(): String = withContext(Dispatchers.IO) {
     client.newCall(request).execute().use { response ->
         if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
@@ -124,33 +124,33 @@ suspend fun loadProfile(): String = withContext(Dispatchers.IO) {
     }
 }
 
-// 正例三：按需放宽单域并发，避免 HTTP/2 下被 5 个名额卡死
+// Good example 3: relax per-domain concurrency as needed to avoid being throttled by 5 slots under HTTP/2
 val client = OkHttpClient.Builder()
     .dispatcher(Dispatcher().apply {
-        maxRequests = 64            // 全局并发
-        maxRequestsPerHost = 16     // 同域并发，配合 HTTP/2 多路复用
+        maxRequests = 64            // Global concurrency
+        maxRequestsPerHost = 16     // Per-domain concurrency, paired with HTTP/2 multiplexing
     })
     .build()
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| `enqueue` 的回调在主线程 | 回调发生在 `Dispatcher` 的后台线程，界面操作必须自己切主线程 |
-| `enqueue` 能立刻发起网络连接 | 超过 `maxRequests` 或 `maxRequestsPerHost` 时会先排队，真正开始时间不确定 |
-| `execute` 与 `enqueue` 只是写法差异 | `execute` 阻塞调用线程且不受并发限制，`enqueue` 受 `Dispatcher` 两道闸门约束 |
-| `enqueue` 的异常会抛出到调用处 | 网络异常走 `onFailure`，不会在调用点抛，容易漏掉错误分支 |
-| 每个接口都 `enqueue` 就一定高效 | 同域 5 个并发上限会让大量请求排队，需按业务调整 `maxRequestsPerHost` |
-| 回调里读 body 不需要关闭 | 只要没读完全部内容就必须 `close()`，否则连接被丢弃 |
+| `enqueue` callbacks run on the main thread | Callbacks run on `Dispatcher` background threads; UI work must switch to the main thread yourself |
+| `enqueue` starts the network connection immediately | When `maxRequests` or `maxRequestsPerHost` is exceeded, the call queues first; the actual start time is uncertain |
+| `execute` and `enqueue` are just syntax differences | `execute` blocks the calling thread and isn't concurrency-limited; `enqueue` is bounded by the `Dispatcher`'s two gates |
+| Exceptions from `enqueue` are thrown at the call site | Network errors go to `onFailure` and are never thrown at the call site, so it's easy to miss the error branch |
+| Calling `enqueue` for every endpoint is guaranteed to be efficient | The 5-per-domain cap makes many requests queue up; tune `maxRequestsPerHost` for your workload |
+| Reading the body in a callback doesn't need closing | Unless you've read the entire content, you must `close()` it, otherwise the connection is discarded |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能说出 `execute()` 抛在主线程的异常类名，以及它能在哪些线程使用。
-- [ ] 能解释 `Dispatcher` 的 `maxRequests` 与 `maxRequestsPerHost` 默认值及排队行为。
-- [ ] 能写出带 `use` 且正确切主线程的 `enqueue` 回调。
-- [ ] 知道 HTTP/2 场景下为什么要调大 `maxRequestsPerHost`。
+- [ ] Name the exception class `execute()` throws on the main thread, and which threads it can be used on.
+- [ ] Explain the defaults of `Dispatcher`'s `maxRequests` and `maxRequestsPerHost` and the queuing behavior.
+- [ ] Write an `enqueue` callback that uses `use` and correctly switches to the main thread.
+- [ ] Know why `maxRequestsPerHost` should be raised in HTTP/2 scenarios.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

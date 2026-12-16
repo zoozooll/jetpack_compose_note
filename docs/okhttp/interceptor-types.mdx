@@ -1,77 +1,77 @@
 ---
-title: "拦截器分类：应用拦截器与网络拦截器"
+title: "Interceptor Types: Application Interceptors vs Network Interceptors"
 sidebar_position: 10
-sidebar_label: "拦截器分类"
-description: "从执行位置与调用次数两个维度区分 addInterceptor 与 addNetworkInterceptor，并给出各自的选型标准。"
+sidebar_label: "Interceptor Types"
+description: "Distinguishes addInterceptor from addNetworkInterceptor along the two dimensions of execution position and invocation count, and gives selection criteria for each."
 ---
 
-# 拦截器分类
+# Interceptor Types
 
-> 首页条目：**拦截器分类 —— 应用拦截器 vs 网络拦截器：执行位置与调用次数差异**
+> Home entry: **Interceptor Types — Application Interceptor vs Network Interceptor: differences in execution position and invocation count**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. `addInterceptor()` 注册的是**应用拦截器**，位于整条链的最外层，每个 `Call` 只执行一次，看到的是业务最终下发的请求。
-2. `addNetworkInterceptor()` 注册的是**网络拦截器**，位于 `ConnectInterceptor` 之后、`CallServerInterceptor` 之前，**重定向、重试、失败重连时会被多次调用**，缓存命中时**完全不会执行**。
-3. 选型只有一条原则：业务逻辑（鉴权、签名、统一 Header、Mock）放应用拦截器；观测与诊断（真实流量、协议、耗时、抓包）放网络拦截器。
+1. `addInterceptor()` registers an **application interceptor**, located at the outermost layer of the whole chain; it runs only once per `Call` and sees the request as finally issued by the business code.
+2. `addNetworkInterceptor()` registers a **network interceptor**, located after `ConnectInterceptor` and before `CallServerInterceptor`; it **is invoked multiple times across redirects, retries, and reconnects**, and **does not run at all on a cache hit**.
+3. There is only one selection principle: put business logic (auth, signing, unified headers, Mock) in application interceptors; put observability and diagnostics (real traffic, protocol, timing, packet capture) in network interceptors.
 
-## 二、原理拆解
+## 2. How It Works
 
-两者在链上的位置不同，直接导致了调用次数的差异：
+Their different positions in the chain directly cause the difference in invocation count:
 
-| 维度 | 应用拦截器 `addInterceptor` | 网络拦截器 `addNetworkInterceptor` |
+| Dimension | Application interceptor `addInterceptor` | Network interceptor `addNetworkInterceptor` |
 | --- | --- | --- |
-| 链上位置 | 最外层，`RetryAndFollowUp` 之前 | `ConnectInterceptor` 之后，写报文之前 |
-| 调用次数 | 每个 `Call` 一次 | 重定向、重试、断线重连时**多次** |
-| 看到重定向的中间请求 | 看不到，只看到最终请求 | 能看到每一次跳转 |
-| 缓存命中时是否执行 | 会执行 | **不会执行**，链条在 `CacheInterceptor` 结束 |
-| `chain.connection()` | 返回 `null` | 能拿到真实连接、协议与 TLS 信息 |
-| 修改请求体的风险 | 低 | 高，body 可能被多次读取 |
-| 典型用途 | 统一 Header、鉴权、加解密、Mock、业务重试 | 流量统计、网络质量、协议观测、抓包 |
+| Position in chain | Outermost layer, before `RetryAndFollowUp` | After `ConnectInterceptor`, before writing the message |
+| Invocation count | Once per `Call` | **Multiple times** on redirects, retries, and reconnects |
+| Sees intermediate redirect requests | No, only the final request | Yes, sees every hop |
+| Runs on a cache hit | Yes | **No**, the chain ends at `CacheInterceptor` |
+| `chain.connection()` | Returns `null` | Can get the real connection, protocol, and TLS info |
+| Risk of modifying the request body | Low | High, the body may be read multiple times |
+| Typical use | Unified headers, auth, encryption/decryption, Mock, business retries | Traffic stats, network quality, protocol observation, packet capture |
 
-再补充两个容易忽略的细节：
+Two more details that are easy to overlook:
 
-- 注册顺序即执行顺序。`addInterceptor(A)` 后再 `addInterceptor(B)`，A 在外层、B 在内层，A 的 `proceed` 之前代码先跑，响应处理代码后跑。
-- 网络拦截器只能看到"已经经过 `BridgeInterceptor` 加工"的请求，`Accept-Encoding`、`Host`、`Cookie` 等头都已补齐，这也是它适合抓包分析的原因；但它**看不到缓存命中**这类不经过网络的过程。
+- Registration order is execution order. If you call `addInterceptor(A)` then `addInterceptor(B)`, A is on the outside and B on the inside; A's code before `proceed` runs first, and its response handling runs last.
+- Network interceptors only see requests that have **already been processed by `BridgeInterceptor`**, with headers such as `Accept-Encoding`, `Host`, and `Cookie` filled in, which is also why they suit packet capture analysis; but they **cannot see cache hits** or other flows that do not go over the network.
 
-至于"能不能改 body"，两者都能改，但网络拦截器位于重试与重定向之内，同一个 body 可能被写出多次，如果实现里有一次性流或者计数器，行为会明显不同，所以网络拦截器里通常只做只读的观测。
+As for "can you modify the body": both can, but network interceptors sit inside retries and redirects, so the same body may be written out multiple times. If the implementation contains a one-shot stream or a counter, the behavior differs noticeably, so network interceptors usually do read-only observation.
 
-### 注册顺序决定实际行为
+### Registration Order Determines Actual Behavior
 
-注册顺序就是执行顺序，组合多个自定义拦截器时这一点很关键：
+Registration order is execution order, which is critical when combining multiple custom interceptors:
 
-- Mock 拦截器放最外层，命中后直接返回，后面的鉴权与网络都不会执行。
-- 日志拦截器想看"业务发出的原始请求"就放在鉴权之前，想看"最终上线的报文"就放在鉴权之后，或者改用网络拦截器。
-- 重试拦截器应放在鉴权之内，这样每次重试都会带上最新的 Token。
+- Put the Mock interceptor at the outermost layer: once it hits, it returns immediately and neither auth nor network code runs.
+- If the logging interceptor should see "the raw request issued by the business code", put it before auth; if it should see "the final wire message", put it after auth or switch to a network interceptor.
+- Put the retry interceptor inside auth so that every retry carries the latest token.
 
-另外，`client.interceptors` 与 `client.networkInterceptors` 返回的都是不可变列表，运行时无法增删；需要不同组合时应通过 `newBuilder()` 派生客户端，而不是试图原地修改列表。
+Also, `client.interceptors` and `client.networkInterceptors` both return immutable lists and cannot be modified at runtime; when you need a different combination, derive a client via `newBuilder()` rather than trying to mutate the list in place.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["应用拦截器 addInterceptor 只执行一次"] --> B["RetryAndFollowUpInterceptor 负责重试与重定向"]
-    B --> C["BridgeInterceptor 补齐 Host 与 Cookie 与压缩头"]
-    C --> D{"CacheInterceptor 是否命中缓存"}
-    D -->|命中| E["直接返回缓存响应 后续环节全部跳过"]
-    D -->|未命中| F["ConnectInterceptor 建立或复用连接"]
-    F --> G["网络拦截器 addNetworkInterceptor 每次跳转都执行"]
-    G --> H["CallServerInterceptor 写出报文 读回响应"]
-    H --> I["响应沿链反向回流 网络拦截器先处理"]
-    I --> J["应用拦截器最后处理并返回给业务"]
-    B -->|发生重定向| G
+    A["Application interceptor addInterceptor runs only once"] --> B["RetryAndFollowUpInterceptor handles retries and redirects"]
+    B --> C["BridgeInterceptor fills in Host, Cookie, and compression headers"]
+    C --> D{"CacheInterceptor cache hit"}
+    D -->|Hit| E["Return cached response directly, skipping all later stages"]
+    D -->|Miss| F["ConnectInterceptor establishes or reuses a connection"]
+    F --> G["Network interceptor addNetworkInterceptor runs on every hop"]
+    G --> H["CallServerInterceptor writes the message and reads the response"]
+    H --> I["Response flows back along the chain; network interceptor handles it first"]
+    I --> J["Application interceptor handles it last and returns to the business code"]
+    B -->|Redirect occurs| G
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例：把需要"一次到位"的业务逻辑放进网络拦截器，导致重复取 token、缓存命中时日志丢失。
+Anti-pattern: putting business logic that needs to "run exactly once" into a network interceptor, causing repeated token fetching and lost logs on cache hits.
 
 ```kotlin
-// 反例：鉴权与签名放在网络拦截器
-// 重定向与重试时会被重复调用，签名时间戳每次都变，服务端验签必然失败
+// Anti-pattern: auth and signing placed in a network interceptor
+// It runs again on redirects and retries, the signing timestamp changes every time, and server verification always fails
 val client = OkHttpClient.Builder()
     .addNetworkInterceptor { chain ->
-        val token = tokenStore.current()          // 每次跳转都取一次
+        val token = tokenStore.current()          // Fetched again on every hop
         val signed = chain.request().newBuilder()
             .header("Authorization", "Bearer $token")
             .header("X-Sign-Timestamp", System.currentTimeMillis().toString())
@@ -81,10 +81,10 @@ val client = OkHttpClient.Builder()
     .build()
 ```
 
-正例一：统一 Header 与鉴权放应用拦截器，天然只执行一次。
+Correct approach 1: put unified headers and auth in an application interceptor, which naturally runs only once.
 
 ```kotlin
-// 正例一：应用拦截器负责业务语义，一次请求只加工一次
+// Good 1: application interceptor handles business semantics, processing each request only once
 class CommonHeaderInterceptor(
     private val tokenStore: TokenStore,
     private val deviceInfo: DeviceInfo,
@@ -99,16 +99,16 @@ class CommonHeaderInterceptor(
     }
 }
 
-// 注册在前，位于链的最外层
+// Register first so it sits at the outermost layer of the chain
 val client = OkHttpClient.Builder()
     .addInterceptor(CommonHeaderInterceptor(tokenStore, deviceInfo))
     .build()
 ```
 
-正例二：流量与协议观测放网络拦截器，只读、不修改请求。
+Correct approach 2: put traffic and protocol observation in a network interceptor, read-only and not modifying the request.
 
 ```kotlin
-// 正例二：网络拦截器统计真实网络耗时与协议，重定向的每一跳都能看到
+// Good 2: network interceptor measures real network latency and protocol; every redirect hop is visible
 class TrafficInterceptor(
     private val onStats: (host: String, protocol: Protocol, costMs: Long) -> Unit,
 ) : Interceptor {
@@ -118,36 +118,36 @@ class TrafficInterceptor(
         val response = chain.proceed(request)
         val costMs = (System.nanoTime() - startNs) / 1_000_000
 
-        // chain.connection() 在这里一定非空，能拿到真实连接信息
+        // chain.connection() is guaranteed non-null here, giving real connection info
         onStats(request.url.host, response.protocol, costMs)
-        return response      // 只读观测，不重新包装请求
+        return response      // Read-only observation; do not re-wrap the request
     }
 }
 
 val client = OkHttpClient.Builder()
     .addInterceptor(CommonHeaderInterceptor(tokenStore, deviceInfo))
-    .addNetworkInterceptor(TrafficInterceptor(::record))   // 放外层之后
+    .addNetworkInterceptor(TrafficInterceptor(::record))   // Placed after the outer layer
     .build()
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| 两种拦截器只是注册方法名不同 | 位置与调用次数完全不同，重定向与重试会让网络拦截器执行多次 |
-| 网络拦截器能统计"所有请求" | 缓存命中时根本不进入网络拦截器，统计会漏 |
-| 应用拦截器拿得到真实连接 | `chain.connection()` 在应用拦截器里返回 `null` |
-| 在网络拦截器里做鉴权更"贴近网络" | 会被重复执行，签名、时间戳类逻辑必然出错 |
-| 拦截器顺序无所谓 | 注册顺序决定执行顺序，日志与鉴权的相对位置会直接影响输出与行为 |
-| 两种拦截器可以随意互换 | 业务逻辑放应用拦截器，观测诊断放网络拦截器，互换会同时损失正确性与可观测性 |
+| The two interceptor types differ only in the registration method name | Their position and invocation count are completely different; redirects and retries make network interceptors run multiple times |
+| Network interceptors can count "all requests" | Cache hits never enter network interceptors, so the stats will miss them |
+| Application interceptors can get the real connection | `chain.connection()` returns `null` inside application interceptors |
+| Doing auth in a network interceptor is "closer to the network" | It runs repeatedly, so signing and timestamp logic is bound to break |
+| Interceptor order does not matter | Registration order is execution order; the relative position of logging and auth directly affects output and behavior |
+| The two types can be swapped freely | Business logic belongs in application interceptors and observability in network interceptors; swapping sacrifices both correctness and observability |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能说出两类拦截器在链上的确切位置，以及它们中间夹着哪些内置拦截器。
-- [ ] 能解释重定向发生时两类拦截器各执行几次。
-- [ ] 知道缓存命中为什么不会执行网络拦截器。
-- [ ] 能按"业务 vs 观测"把五个典型场景正确归类。
+- [ ] Can state the exact position of both interceptor types in the chain and which built-in interceptors sit between them.
+- [ ] Can explain how many times each interceptor type runs when a redirect occurs.
+- [ ] Knows why network interceptors do not run on a cache hit.
+- [ ] Can correctly classify five typical scenarios by "business vs observability".
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

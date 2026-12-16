@@ -1,156 +1,156 @@
 ---
-title: "布局基础：Row、Column、Box、Spacer 与 Arrangement、Alignment"
+title: "Layout Basics: Row, Column, Box, Spacer, Arrangement, and Alignment"
 sidebar_position: 14
-sidebar_label: "布局基础"
-description: "Row 与 Column 管主轴排布，Box 管层叠，Spacer 管占位；Arrangement 分配主轴空隙，Alignment 决定交叉轴对齐。"
+sidebar_label: "Layout Basics"
+description: "Row and Column handle main-axis arrangement, Box handles stacking, Spacer reserves space; Arrangement distributes main-axis gaps, Alignment controls cross-axis alignment."
 ---
 
-# 布局基础
+# Layout Basics
 
-> 首页条目：**布局基础 —— Row / Column / Box / Spacer、Arrangement、Alignment**
+> Overview entry: **Layout Basics — Row / Column / Box / Spacer, Arrangement, Alignment**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. `Row`、`Column`、`Box` 都是只有一个"测量 + 摆放"实现的布局容器：`Row` 沿水平主轴排列，`Column` 沿垂直主轴排列，`Box` 把子项叠在同一个位置。`Spacer` 不是布局容器，它只是一个带尺寸的空白 `Layout`，用来占位。
-2. 两个概念必须分开：**Arrangement 管主轴方向的空隙分配**（`Start`、`Center`、`End`、`SpaceBetween`、`spacedBy`），**Alignment 管交叉轴方向的对齐**（`Alignment.CenterVertically`、`Alignment.Top`、`Alignment.CenterHorizontally`）。混用这两个参数是布局写歪的头号原因。
-3. `Modifier.weight()` 只在 `RowScope` / `ColumnScope` 内可用，它先测量**不带 weight** 的子项，再把剩余空间按权重分配。因此 `weight` 与 `fillMaxWidth`、`fillMaxSize` 同时使用会出现"挤成 0 宽"或"超出边界"的问题。
+1. `Row`, `Column`, and `Box` are all layout containers with a single "measure + place" implementation: `Row` arranges along the horizontal main axis, `Column` along the vertical main axis, and `Box` stacks children at the same position. `Spacer` is not a layout container; it's just a sized empty `Layout` used to reserve space.
+2. Two concepts must be kept apart: **Arrangement handles gap distribution along the main axis** (`Start`, `Center`, `End`, `SpaceBetween`, `spacedBy`), and **Alignment handles alignment on the cross axis** (`Alignment.CenterVertically`, `Alignment.Top`, `Alignment.CenterHorizontally`). Mixing these two up is the number one cause of crooked layouts.
+3. `Modifier.weight()` is only available inside `RowScope` / `ColumnScope`. It first measures children **without weight**, then distributes the remaining space by weight. Therefore combining `weight` with `fillMaxWidth` or `fillMaxSize` causes problems like "squeezed to 0 width" or "overflowing the bounds".
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 四个容器的定位
+### 2.1 Positioning the four containers
 
-| 容器 | 主轴 | 交叉轴对齐参数 | 主轴分布参数 | 典型用途 |
+| Container | Main axis | Cross-axis alignment parameter | Main-axis distribution parameter | Typical use |
 | --- | --- | --- | --- | --- |
-| `Row` | 水平 | `verticalAlignment` | `horizontalArrangement` | 图标 + 文字、按钮组 |
-| `Column` | 垂直 | `horizontalAlignment` | `verticalArrangement` | 表单、卡片内容 |
-| `Box` | 无（层叠） | `contentAlignment` 或子项 `Modifier.align` | 无 | 叠加徽标、加载遮罩、悬浮按钮 |
-| `Spacer` | — | — | — | 固定间距、配合 `weight` 撑开 |
+| `Row` | Horizontal | `verticalAlignment` | `horizontalArrangement` | Icon + text, button groups |
+| `Column` | Vertical | `horizontalAlignment` | `verticalArrangement` | Forms, card content |
+| `Box` | None (stacking) | `contentAlignment` or child `Modifier.align` | None | Overlay badges, loading masks, floating buttons |
+| `Spacer` | — | — | — | Fixed gaps, expanding space with `weight` |
 
-超过一行/一列时的换行需求不属于这三者，需要 `FlowRow` / `FlowColumn`（`androidx.compose.foundation.layout`，在 Compose Foundation 1.4 起稳定）。
+Wrapping when content exceeds one row/column is outside these three; you need `FlowRow` / `FlowColumn` (`androidx.compose.foundation.layout`, stable since Compose Foundation 1.4).
 
-### 2.2 Arrangement 的取值
+### 2.2 Arrangement values
 
-| 取值 | 效果 | 常见误用 |
+| Value | Effect | Common misuse |
 | --- | --- | --- |
-| `Arrangement.Start` / `Top` | 贴主轴起点，剩余空间留在末尾 | `Column` 里想垂直居中却用了它 |
-| `Arrangement.Center` | 整体居中，不留两端空隙 | — |
-| `Arrangement.End` / `Bottom` | 贴主轴终点 | — |
-| `Arrangement.SpaceBetween` | 首尾贴边，空隙均分在中间 | 只有一个子项时看不出效果 |
-| `Arrangement.SpaceAround` | 每项两侧留等量空隙 | 与 `SpaceEvenly` 混淆 |
-| `Arrangement.SpaceEvenly` | 含两端在内均分空隙 | — |
-| `Arrangement.spacedBy(8.dp)` | 固定间距，不打散两端 | 与 `Modifier.padding` 叠加导致间距翻倍 |
+| `Arrangement.Start` / `Top` | Flush to the main-axis start, leftover space stays at the end | Used in a `Column` when vertical centering was wanted |
+| `Arrangement.Center` | Centered as a whole, no gaps at either end | — |
+| `Arrangement.End` / `Bottom` | Flush to the main-axis end | — |
+| `Arrangement.SpaceBetween` | First and last flush to the edges, gaps split evenly in between | No visible effect with a single child |
+| `Arrangement.SpaceAround` | Equal space on both sides of each item | Confused with `SpaceEvenly` |
+| `Arrangement.SpaceEvenly` | Gaps split evenly, including both ends | — |
+| `Arrangement.spacedBy(8.dp)` | Fixed gap, doesn't push to the ends | Stacking with `Modifier.padding` doubles the gap |
 
-### 2.3 测量顺序：weight 是关键
+### 2.3 Measurement order: weight is key
 
-`Row` 的测量分两轮：
+`Row` measures in multiple passes:
 
 ```text
-第一轮：测量所有"无 weight"的子项，累计它们的固定宽度
-第二轮：把 remaining = 可用宽度 - 固定宽度 - 间距，按 weight 比例分配给带 weight 的子项
-第三轮：按 Arrangement 计算起点偏移，逐个 place
+Pass 1: measure all children "without weight", accumulate their fixed widths
+Pass 2: remaining = available width - fixed widths - gaps, distribute by weight ratio to weighted children
+Pass 3: compute the start offset from Arrangement, then place each child
 ```
 
-因此 weight 子项拿到的是**剩余空间**，不是"总宽度的百分比"。这也解释了为什么 `Row` 里放一个 `Modifier.weight(1f)` 的 `Text` 能让它自动省略号——它拿到了确定的约束宽度。
+So weighted children receive **remaining space**, not "a percentage of the total width". This also explains why a `Text` with `Modifier.weight(1f)` in a `Row` shows an ellipsis automatically — it gets a bounded constraint width.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["父级给出可用宽度 maxWidth"] --> B["Row 先测量无 weight 子项"]
-    B --> C["累计固定宽度与 spacedBy 间距"]
-    C --> D{"存在 weight 子项吗"}
-    D -- "否" --> E["剩余空间交给 Arrangement 分配"]
-    D -- "是" --> F["计算 remaining，按权重比例分配"]
-    F --> G["带 weight 子项在分配宽度内再测量，fill 为 true 时强制填满"]
-    G --> H["按 Arrangement 求起点偏移，按 verticalAlignment 求交叉轴位置"]
+    A["Parent provides available width maxWidth"] --> B["Row first measures children without weight"]
+    B --> C["Accumulate fixed widths and spacedBy gaps"]
+    C --> D{"Any weighted children"}
+    D -- "No" --> E["Hand remaining space to Arrangement"]
+    D -- "Yes" --> F["Compute remaining, distribute by weight ratio"]
+    F --> G["Weighted children measure within allocated width, fill true forces fill"]
+    G --> H["Compute start offset from Arrangement, cross-axis position from verticalAlignment"]
     E --> H
-    H --> I["place 所有子项，完成布局"]
+    H --> I["Place all children, layout complete"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From the Problematic Version to the Correct Version
 
-反例演示三种典型错位：用 `Spacer` 硬撑居中、在 `Box` 里同时用 `contentAlignment` 与 `Modifier.align`、以及在 `Row` 里混用 `weight` 和 `fillMaxWidth`。
+The counterexamples demonstrate three typical misalignments: forcing centering with `Spacer`, using both `contentAlignment` and `Modifier.align` in a `Box`, and mixing `weight` with `fillMaxWidth` in a `Row`.
 
 ```kotlin
-// 反例 1：用固定高度 Spacer 假装垂直居中，换个屏高就歪
+// Counterexample 1: faking vertical centering with a fixed-height Spacer, breaks on other screen heights
 @Composable
 fun BadCenter() {
     Column {
-        Spacer(modifier = Modifier.height(200.dp))   // 硬编码，屏高变了就偏
-        Text("标题")
+        Spacer(modifier = Modifier.height(200.dp))   // Hardcoded, offset when screen height changes
+        Text("Title")
     }
 }
 
-// 反例 2：contentAlignment 与 Modifier.align 同时指定，后者覆盖父级设置但冲突时结果难猜
+// Counterexample 2: specifying both contentAlignment and Modifier.align, the latter overrides the parent but conflicts are hard to predict
 @Composable
 fun BadOverlay() {
     Box(contentAlignment = Alignment.Center) {
-        Text("背景")
-        // align 会覆盖 Box 的 contentAlignment，两个来源混在一起难以维护
-        Text("前景", modifier = Modifier.align(Alignment.BottomEnd))
+        Text("Background")
+        // align overrides the Box's contentAlignment, mixing two sources is hard to maintain
+        Text("Foreground", modifier = Modifier.align(Alignment.BottomEnd))
     }
 }
 
-// 反例 3：weight 与 fillMaxWidth 同时存在，前者被忽略，后者撑爆一行
+// Counterexample 3: weight and fillMaxWidth together, the former is ignored and the latter blows out the row
 @Composable
 fun BadRow() {
     Row(modifier = Modifier.fillMaxWidth()) {
-        Text("左侧标题", modifier = Modifier.weight(1f).fillMaxWidth())
-        Text("右侧")   // 被挤出屏幕
+        Text("Left title", modifier = Modifier.weight(1f).fillMaxWidth())
+        Text("Right")   // Pushed off screen
     }
 }
 ```
 
-正例一：用 `Arrangement` 与 `Alignment` 正确分工，把"居中"交给容器参数而不是占位。
+Correct example 1: split responsibilities properly between `Arrangement` and `Alignment`, leaving centering to container parameters instead of spacers.
 
 ```kotlin
-// 正例 1：主轴用 Arrangement，交叉轴用 Alignment
+// Correct example 1: Arrangement for the main axis, Alignment for the cross axis
 @Composable
 fun CenteredCard() {
     Column(
         modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.Center,        // 主轴：垂直居中
-        horizontalAlignment = Alignment.CenterHorizontally, // 交叉轴：水平居中
+        verticalArrangement = Arrangement.Center,        // Main axis: vertical centering
+        horizontalAlignment = Alignment.CenterHorizontally, // Cross axis: horizontal centering
     ) {
-        Text("标题", style = MaterialTheme.typography.titleLarge)
-        Spacer(modifier = Modifier.height(8.dp))         // 只用于固定间距
-        Text("副标题")
+        Text("Title", style = MaterialTheme.typography.titleLarge)
+        Spacer(modifier = Modifier.height(8.dp))         // Only for fixed gaps
+        Text("Subtitle")
     }
 }
 ```
 
-正例二演示三个高频布局套路：`Box` 里用子项 `Modifier.align` 局部定位、用 `Spacer + weight` 推开两侧内容、以及给文本制造确定宽度让省略号生效。
+Correct example 2 demonstrates three high-frequency layout patterns: local positioning with child `Modifier.align` in a `Box`, pushing content apart with `Spacer + weight`, and giving text a bounded width so ellipsis works.
 
 ```kotlin
-// 正例 2：父级只定默认对齐，个别子项用 align 覆盖
+// Correct example 2: parent sets only the default alignment, individual children override with align
 @Composable
 fun BadgeRow() {
     Box(
         modifier = Modifier.size(72.dp),
-        contentAlignment = Alignment.Center,             // 默认居中
+        contentAlignment = Alignment.Center,             // Default centered
     ) {
         Icon(imageVector = Icons.Default.Notifications, contentDescription = null)
-        // 徽标单独定位到右上角，语义清晰
+        // Badge positioned separately at top end, clear semantics
         Badge(modifier = Modifier.align(Alignment.TopEnd)) { Text("3") }
     }
 }
 
-// 示例 B：weight 用于把两侧内容推开，而不是用固定 Spacer
+// Example B: weight pushes content apart instead of using fixed Spacers
 @Composable
 fun TitleBar() {
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),   // 统一间距，避免叠加
+        horizontalArrangement = Arrangement.spacedBy(8.dp),   // Uniform gaps, avoids stacking
     ) {
-        Text("笔记", style = MaterialTheme.typography.titleMedium)
-        // weight 让中间的空白吸收剩余空间，右侧自然靠边
+        Text("Notes", style = MaterialTheme.typography.titleMedium)
+        // weight lets the middle gap absorb remaining space, right side naturally hugs the edge
         Spacer(modifier = Modifier.weight(1f))
-        TextButton(onClick = { }) { Text("全部") }
+        TextButton(onClick = { }) { Text("All") }
     }
 }
 
-// 示例 C：weight 提供弹性宽度，Text 才会在空间不足时省略
+// Example C: weight provides flexible width, so Text can ellipsize when space is tight
 @Composable
 fun NoteListItem(note: Note, onClick: () -> Unit) {
     Row(
@@ -159,11 +159,11 @@ fun NoteListItem(note: Note, onClick: () -> Unit) {
     ) {
         Icon(imageVector = Icons.Default.Article, contentDescription = null)
         Spacer(modifier = Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {        // 拿到剩余宽度
+        Column(modifier = Modifier.weight(1f)) {        // Gets the remaining width
             Text(
                 text = note.title,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,       // 有确定宽度才生效
+                overflow = TextOverflow.Ellipsis,       // Only takes effect with a bounded width
             )
             Text(text = note.summary, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
@@ -172,24 +172,24 @@ fun NoteListItem(note: Note, onClick: () -> Unit) {
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| "`Arrangement` 与 `Alignment` 可以随便填" | 前者管主轴空隙、后者管交叉轴对齐；填错方向不会报错，只会布局诡异 |
-| "`weight` 是宽度百分比" | 它分的是**剩余空间**，非 weight 子项先被测量，它们越宽，weight 得到越少 |
-| "`weight` 和 `fillMaxWidth` 一起用更保险" | `fillMaxWidth` 会抢占父级全部宽度，与 weight 冲突，导致兄弟项被挤出 |
-| "`Spacer` 能替代 `Arrangement`" | 固定尺寸占位在不同屏幕下必然失配；只有需要弹性撑开时才用 `Spacer + weight` |
-| "`Column` 内容超长会自动滚动" | 不会，必须加 `Modifier.verticalScroll` 或改用 `LazyColumn` |
-| "`Box` 的子项会按顺序往下排" | `Box` 是层叠，后来的子项盖在之前的上面；顺序排布要用 `Row` / `Column` |
+| "`Arrangement` and `Alignment` can be filled in arbitrarily" | The former handles main-axis gaps, the latter cross-axis alignment; choosing the wrong direction won't error, it just looks odd |
+| "`weight` is a width percentage" | It divides **remaining space**; non-weighted children are measured first, and the wider they are, the less weighted children get |
+| "`weight` with `fillMaxWidth` is safer" | `fillMaxWidth` grabs the parent's full width, conflicts with weight, and pushes siblings out |
+| "`Spacer` can replace `Arrangement`" | Fixed-size placeholders inevitably mismatch across screens; only use `Spacer + weight` when you need flexible expansion |
+| "`Column` scrolls automatically when content overflows" | It doesn't; you must add `Modifier.verticalScroll` or switch to `LazyColumn` |
+| "`Box` children lay out in order downward" | `Box` stacks; later children draw on top of earlier ones. Use `Row` / `Column` for sequential layout |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能说出 `Row`、`Column`、`Box` 各自的主轴与对齐参数名，并写对一个垂直居中 + 水平居中的 `Column`。
-- [ ] 能解释 `weight` 的测量顺序，以及为什么 weight 子项里 `TextOverflow.Ellipsis` 才生效。
-- [ ] 能区分 `SpaceBetween`、`SpaceAround`、`SpaceEvenly` 与 `spacedBy` 的效果差异。
-- [ ] 能识别"用固定 `Spacer` 做居中或推边"的写法，并改成 `Arrangement` 或 `weight`。
+- [ ] Can name the main axis and alignment parameter of `Row`, `Column`, and `Box`, and write a correctly vertically and horizontally centered `Column`.
+- [ ] Can explain `weight`'s measurement order, and why `TextOverflow.Ellipsis` only works inside weighted children.
+- [ ] Can distinguish the effects of `SpaceBetween`, `SpaceAround`, `SpaceEvenly`, and `spacedBy`.
+- [ ] Can recognize "centering or pushing to the edge with fixed `Spacer`s" and rewrite it with `Arrangement` or `weight`.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

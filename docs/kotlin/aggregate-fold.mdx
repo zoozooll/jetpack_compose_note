@@ -1,155 +1,155 @@
 ---
-title: "聚合与折叠：fold、reduce、sumOf 与排序去重"
+title: "Aggregation & Folding: fold, reduce, sumOf, Sorting, and Deduplication"
 sidebar_position: 25
-sidebar_label: "聚合与折叠"
-description: "讲清 fold 与 reduce 的初始值差异、空集合下的行为区别，以及 sumOf、maxByOrNull、sortedBy、distinctBy 的选取原则。"
+sidebar_label: "Aggregation & Folding"
+description: "Explains the initial-value difference between fold and reduce, how their behavior differs on empty collections, and the principles for choosing between sumOf, maxByOrNull, sortedBy, and distinctBy."
 ---
 
-# 聚合与折叠
+# Aggregation & Folding
 
-> 首页条目：**聚合与折叠 —— fold / reduce / sumOf / maxByOrNull / sortedBy / distinctBy**
+> Home entry: **Aggregation & Folding — fold / reduce / sumOf / maxByOrNull / sortedBy / distinctBy**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. `fold` 提供初始值，累加器类型可以与元素类型不同；`reduce` 用第一个元素当初始值，类型被锁定为元素类型，**空集合会抛 `UnsupportedOperationException`**。
-2. `fold` 遍历顺序是**从左到右**，`foldRight` 从右到左；结果类型不同时只能选 `fold`，因为可变累加器（如 `StringBuilder`）在 `foldRight` 里效率会退化。
-3. `sumOf` 会自动选择 `Int` / `Long` / `Double` 重载，`maxByOrNull` / `minByOrNull` 返回可空类型（空集合返回 `null`），这两个是替代已废弃的 `maxBy` / `minBy` 的正确写法。
+1. `fold` takes an initial value, and the accumulator type can differ from the element type; `reduce` uses the first element as the initial value, locks the type to the element type, and **throws `UnsupportedOperationException` on an empty collection**.
+2. `fold` traverses **from left to right**, while `foldRight` goes from right to left. When the result type differs, you can only choose `fold`, because mutable accumulators (such as `StringBuilder`) degrade in efficiency with `foldRight`.
+3. `sumOf` automatically selects the `Int` / `Long` / `Double` overload, and `maxByOrNull` / `minByOrNull` return nullable types (`null` for an empty collection). These are the correct replacements for the deprecated `maxBy` / `minBy`.
 
-## 二、原理拆解
+## 2. Under the Hood
 
-### fold 与 reduce 的差别
+### The Difference Between fold and reduce
 
-| 维度 | `fold(initial)` | `reduce` |
+| Dimension | `fold(initial)` | `reduce` |
 | --- | --- | --- |
-| 初始值 | 必须提供 | 用第一个元素 |
-| 结果类型 | 可与元素类型不同 | 必须与元素类型相同 |
-| 空集合行为 | 返回初始值 | 抛 `UnsupportedOperationException` |
-| 单元素集合 | 计算 `op(initial, e)` | 直接返回该元素，`op` 不被调用 |
-| 典型用途 | 累积成另一种结构 | 同类型的求和/求积/取最大 |
+| Initial value | Must be provided | Uses the first element |
+| Result type | Can differ from the element type | Must be the same as the element type |
+| Empty collection | Returns the initial value | Throws `UnsupportedOperationException` |
+| Single-element collection | Computes `op(initial, e)` | Returns the element directly; `op` is not called |
+| Typical use | Accumulating into another structure | Same-type sum/product/max |
 
-`reduce` 的空集合异常是**运行时**才暴露的，这是它相比 `fold` 最大的风险点：类型系统不提醒你集合可能为空。
+`reduce`'s empty-collection exception is only exposed at **runtime**, which is its biggest risk compared with `fold`: the type system does not warn you that the collection might be empty.
 
-### 常见聚合函数对照
+### Common Aggregation Functions Compared
 
-| 函数 | 空集合返回 | 返回类型 | 备注 |
+| Function | Empty collection result | Return type | Notes |
 | --- | --- | --- | --- |
-| `sum()` | `0` | 数值类型 | 只支持数值元素 |
-| `sumOf { }` | `0` / `0L` / `0.0` | 由选择器决定 | 推荐，避免中间对象 |
-| `fold` | 初始值 | 泛型 `R` | 最通用 |
-| `reduce` | 抛异常 | 元素类型 | 空集合不安全 |
-| `maxByOrNull` | `null` | `T?` | 替代已废弃的 `maxBy` |
-| `maxOrNull` | `null` | `T?` | 要求 `T : Comparable<T>` |
-| `average()` | `NaN` | `Double` | 只支持数值 |
+| `sum()` | `0` | Numeric type | Only supports numeric elements |
+| `sumOf { }` | `0` / `0L` / `0.0` | Determined by the selector | Recommended; avoids intermediate objects |
+| `fold` | Initial value | Generic `R` | Most general |
+| `reduce` | Throws an exception | Element type | Unsafe on empty collections |
+| `maxByOrNull` | `null` | `T?` | Replaces the deprecated `maxBy` |
+| `maxOrNull` | `null` | `T?` | Requires `T : Comparable<T>` |
+| `average()` | `NaN` | `Double` | Numeric only |
 
-### sortedBy 与 distinctBy 的稳定性
+### Stability of sortedBy and distinctBy
 
-- `sortedBy` 是**稳定排序**（底层 `java.util.Arrays.sort` 归并变体），相等元素保持原有顺序；降序用 `sortedByDescending`，多关键字用 `sortedWith(compareBy(...).thenBy(...))`。
-- `distinctBy` 按选择器去重，保留**首次出现**的元素，内部用 `HashSet` 判重，复杂度 O(n)。
-- `sortedBy` 与 `distinctBy` 都返回新集合，不改动原集合。
+- `sortedBy` is a **stable sort** (backed by a merge variant of `java.util.Arrays.sort`), so equal elements keep their original order; use `sortedByDescending` for descending order and `sortedWith(compareBy(...).thenBy(...))` for multiple keys.
+- `distinctBy` deduplicates by the selector and keeps the element from its **first occurrence**; internally it uses `HashSet` for duplicate detection, with O(n) complexity.
+- Both `sortedBy` and `distinctBy` return a new collection without modifying the original.
 
-### 为什么 sumOf 优于 map 后 sum
+### Why sumOf Beats map Followed by sum
 
-`list.map { it.price }.sum()` 会先创建一个 `List<Int>` 再求和，多一次全量分配；`list.sumOf { it.price }` 直接在遍历中累加，零中间集合，且能自动选择 `Int` / `Long` / `Double` 的重载避免装箱。
+`list.map { it.price }.sum()` first creates a `List<Int>` and then sums it, paying for an extra full allocation; `list.sumOf { it.price }` accumulates directly during traversal with zero intermediate collections, and can automatically choose the `Int` / `Long` / `Double` overload to avoid boxing.
 
-## 三、执行流程图
+## 3. Flowchart
 
 ```mermaid
 flowchart TD
-    A["需要对集合做聚合"] --> B{"集合可能为空吗"}
-    B -- "可能" --> C{"需要返回可空结果还是默认值"}
-    C -- "可空" --> D["maxByOrNull / minByOrNull / firstOrNull"]
-    C -- "默认值" --> E["fold 提供初始值"]
-    B -- "确定非空" --> F{"累加结果与元素同类型吗"}
-    F -- "是" --> G["reduce 或 sumOf"]
-    F -- "否" --> H["fold，累加器类型自定义"]
-    E --> I["按业务需要再 sortedBy / distinctBy 整形"]
+    A["Need to aggregate a collection"] --> B{"Could the collection be empty?"}
+    B -- "Yes" --> C{"Need a nullable result or a default value?"}
+    C -- "Nullable" --> D["maxByOrNull / minByOrNull / firstOrNull"]
+    C -- "Default value" --> E["fold with an initial value"]
+    B -- "Definitely non-empty" --> F{"Same result type as the element type?"}
+    F -- "Yes" --> G["reduce or sumOf"]
+    F -- "No" --> H["fold with a custom accumulator type"]
+    E --> I["Then shape the result with sortedBy / distinctBy as needed"]
     G --> I
     H --> I
     D --> I
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例：用 `reduce` 处理可能为空的集合，空列表直接崩溃；用已废弃的 `maxBy` 返回可空值却不处理。
+Bad example: using `reduce` on a collection that may be empty crashes on an empty list; using the deprecated `maxBy` returns a nullable value that is never handled.
 
 ```kotlin
-// 反例一：空集合时 reduce 抛 UnsupportedOperationException
+// Bad example 1: reduce throws UnsupportedOperationException on an empty collection
 fun totalPrice(orders: List<Order>): Int =
     orders.map { it.price }.reduce { acc, p -> acc + p }
 
-// 反例二：maxBy 已废弃，且返回 T? 却被当成非空使用
+// Bad example 2: maxBy is deprecated, and its T? return type is treated as non-null
 @Suppress("DEPRECATION")
 fun bestSeller(items: List<Item>): Item =
-    items.maxBy { it.sales }!!    // 空集合时抛 NPE
+    items.maxBy { it.sales }!!    // Throws NPE on an empty collection
 ```
 
-正例一：`fold` 处理空集合与异类型累加，`sumOf` 替代 map + sum。
+Good example 1: `fold` handles empty collections and different accumulator types, while `sumOf` replaces map + sum.
 
 ```kotlin
-// fold：初始值为 0，空集合安全返回 0；累加器类型可与元素不同
+// fold: initial value is 0, an empty collection safely returns 0; the accumulator type can differ from the element type
 fun totalPrice(orders: List<Order>): Int =
     orders.fold(0) { acc, order -> acc + order.price }
 
-// fold 累积成另一种结构：Map 统计各分类金额
+// fold accumulating into another structure: a Map of totals per category
 fun amountByCategory(orders: List<Order>): Map<String, Int> =
     orders.fold(mutableMapOf()) { acc, order ->
         acc[order.category] = (acc[order.category] ?: 0) + order.price
         acc
     }
 
-// fold 累积成 StringBuilder，避免字符串在循环里反复拼接
+// fold accumulating into a StringBuilder, avoiding repeated string concatenation in the loop
 fun joinNames(users: List<User>): String =
     users.fold(StringBuilder()) { sb, user ->
         if (sb.isNotEmpty()) sb.append(", ")
         sb.append(user.name)
     }.toString()
 
-// sumOf：零中间集合，且自动选择 Long 重载避免溢出
+// sumOf: zero intermediate collections, and automatically selects the Long overload to avoid overflow
 fun totalBytes(files: List<FileMeta>): Long = files.sumOf { it.sizeBytes.toLong() }
 ```
 
-正例二：空集合安全的极值、稳定排序与去重组合。
+Good example 2: empty-collection-safe extrema, stable sorting, and deduplication combined.
 
 ```kotlin
 data class Item(val sku: String, val sales: Int, val price: Int, val updatedAt: Long)
 
-// maxByOrNull 返回 T?，调用方必须处理 null，编译器强制你面对空集合
+// maxByOrNull returns T?, so the caller must handle null; the compiler forces you to face empty collections
 fun bestSeller(items: List<Item>): Item? = items.maxByOrNull { it.sales }
 
-// 多关键字排序：先按销量降序，销量相同再按更新时间降序
+// Multi-key sorting: sales descending first, then updatedAt descending for ties
 fun ranked(items: List<Item>): List<Item> = items.sortedWith(
     compareByDescending<Item> { it.sales }.thenByDescending { it.updatedAt }
 )
 
-// distinctBy 保留首次出现的元素，适合「同一 sku 只留最新一条」前的排序
+// distinctBy keeps the first occurrence; useful after sorting when you want "only the latest entry per sku"
 fun latestPerSku(items: List<Item>): List<Item> =
     items.sortedByDescending { it.updatedAt }.distinctBy { it.sku }
 
 fun main() {
     val empty = emptyList<Item>()
-    println(empty.fold(0) { acc, i -> acc + i.sales })   // 0，安全
+    println(empty.fold(0) { acc, i -> acc + i.sales })   // 0, safe
     println(empty.maxByOrNull { it.sales })              // null
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| `reduce` 与 `fold` 只差一个初始值参数 | 还差空集合行为（`reduce` 抛 `UnsupportedOperationException`）与结果类型自由度 |
-| `reduce` 在单元素集合上会调用一次 lambda | 不会，直接返回该元素，`op` 零次调用；依赖 `op` 副作用的代码会失效 |
-| `maxBy` 还在标准库里可用 | 已废弃，用 `maxByOrNull`，返回值是可空类型，必须处理 null 分支 |
-| `sumOf` 与 `map{}.sum()` 完全等价 | 前者零中间集合；累加 `Int` 时用 `sumOf { it.x.toLong() }` 可避免溢出 |
-| `distinctBy` 保留最后一个重复元素 | 保留**第一个**出现的；要保留最新一条需先排序 |
-| `fold` 与 `foldRight` 只是顺序不同 | 对不可变结构顺序可互换，但 `StringBuilder` 等可变累加器用 `foldRight` 会退化成 O(n²) |
+| `reduce` and `fold` differ only by an initial-value parameter | They also differ in empty-collection behavior (`reduce` throws `UnsupportedOperationException`) and in result-type freedom |
+| `reduce` calls the lambda once on a single-element collection | It does not: it returns the element directly, with zero calls to `op`; code relying on side effects of `op` will break |
+| `maxBy` is still available in the standard library | It is deprecated; use `maxByOrNull`, whose return type is nullable, and handle the null branch |
+| `sumOf` and `map{}.sum()` are completely equivalent | The former has zero intermediate collections; when accumulating `Int`, use `sumOf { it.x.toLong() }` to avoid overflow |
+| `distinctBy` keeps the last duplicate element | It keeps the **first** occurrence; to keep the latest entry, sort first |
+| `fold` and `foldRight` differ only in order | For immutable structures the order is interchangeable, but mutable accumulators such as `StringBuilder` degrade to O(n²) with `foldRight` |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能说出 `fold` 与 `reduce` 在空集合、单元素集合上的具体行为差异。
-- [ ] 能解释为什么 `sumOf` 优于 `map { }.sum()`，并给出避免 `Int` 溢出的写法。
-- [ ] 能写出多关键字排序（`compareBy().thenBy()`）与「去重保留最新」的组合代码。
-- [ ] 能列出至少三个空集合安全的聚合函数及其返回值。
+- [ ] I can describe the exact behavior differences between `fold` and `reduce` on empty and single-element collections.
+- [ ] I can explain why `sumOf` is better than `map { }.sum()`, and write a version that avoids `Int` overflow.
+- [ ] I can write multi-key sorting (`compareBy().thenBy()`) combined with "deduplicate and keep the latest".
+- [ ] I can list at least three empty-collection-safe aggregation functions and their return values.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

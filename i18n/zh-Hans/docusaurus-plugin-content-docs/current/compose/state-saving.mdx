@@ -1,0 +1,207 @@
+---
+title: "状态保存：rememberSaveable、Saver 与 SavedStateHandle"
+sidebar_position: 40
+sidebar_label: "状态保存"
+description: "讲清四种状态存活范围的差别、自定义 Saver 的写法，以及进程死亡恢复时状态到底存在哪里。"
+---
+
+# 状态保存
+
+> 首页条目：**状态保存 —— SavedStateHandle、自定义 Saver、进程死亡恢复**
+
+## 一、核心结论
+
+1. 四种保存机制对应四种存活范围：`remember` 只活到离开组合，`rememberSaveable` 活到配置变更与进程死亡恢复，`ViewModel` 活到宿主销毁（不跨进程死亡），`ViewModel` + `SavedStateHandle` 活到进程死亡恢复。选错了就会出现"旋转屏幕输入丢了"或"后台回来页面重置"。
+2. `rememberSaveable` 能自动保存的类型很有限：基本类型、`String`、`Parcelable`、`Serializable` 以及它们的数组/集合。自定义类必须提供 `Saver`，否则运行时抛 `IllegalArgumentException: … cannot be saved using the current SaveableStateRegistry`。
+3. `SavedStateHandle` 不是万能存储：它最终写进 `Bundle`，受 `onSaveInstanceState` 的大小限制（约 500KB），放大图、长列表、JSON 字符串都会触发 `TransactionTooLargeException`。它只该存"恢复界面所需的最小标识"，数据本身要靠 Room / DataStore / 网络重新拉取。
+
+## 二、原理拆解
+
+### 四种机制的存活范围
+
+| 机制 | 配置变更（旋转） | 进程死亡后返回 | 离开导航栈 | 典型用途 |
+| --- | --- | --- | --- | --- |
+| `remember` | 丢失 | 丢失 | 丢失 | 动画进度、临时 UI 标记 |
+| `rememberSaveable` | 保留 | 保留 | 丢失 | 输入框内容、Tab 选中项、展开状态 |
+| `ViewModel` | 保留 | 丢失 | 保留（目的地级） | 页面数据、请求结果、列表状态 |
+| `ViewModel` + `SavedStateHandle` | 保留 | 保留 | 保留 | 恢复页面所需的最小标识与筛选条件 |
+
+关键点：`rememberSaveable` 的"保留"是通过宿主 Activity 的 `onSaveInstanceState` 实现的，因此**只有被 `SaveableStateRegistry` 包裹的作用域才会保存**——`NavHost` 里每个目的地自带一个作用域，`LazyColumn` 的每个 item 也有，所以别把状态藏在没有作用域的自定义容器里。
+
+### Saver 的三种写法
+
+| API | 签名要点 | 适用 |
+| --- | --- | --- |
+| `Saver<T, Saveable>` | `Saver(save = { value -> 可存类型 }, restore = { saved -> T? })` | 需要精确控制、类型单一 |
+| `listSaver<T, Saveable>` | `save = { value -> listOf(...) }`，`restore = { list -> ... }` | 字段少、想省空间（默认存成 List） |
+| `mapSaver<T, Saveable>` | `save = { value -> mapOf("k" to v) }` | 字段多、想按名取值便于演进 |
+
+`restore` 返回 `T?`，返回 `null` 表示"无法恢复"，此时会退回 `init` 的初始值，不会崩溃。这是版本升级、字段增减时的安全阀。
+
+### 常用入口签名
+
+```kotlin
+@Composable
+fun <T : Any> rememberSaveable(
+    vararg inputs: Any?,
+    saver: Saver<T, out Any> = autoSaver(),
+    key: String? = null,
+    init: () -> T
+): T
+
+@Composable
+fun <T> rememberSaveable(
+    vararg inputs: Any?,
+    stateSaver: Saver<T, out Any>,
+    key: String? = null,
+    init: () -> MutableState<T>
+): MutableState<T>
+```
+
+第二个重载专用于 `mutableStateOf`，写自定义类型的状态时用它。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["状态发生变化 写入 rememberSaveable 或 SavedStateHandle"] --> B["宿主进入后台 系统调用 onSaveInstanceState"]
+    B --> C["SaveableStateRegistry 遍历已注册的可保存项"]
+    C --> D{"该类型能被自动保存吗"}
+    D -- "能" --> E["直接写入 Bundle"]
+    D -- "不能" --> F{"提供了自定义 Saver 吗"}
+    F -- "有" --> G["调用 Saver.save 转成可存类型再写入"]
+    F -- "无" --> H["抛出异常 状态无法保存"]
+    E --> I["Bundle 随进程状态一起被系统暂存"]
+    G --> I
+    I --> J["进程被回收"]
+    J --> K["用户回到应用 系统重建 Activity 并回传 Bundle"]
+    K --> L["按 key 匹配已注册项"]
+    L --> M{"restore 返回 null 吗"}
+    M -- "是" --> N["回退到 init 初始值"]
+    M -- "否" --> O["调用 Saver.restore 还原对象"]
+    O --> P["组合阶段读到已还原的值"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例把自定义类直接塞进 `rememberSaveable`，又把大列表放进 `SavedStateHandle`。
+
+```kotlin
+// 反例：自定义类没有 Saver，运行时直接崩溃
+data class FilterState(val keyword: String, val tags: List<String>)
+
+@Composable
+fun BadFilterScreen(viewModel: SearchViewModel) {
+    // IllegalArgumentException: FilterState cannot be saved
+    val filter = rememberSaveable { mutableStateOf(FilterState("", emptyList())) }
+
+    // 把整页搜索结果塞进 Bundle，后台恢复时可能抛 TransactionTooLargeException
+    viewModel.savedStateHandle["results"] = viewModel.allResults
+
+    TextField(
+        // 用 remember 保存输入，旋转屏幕后内容清空
+        value = remember { mutableStateOf(filter.value.keyword) }.value,
+        onValueChange = { filter.value = filter.value.copy(keyword = it) }
+    )
+}
+```
+
+正例一用 `listSaver` 给自定义类补上 Save，并用 `stateSaver` 重载保存 `MutableState`。
+
+```kotlin
+// 正例一：listSaver 把对象拍平成可存列表，restore 里做兜底
+private val FilterStateSaver = listSaver<FilterState, Any>(
+    save = { state -> listOf(state.keyword, state.tags) },
+    restore = { saved ->
+        val keyword = saved.getOrNull(0) as? String ?: return@listSaver null
+        @Suppress("UNCHECKED_CAST")
+        val tags = saved.getOrNull(1) as? List<String> ?: emptyList()
+        FilterState(keyword = keyword, tags = tags)
+    }
+)
+
+@Composable
+fun FilterPanel(onApply: (FilterState) -> Unit) {
+    // stateSaver 重载的 T 是值类型，传入 FilterState 的 Saver 即可
+    val filter = rememberSaveable(stateSaver = FilterStateSaver) {
+        mutableStateOf(FilterState("", emptyList()))
+    }
+
+    // 简单类型走默认自动保存，key 用于同类型状态区分
+    var selectedTab by rememberSaveable(key = "filter_tab") { mutableIntStateOf(0) }
+
+    Column {
+        TextField(
+            value = filter.value.keyword,
+            onValueChange = { filter.value = filter.value.copy(keyword = it) }
+        )
+        SegmentedTabs(selected = selectedTab, onSelect = { selectedTab = it })
+        Button(onClick = { onApply(filter.value) }) { Text("应用") }
+    }
+}
+```
+
+正例二把恢复所需的最小数据交给 `SavedStateHandle`，并提供工厂注入。
+
+```kotlin
+// 正例二：只存"恢复界面所需的标识"，列表数据重新拉取
+class SearchViewModel(
+    private val repository: SearchRepository,
+    private val savedStateHandle: SavedStateHandle
+) : ViewModel() {
+
+    // getStateFlow 天然支持进程死亡后恢复
+    val keyword: StateFlow<String> = savedStateHandle.getStateFlow(KEY_KEYWORD, "")
+
+    private val _results = MutableStateFlow<List<Result>>(emptyList())
+    val results: StateFlow<List<Result>> = _results.asStateFlow()
+
+    fun onKeywordChange(text: String) {
+        savedStateHandle[KEY_KEYWORD] = text     // 只存字符串
+        search(text)
+    }
+
+    fun restoreAndSearch() {
+        // 恢复后主动重新请求，数据不塞 Bundle
+        search(keyword.value)
+    }
+
+    private fun search(text: String) {
+        viewModelScope.launch { _results.value = repository.search(text) }
+    }
+
+    companion object {
+        private const val KEY_KEYWORD = "keyword"
+
+        // 通过 CreationExtras 拿到 SavedStateHandle
+        val Factory = viewModelFactory {
+            initializer {
+                val handle = createSavedStateHandle()
+                SearchViewModel(SearchRepository.instance, handle)
+            }
+        }
+    }
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 自定义类放进 `rememberSaveable` 也能存 | 只有可 `Parcelable` / `Serializable` 的类型能自动保存，其余必须提供 `Saver` |
+| `SavedStateHandle` 适合缓存大列表 | 它写入 `Bundle`，超限会抛 `TransactionTooLargeException`，大对象应放数据库或内存 |
+| `ViewModel` 能扛住进程死亡 | 进程被系统回收后 `ViewModel` 一起消失，只有 `SavedStateHandle` 里的内容能恢复 |
+| `rememberSaveable` 一定跨进程恢复 | 它依赖宿主的 `SaveableStateRegistry`，脱离作用域（如自定义容器内）就不会被保存 |
+| `Saver.restore` 必须返回非空 | 返回 `null` 是合法兜底，会回退到 `init` 初值，版本升级时很有用 |
+| 保存 `MutableState` 时直接存对象本身 | 应保存 `state.value`，恢复时用 `mutableStateOf(...)` 重建包装 |
+
+## 六、自测清单
+
+- [ ] 能按"旋转 / 进程死亡 / 离开导航栈"三个维度区分四种保存机制的存活范围。
+- [ ] 能写出 `listSaver` 与 `mapSaver`，并解释 `restore` 返回 `null` 的兜底意义。
+- [ ] 知道 `SavedStateHandle` 的容量限制，以及为什么不该把列表数据塞进 `Bundle`。
+- [ ] 会用 `createSavedStateHandle()` 在 `viewModelFactory` 中注入 `SavedStateHandle`。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

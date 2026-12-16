@@ -1,153 +1,153 @@
 ---
-title: "Client 配置项：connect、read、write、call 四类超时的边界"
+title: "Client Configuration: The Boundaries of connect, read, write, and call Timeouts"
 sidebar_position: 2
-sidebar_label: "Client 配置项"
-description: "拆解 OkHttp 四类超时的默认值与真实作用范围，给出\"全局兜底 + 接口分级 + 单次覆盖\"的配置方案。"
+sidebar_label: "Client Configuration"
+description: "Breaks down the default values and real scope of OkHttp's four timeouts, and presents a configuration strategy of global safeguards, per-endpoint tiers, and per-call overrides."
 ---
 
-# Client 配置项
+# Client Configuration
 
-> 首页条目：**Client 配置项 —— connectTimeout / readTimeout / writeTimeout / callTimeout**
+> Home entry: **Client Configuration — connectTimeout / readTimeout / writeTimeout / callTimeout**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. `connectTimeout`、`readTimeout`、`writeTimeout` 默认都是 **10 秒**，它们约束的是**单次 socket 操作**，不是整个请求：`readTimeout` 会在每次 `read()` 调用时重新计时，所以服务器每 9 秒吐一个字节，请求可以拖到几十分钟。
-2. `callTimeout` 默认 **0，即不限制**，它是**整个 Call 的总预算**，覆盖 DNS、连接、重定向、重试和读取响应体，是唯一能真正防住"请求挂一天"的开关。
-3. 正确姿势是分层：全局给一个较宽的兜底（如 `callTimeout(30, SECONDS)`），对下载、上传等长耗时接口用 `newBuilder()` 或 `chain.withReadTimeout()` 单独放宽，而不是把全局值统一调到 60 秒。
+1. `connectTimeout`, `readTimeout`, and `writeTimeout` all default to **10 seconds**, and they constrain a **single socket operation**, not the entire request: `readTimeout` resets on every `read()` call, so if the server drips one byte every 9 seconds, the request can drag on for tens of minutes.
+2. `callTimeout` defaults to **0, meaning unlimited**; it is the **total budget for the entire Call**, covering DNS, connection, redirects, retries, and reading the response body. It is the only switch that truly prevents "a request hanging for a day".
+3. The right approach is layered: give a generous global safeguard (such as `callTimeout(30, SECONDS)`), and relax long-running endpoints like downloads and uploads individually with `newBuilder()` or `chain.withReadTimeout()`, rather than bumping the global value uniformly to 60 seconds.
 
-## 二、原理拆解
+## 2. How It Works
 
-四个超时挂在不同的层级上，混用会出现"设了却不生效"的错觉：
+The four timeouts hang off different layers; mixing them up creates the illusion that "I set it but it doesn't work":
 
-| 超时项 | 计时粒度 | 默认值 | 实际覆盖范围 | 超时抛出的异常 |
+| Timeout | Timing granularity | Default | Actual scope | Exception thrown on timeout |
 | --- | --- | --- | --- | --- |
-| `connectTimeout` | 单个 Route 的一次连接 | 10 秒 | TCP 握手与 TLS 握手 | `SocketTimeoutException` |
-| `readTimeout` | 单次 `read` 调用 | 10 秒 | 等待响应行、响应头、响应体数据 | `SocketTimeoutException` |
-| `writeTimeout` | 单次 `write` 调用 | 10 秒 | 上传请求体（`RequestBody.writeTo`） | `SocketTimeoutException` |
-| `callTimeout` | 整个 `Call` | 0，不限制 | DNS + 连接 + 重定向 + 重试 + 读体 | `InterruptedIOException` |
+| `connectTimeout` | One connection attempt for a single Route | 10 seconds | TCP handshake and TLS handshake | `SocketTimeoutException` |
+| `readTimeout` | A single `read` call | 10 seconds | Waiting for response line, headers, and body data | `SocketTimeoutException` |
+| `writeTimeout` | A single `write` call | 10 seconds | Uploading the request body (`RequestBody.writeTo`) | `SocketTimeoutException` |
+| `callTimeout` | The entire `Call` | 0, unlimited | DNS + connect + redirects + retries + body read | `InterruptedIOException` |
 
-几个容易踩空的地方：
+A few easy-to-miss points:
 
-- `connectTimeout` 是**按路由**计时的。DNS 返回 3 个 IP 时，如果前两个不可达，最坏要等 `3 × connectTimeout`，所以它不能替代 `callTimeout`。
-- 连接池命中时根本不会发起握手，`connectTimeout` 不参与，此时真正卡住请求的是 `readTimeout`。
-- `callTimeout` 由 `call.timeout()` 实现，本质是一个 `AsyncTimeout`，对 `execute()` 与 `enqueue()` 都生效；超时发生时 OkHttp 会主动 `cancel()` 这个 Call 并关闭底层 socket。
-- `readTimeout` 只保证"有数据流动"，不保证"数据有用"。SSE、长轮询这类场景必须把 `readTimeout` 设为 0，否则心跳间隔一大就被自己掐断。
+- `connectTimeout` is timed **per route**. If DNS returns 3 IPs and the first two are unreachable, the worst case waits `3 × connectTimeout`, so it cannot replace `callTimeout`.
+- On a connection pool hit, no handshake happens and `connectTimeout` is not involved; what actually stalls the request at that point is `readTimeout`.
+- `callTimeout` is implemented via `call.timeout()`, essentially an `AsyncTimeout`, and applies to both `execute()` and `enqueue()`. When it fires, OkHttp actively calls `cancel()` on the Call and closes the underlying socket.
+- `readTimeout` only guarantees that "data is flowing", not that "data is useful". For SSE and long polling, `readTimeout` must be set to 0; otherwise a large heartbeat interval will get the connection cut off by your own client.
 
-因此超时的语义不是"最多等多久"，而是"多久没有任何进展就放弃"。需要的是两者组合：细粒度保活（read/write）加总预算兜底（call）。
+So the semantics of a timeout are not "wait at most this long", but "give up after this long with no progress". You need both combined: fine-grained liveness checks (read/write) plus an overall budget safeguard (call).
 
-### 超时与重试、重定向的叠加
+### How timeouts combine with retries and redirects
 
-`callTimeout` 的预算覆盖重定向与重试。假设总预算 30 秒、`connectTimeout` 5 秒，请求在第三个 IP 上才连接成功，之后又经过两次重定向，这些步骤全部消耗同一份额度。预算一旦耗尽，OkHttp 会立刻 `cancel()` 并抛 `InterruptedIOException`，不会再等当前步骤自然结束。
+The `callTimeout` budget covers redirects and retries. Suppose the total budget is 30 seconds and `connectTimeout` is 5 seconds; the request only connects on the third IP, then goes through two redirects — all of these steps consume the same budget. Once the budget is exhausted, OkHttp immediately calls `cancel()` and throws `InterruptedIOException`, without waiting for the current step to finish naturally.
 
-| 配置组合 | 最坏耗时 | 适用场景 |
+| Config combination | Worst-case duration | When it fits |
 | --- | --- | --- |
-| 只配 `readTimeout(10s)` | 连接阶段按路由累加，读阶段每次 `read` 各 10 秒 | 简单后台任务 |
-| `connectTimeout(5s)` + `callTimeout(30s)` | 30 秒 | 绝大多数业务接口 |
-| `connectTimeout(3s)` + `callTimeout(10s)` | 10 秒 | 首屏、搜索联想等强交互接口 |
-| 全部使用默认值 | 实际无上限，缓慢滴数据可无限延长 | 不推荐 |
+| Only `readTimeout(10s)` | Connection phase accumulates per route; each `read` in the read phase gets 10 seconds | Simple background tasks |
+| `connectTimeout(5s)` + `callTimeout(30s)` | 30 seconds | The vast majority of business endpoints |
+| `connectTimeout(3s)` + `callTimeout(10s)` | 10 seconds | First-screen and search-suggestion style interactive endpoints |
+| Using all defaults | Effectively unbounded; slow data dripping can extend it indefinitely | Not recommended |
 
-经验估算法是"接口 P99 耗时 × 2 再留 5 秒余量"，既不会误杀正常慢请求，也能在异常时尽快把错误暴露给用户。
+A rule of thumb is "endpoint P99 latency × 2 plus 5 seconds of margin", which avoids killing normal slow requests while exposing errors to users as fast as possible when something goes wrong.
 
-### 超时异常的区分
+### Distinguishing timeout exceptions
 
-不同超时抛出的异常类型不同，提示文案与重试决策也应该不同：
+Different timeouts throw different exception types, so the user-facing message and retry decision should differ too:
 
-| 异常类型 | 触发来源 | 建议处理 |
+| Exception type | Trigger source | Suggested handling |
 | --- | --- | --- |
-| `SocketTimeoutException` | connect、read、write 任一超时 | 提示"网络较慢，请重试"，可重试 |
-| `InterruptedIOException` | `callTimeout` 到期或 `cancel()` | 先看 `call.isCanceled()`，取消时静默 |
-| `ConnectException` | 目标端口拒绝连接 | 提示服务暂不可用，不建议立即重试 |
+| `SocketTimeoutException` | Any of connect, read, or write timing out | Show "Network is slow, please retry"; safe to retry |
+| `InterruptedIOException` | `callTimeout` expiring or `cancel()` | Check `call.isCanceled()` first; stay silent when cancelled |
+| `ConnectException` | Target port refused the connection | Show that the service is temporarily unavailable; avoid immediate retries |
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["newCall 开始"] --> B["callTimeout 开始计时 总预算"]
-    B --> C["DNS 解析 host"]
-    C --> D["connectTimeout 计时 每个 Route 各一份"]
-    D --> E{"连接是否成功"}
-    E -->|失败| F["RouteDatabase 标记失败 换下一个 IP 重新计时"]
+    A["newCall starts"] --> B["callTimeout starts timing, total budget"]
+    B --> C["DNS resolves host"]
+    C --> D["connectTimeout timing, one per Route"]
+    D --> E{"Did the connection succeed"}
+    E -->|Failure| F["RouteDatabase marks failure, try next IP and restart timer"]
     F --> D
-    E -->|成功| G["writeTimeout 写请求头与请求体"]
-    G --> H["readTimeout 读响应头"]
-    H --> I["readTimeout 反复读响应体 每次 read 重新计时"]
-    I --> J{"callTimeout 预算是否耗尽"}
-    J -->|耗尽| K["抛出 InterruptedIOException 并 cancel 关闭连接"]
-    J -->|未耗尽| L["正常返回 Response"]
-    L --> M["读取完成后必须 close 响应体"]
+    E -->|Success| G["writeTimeout writes request headers and body"]
+    G --> H["readTimeout reads response headers"]
+    H --> I["readTimeout reads response body repeatedly, reset per read"]
+    I --> J{"Is the callTimeout budget exhausted"}
+    J -->|Exhausted| K["Throw InterruptedIOException and cancel to close connection"]
+    J -->|Not exhausted| L["Return Response normally"]
+    L --> M["Response body must be closed after reading"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From the Problematic Version to the Correct Version
 
-反例：关掉 `readTimeout` 表示"永不超时"，或者为了大文件把全局超时统一拉长。
+Anti-pattern: turning off `readTimeout` to mean "never timeout", or uniformly lengthening global timeouts for large files.
 
 ```kotlin
-// 反例一：0 表示不限制，服务器不返回数据时请求会永久挂起，页面一直转圈
+// Anti-pattern 1: 0 means unlimited; if the server never returns data, the request hangs forever and the screen spins
 val client = OkHttpClient.Builder()
     .readTimeout(0, TimeUnit.MILLISECONDS)
     .build()
 
-// 反例二：为了下载 20MB 的包，把全局 readTimeout 调到 120 秒
-// 结果是普通接口遇到网络异常也要干等两分钟才报错
+// Anti-pattern 2: bumping the global readTimeout to 120 seconds for a 20MB download
+// As a result, ordinary endpoints also wait two minutes before reporting an error on a network failure
 val slowClient = OkHttpClient.Builder()
     .readTimeout(120, TimeUnit.SECONDS)
     .build()
 ```
 
-正例一：全局分级配置，细粒度超时快失败，`callTimeout` 兜住总时长。
+Correct version 1: a layered global config that fails fast on fine-grained timeouts while `callTimeout` guards the total duration.
 
 ```kotlin
-// 正例一：连接要快暴露，读写给常规余量，总预算兜底
+// Correct version 1: expose connection failures quickly, give reads and writes normal margins, back it all with a total budget
 val client = OkHttpClient.Builder()
-    .connectTimeout(5, TimeUnit.SECONDS)    // 连不上就尽快走下一个路由
-    .readTimeout(10, TimeUnit.SECONDS)      // 单次读 10 秒没有数据就失败
+    .connectTimeout(5, TimeUnit.SECONDS)    // Move to the next route quickly if a connection fails
+    .readTimeout(10, TimeUnit.SECONDS)      // Fail if a single read gets no data for 10 seconds
     .writeTimeout(10, TimeUnit.SECONDS)
-    .callTimeout(30, TimeUnit.SECONDS)      // 含 DNS、重定向、重试的总预算
+    .callTimeout(30, TimeUnit.SECONDS)      // Total budget including DNS, redirects, and retries
     .build()
 ```
 
-正例二：按接口派生或按调用覆盖，长耗时接口单独放宽，秒杀类接口单独收紧。
+Correct version 2: derive per endpoint or override per call; relax long-running endpoints individually and tighten flash-sale endpoints individually.
 
 ```kotlin
-// 正例二之一：下载客户端从主客户端派生，连接池仍共享
+// Correct version 2a: derive the download client from the main client; the connection pool is still shared
 val downloadClient = client.newBuilder()
     .readTimeout(60, TimeUnit.SECONDS)
-    .callTimeout(10, TimeUnit.MINUTES)        // 大文件按体积另算预算
+    .callTimeout(10, TimeUnit.MINUTES)        // Budget for large files scales with size
     .build()
 
-// 正例二之二：单次调用临时收紧，5 秒内必须给结果
+// Correct version 2b: temporarily tighten a single call; must respond within 5 seconds
 val call = client.newCall(request)
 call.timeout().timeout(5, TimeUnit.SECONDS)
 val response = call.execute()
 
-// 正例二之三：在拦截器里只对上传接口放宽写超时，不影响其他请求
+// Correct version 2c: in an interceptor, relax the write timeout only for upload endpoints without affecting others
 class UploadTimeoutInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
-        // withWriteTimeout 返回一个新的 Chain，只改本层可见的超时
+        // withWriteTimeout returns a new Chain that changes the timeout only for this layer
         val uploadChain = chain.withWriteTimeout(120, TimeUnit.SECONDS)
         return uploadChain.proceed(chain.request())
     }
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| `readTimeout` 就是整个请求的超时 | 它只对单次 `read` 计时，服务端缓慢吐字节时总耗时可以远超该值，必须靠 `callTimeout` 兜底 |
-| `callTimeout` 适用于所有场景 | WebSocket、SSE 长连接必须设为 0 或单独派生客户端，否则连接会被主动掐断 |
-| 连接复用时 `connectTimeout` 依然生效 | 复用连接不握手，`connectTimeout` 不参与，真正限制请求的是 `readTimeout` |
-| 多个 IP 只算一次连接超时 | 每个 Route 各计时一次，DNS 返回 3 个 IP 时最坏是 3 倍耗时 |
-| 超时设为 0 表示"立即失败" | 0 表示不限制，是关闭超时的语义，与直觉相反 |
-| 内置重试会让总耗时突破 `callTimeout` | `callTimeout` 是硬上限，预算耗尽时会中断重试并抛 `InterruptedIOException` |
+| `readTimeout` is the timeout for the whole request | It only times a single `read`; when the server drips bytes slowly, total duration can far exceed it, so `callTimeout` is required as a safeguard |
+| `callTimeout` works for every scenario | Long-lived WebSocket and SSE connections must set it to 0 or derive a separate client, otherwise the connection gets cut off |
+| `connectTimeout` still applies when a connection is reused | Reused connections don't handshake, so `connectTimeout` is not involved; what limits the request is `readTimeout` |
+| Multiple IPs only count one connection timeout | Each Route is timed separately; with 3 IPs from DNS, the worst case is 3× the duration |
+| Setting a timeout to 0 means "fail immediately" | 0 means unlimited, i.e. disabling the timeout — the opposite of intuition |
+| Built-in retries can push total duration past `callTimeout` | `callTimeout` is a hard ceiling; once the budget runs out, retries are interrupted and `InterruptedIOException` is thrown |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能说出四个超时的默认值，以及 `readTimeout` 为什么不是"总时长"。
-- [ ] 能解释多 IP 场景下 `connectTimeout` 会被乘以几倍，以及用哪个参数兜底。
-- [ ] 能写出「全局分级 + 派生客户端 + `call.timeout()` 单次覆盖」三段代码。
-- [ ] 知道 `chain.withReadTimeout` 与 `chain.withWriteTimeout` 的作用范围仅限当前拦截器链。
+- [ ] Can state the defaults for the four timeouts and explain why `readTimeout` is not the "total duration".
+- [ ] Can explain why `connectTimeout` is multiplied in multi-IP scenarios and which parameter guards against it.
+- [ ] Can write the three code patterns: layered globals + derived clients + per-call `call.timeout()` override.
+- [ ] Know that `chain.withReadTimeout` and `chain.withWriteTimeout` only affect the current interceptor chain.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

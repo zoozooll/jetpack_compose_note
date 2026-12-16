@@ -1,0 +1,188 @@
+---
+title: "空安全体系：可空类型、安全调用与 Elvis 回退"
+sidebar_position: 4
+sidebar_label: "空安全体系"
+description: "从类型系统层面理解 Kotlin 的 T? 、?.、?:、let 兜底与智能转换，以及 Java 互操作带来的平台类型陷阱。"
+---
+
+# 空安全体系
+
+> 首页条目：**空安全体系 —— 可空类型 `T?`、安全调用 `?.`、Elvis `?:`、`let` 兜底，少用 `!!`**
+
+## 一、核心结论
+
+1. Kotlin 把"可能为空"编码进了**类型系统**：`String` 与 `String?` 是两个不同的类型，前者调用任何成员都是合法的，后者必须先证明非空。
+2. `?.`、`?:`、`let` 解决的是**表达"缺失"的写法问题**，真正的收益是把 `NullPointerException` 从运行时提前到了编译期。
+3. 空安全只在 Kotlin 编译器层面生效，**字节码里没有区别**；一旦跨过 Java 边界（平台类型 `T!`），保护就会出现缺口。
+
+## 二、类型系统层面发生了什么
+
+`String?` 与 `String` 在 JVM 上是同一个类 `java.lang.String`，区别体现在两处：
+
+| 层面 | 非空 `T` | 可空 `T?` |
+| --- | --- | --- |
+| 编译器检查 | 允许直接调用成员 | 直接调用编译报错，必须先判空 |
+| 生成的空值注解 | `@NonNull`（`org.jetbrains.annotations`） | `@Nullable` |
+| 运行时保证 | 仅靠编译器，反射/Java 调用仍可能写入 null | 无额外包装，无装箱开销 |
+
+也就是说：**Kotlin 的空安全是编译期契约，不是运行时保险**。通过反射、`Map<String, Any>`、Java 代码仍然可以把 null 塞进一个声明为非空的变量里。
+
+### 常用空值处理算子
+
+| 写法 | 语义 | 结果类型 |
+| --- | --- | --- |
+| `a?.length` | 为 null 时整条链短路返回 null | `Int?` |
+| `a ?: 0` | 为 null 时取右侧默认值 | `Int` |
+| `a?.let { ... }` | 仅在非空时执行代码块 | `Unit` / 块返回值 |
+| `requireNotNull(a)` | 为空直接抛 `IllegalArgumentException` | `T` |
+| `checkNotNull(a)` | 为空直接抛 `IllegalStateException` | `T` |
+| `a!!` | 为空抛 `NullPointerException` | `T` |
+
+## 三、处理一个可空值的决策流程
+
+```mermaid
+flowchart TD
+    A["拿到一个值 value: T?"] --> B{"业务上允许缺失吗"}
+    B -- "不允许（违反契约）" --> C["requireNotNull / checkNotNull 提前失败"]
+    B -- "允许" --> D{"有合理默认值吗"}
+    D -- "有" --> E["Elvis ?: 提供默认值，结果变为非空"]
+    D -- "没有" --> F{"需要执行副作用或转换吗"}
+    F -- "需要" --> G["?.let { } 在非空分支内处理"]
+    F -- "不需要" --> H["?. 安全调用，结果仍为可空，继续向上传递"]
+    C --> I["调用方拿到确定非空的值"]
+    E --> I
+    G --> I
+    H --> J["是否为 null 由上层统一决定"]
+```
+
+关键点：**可空性应该被"收敛"在有明确业务语义的地方**，而不是一路 `?.` 传递到 View 层才发现是 null。
+
+## 四、代码：从危险写法到安全写法
+
+### 反例 1：层层判空 + `!!`
+
+```kotlin
+fun showUserName(user: User?) {
+    // 嵌套判空可读性差，且容易漏掉某个分支
+    if (user != null) {
+        if (user.profile != null) {
+            if (user.profile!!.name != null) {
+                // 三处 !! 中的任何一处都可能在并发修改时抛 NPE
+                textView.text = user.profile!!.name!!
+            }
+        }
+    }
+}
+```
+
+### 正例：安全调用链 + Elvis 收敛
+
+```kotlin
+fun showUserName(user: User?) {
+    val name: String = user?.profile?.name ?: "未登录"
+    textView.text = name
+}
+```
+
+`user?.profile?.name` 中任意一环为 null，整条链短路返回 `null`，最后由 `?:` 收敛成非空 `String`。
+
+### 正例：需要副作用时用 `let`
+
+```kotlin
+fun bindAvatar(user: User?) {
+    user?.avatarUrl?.let { url ->
+        // 只有 url 非空才会进入这里，url 的类型是 String 而不是 String?
+        imageLoader.load(url, imageView)
+    }
+}
+```
+
+`?.let { }` 与 `if (x != null)` 的差别在于：`let` 把"非空的分支"封装成一个作用域，避免外层变量在作用域内被重新赋值而破坏智能转换。
+
+### 正例：违反契约时立刻失败
+
+```kotlin
+class OrderRepository(private val api: OrderApi) {
+
+    suspend fun load(orderId: String?): Order {
+        // 参数是外部输入，为 null 属于调用方 bug，越早暴露越好
+        val id = requireNotNull(orderId) { "orderId 不能为空" }
+        return api.getOrder(id)
+    }
+}
+```
+
+`requireNotNull` 抛 `IllegalArgumentException`（参数非法），`checkNotNull` 抛 `IllegalStateException`（状态非法）。**用它们替代 `!!`，异常信息会带上你写的说明**，线上排查成本立刻下降。
+
+## 五、平台类型 `T!`：空安全的缺口
+
+调用 Java API 时，Kotlin 无法确定返回值是否可空，于是拿到的是**平台类型** `String!`：既可以被当作 `String` 用，也可以被当作 `String?` 用，编译器两边都不拦。
+
+```kotlin
+// Java: public String getName() { return null; }
+val name = javaObj.name   // 类型是 String!，编译器不检查
+println(name.length)      // 编译通过，运行时 NPE
+
+// 安全做法：主动在边界处显式声明类型，让编译器重新接管
+val safeName: String? = javaObj.name
+println(safeName?.length)
+```
+
+**最佳实践是在 Java 互操作边界主动标注类型**：
+
+```kotlin
+val name: String? = javaObj.name          // 显式声明可空
+val label: String = javaObj.label ?: ""   // 立刻兜底
+```
+
+## 六、智能转换（smart cast）为什么会失效
+
+智能转换成立的前提是：**编译器能证明"检查之后该值不会变"**。
+
+| 场景 | 能否智能转换 | 原因 |
+| --- | --- | --- |
+| 局部 `val` | 可以 | 不可变，检查结论始终有效 |
+| 局部 `var` | 同作用域内可以 | 作用域内无并发写入，但捕获进 lambda 后失效 |
+| 类的 `val` 属性 | 同模块内可以 | 只有 `val` 且无自定义 getter 才被视为稳定 |
+| 类的 `var` 属性 | 不可以 | 可能被其他线程修改 |
+| 自定义 getter 的属性 | 不可以 | 每次读取可能返回不同结果 |
+| `lateinit var` | 不可以 | 编译器无法跟踪初始化时机 |
+
+```kotlin
+class Holder {
+    var value: String? = null
+
+    fun printLength() {
+        if (value != null) {
+            // 编译错误：value 是可变属性，可能已被其他线程改成 null
+            println(value.length)
+        }
+    }
+
+    fun printLengthFixed() {
+        val snapshot = value ?: return   // 先取出快照，再使用
+        println(snapshot.length)
+    }
+}
+```
+
+## 七、常见坑
+
+1. **`!!` 当成"我以前测过没问题"**：并发、配置变更、服务端字段变化都会让这个假设失效。用 `requireNotNull` / `checkNotNull` / `?: return` 替代。
+2. **`lateinit var` 逃过检查**：`lateinit` 只适用于"确定在使用前一定初始化"的场景（如 `onCreate` 里赋值的 View 引用），未初始化就访问会抛 `UninitializedPropertyAccessException`，同样逃不过运行时。
+3. **集合元素的空性被忽略**：`List<String?>` 与 `List<String>` 是不同类型，但 `List<String?>` 里的 null 经常在遍历时被漏掉。
+4. **泛型里的 `T` 与 `T?`**：`fun <T> f(x: T)` 中 `T` 上界是 `Any?`，调用方传 `null` 也能通过；要求非空要写 `fun <T : Any> f(x: T)`。
+5. **Java 互操作的平台类型**：见第五节，边界处一定显式声明类型。
+
+## 八、自测清单
+
+- [ ] 能解释为什么 `T?` 与 `T` 在字节码层面没有区别，以及空安全失效的三种途径。
+- [ ] 能说出 `requireNotNull` 与 `checkNotNull` 抛出的异常类型及适用场景。
+- [ ] 能举出至少三个智能转换失效的例子，并写出对应的修复写法。
+- [ ] 知道 `?.let { }` 相比 `if (x != null)` 在什么场景下更安全。
+
+## 延伸阅读
+
+- 相邻条目（待补充详情页）：作用域函数、类型检查与转换、Kotlin 与 Java 互操作
+- 返回分区索引 [Kotlin 语言基础](/docs/kotlin)
+- 返回首页总览 [知识清单](/)

@@ -1,77 +1,77 @@
 ---
-title: "UI 测试：createComposeRule 与语义树上的查找断言动作"
+title: "UI Testing: createComposeRule and Finding, Asserting, and Acting on the Semantics Tree"
 sidebar_position: 53
-sidebar_label: "UI 测试"
-description: "Compose 测试围绕语义树展开：用 finder 定位、asserter 断言、action 操作，靠 testTag 与自动同步替代脆弱的文本匹配和手写等待。"
+sidebar_label: "UI Testing"
+description: "Compose tests revolve around the semantics tree: locate with finders, assert with asserters, act with actions, and rely on testTag and automatic synchronization instead of brittle text matching and manual waits."
 ---
 
-# UI 测试
+# UI Testing
 
-> 首页条目：**UI 测试 —— createComposeRule、onNodeWithText、assertIsDisplayed 与执行动作的正确姿势**
+> Overview entry: **UI Testing — createComposeRule, onNodeWithText, assertIsDisplayed, and the right way to perform actions**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. Compose 测试操作的是**语义树（semantics tree）**，不是 View 树。三类 API 分工明确：finders（`onNodeWithText` / `onNodeWithTag`）定位节点，assertions（`assertIsDisplayed` / `assertIsEnabled`）断言状态，actions（`performClick` / `performTextInput`）施加操作。
-2. 定位优先用 `Modifier.testTag("...")`：文本会随文案调整而变，`contentDescription` 会随无障碍优化而变，只有 testTag 是专为测试存在的稳定契约。
-3. Compose 测试规则会在每步操作后**自动等待空闲**（idle），因此不需要 `Thread.sleep`。需要等待网络或动画时用 `waitUntil { }`，无限动画则要手动控制 `mainClock`。
+1. Compose tests operate on the **semantics tree**, not the View tree. The three API families have clear roles: finders (`onNodeWithText` / `onNodeWithTag`) locate nodes, assertions (`assertIsDisplayed` / `assertIsEnabled`) assert state, and actions (`performClick` / `performTextInput`) apply operations.
+2. Prefer `Modifier.testTag("...")` for locating nodes: text changes when copy is revised, `contentDescription` changes with accessibility improvements, and only testTag is a stable contract that exists solely for tests.
+3. The Compose test rule **automatically waits for idle** after every operation, so there's no need for `Thread.sleep`. When you need to wait for network or animations, use `waitUntil { }`; for infinite animations, control `mainClock` manually.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 三类 API 一览
+### 2.1 The three API families at a glance
 
-| 类别 | 常用 API | 说明 |
+| Category | Common APIs | Notes |
 | --- | --- | --- |
-| Finder | `onNodeWithText`、`onNodeWithTag`、`onNodeWithContentDescription`、`onAllNodesWithTag`、`onNode(matcher)` | 返回 `SemanticsNodeInteraction`，找不到会立刻失败 |
-| Asserter | `assertIsDisplayed`、`assertExists`、`assertDoesNotExist`、`assertIsEnabled`、`assertIsSelected`、`assertTextEquals`、`assertHasClickAction` | 链式调用，失败信息含语义树片段 |
-| Action | `performClick`、`performTextInput`、`performTextClearance`、`performScrollTo`、`performImeAction`、`performTouchInput` | 触发交互后自动等待重组完成 |
+| Finder | `onNodeWithText`, `onNodeWithTag`, `onNodeWithContentDescription`, `onAllNodesWithTag`, `onNode(matcher)` | Returns a `SemanticsNodeInteraction`; fails immediately if nothing is found |
+| Asserter | `assertIsDisplayed`, `assertExists`, `assertDoesNotExist`, `assertIsEnabled`, `assertIsSelected`, `assertTextEquals`, `assertHasClickAction` | Chainable; failure messages include a snippet of the semantics tree |
+| Action | `performClick`, `performTextInput`, `performTextClearance`, `performScrollTo`, `performImeAction`, `performTouchInput` | Automatically waits for recomposition to finish after triggering interaction |
 
-### 2.2 合并语义树的影响
+### 2.2 Effect of the merged semantics tree
 
-Compose 默认把可点击容器与其子文本**合并**成一个语义节点。所以 `Button { Text("提交") }` 上，`onNodeWithText("提交")` 能直接命中按钮，并且可以 `performClick()`。当需要检查内部的独立文本时（例如按钮里的图标描述），要传 `useUnmergedTree = true`。
+By default, Compose **merges** a clickable container and its child text into a single semantics node. So on `Button { Text("Submit") }`, `onNodeWithText("Submit")` hits the button directly and you can call `performClick()`. When you need to inspect individual text inside (such as an icon description inside a button), pass `useUnmergedTree = true`.
 
-| 场景 | 是否需要 `useUnmergedTree` |
+| Scenario | Need `useUnmergedTree`? |
 | --- | --- |
-| 点击按钮 / 列表项 | 否，合并节点即可点击 |
-| 断言按钮内某个 `Icon` 的 `contentDescription` | 是 |
-| 检查 `LazyColumn` 里单项的子文本 | 视合并情况，通常需要 |
-| 用 `testTag` 定位外层容器 | 否 |
+| Clicking a button / list item | No, the merged node is clickable |
+| Asserting the `contentDescription` of an `Icon` inside a button | Yes |
+| Inspecting child text of a single item in a `LazyColumn` | Depends on merging; usually yes |
+| Locating an outer container by `testTag` | No |
 
-### 2.3 setContent 与宿主
+### 2.3 setContent and hosts
 
-| 规则 | 用途 | 特点 |
+| Rule | Use case | Characteristics |
 | --- | --- | --- |
-| `createComposeRule()` | 纯 Compose 内容 | 自带 `ComponentActivity`，无法访问 Activity |
-| `createAndroidComposeRule<ComponentActivity>()` | 需要 `activity` 或 `ActivityScenario` | 可操作真实 Activity、权限、结果 |
-| `createEmptyComposeRule()` | 与其他规则拼装 | 不自动 `setContent` |
+| `createComposeRule()` | Pure Compose content | Ships with a `ComponentActivity`; no access to the Activity |
+| `createAndroidComposeRule<ComponentActivity>()` | Need `activity` or `ActivityScenario` | Can drive a real Activity, permissions, and results |
+| `createEmptyComposeRule()` | Composing with other rules | Doesn't call `setContent` automatically |
 
-### 2.4 为什么要控制时钟
+### 2.4 Why control the clock
 
-`composeTestRule.mainClock` 控制测试时钟。默认 `autoAdvance = true`，动画会自动推进到结束；测试无限动画（如 `rememberInfiniteTransition`）时，自动推进永远等不到空闲，测试会超时。此时设 `autoAdvance = false`，用 `advanceTimeBy(ms)` 手动推进到指定时刻再断言。
+`composeTestRule.mainClock` controls the test clock. By default `autoAdvance = true`, so animations advance automatically to the end; when testing infinite animations (such as `rememberInfiniteTransition`), auto-advance can never reach idle and the test times out. In that case set `autoAdvance = false` and use `advanceTimeBy(ms)` to manually advance to a specific moment before asserting.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["测试方法中创建 ComposeTestRule"] --> B["setContent 组合被测界面"]
-    B --> C["规则等待组合与布局空闲"]
-    C --> D["Finder 在语义树上定位节点"]
-    D --> E{"节点是否存在"}
-    E -- "否" --> F["断言失败并打印语义树"]
-    E -- "是" --> G["Asserter 断言可见与可用"]
-    G --> H["Action 施加点击或输入"]
-    H --> I["规则自动推进重组与动画并等待空闲"]
-    I --> J{"是否需要额外等待"}
-    J -- "是" --> K["waitUntil 轮询条件或手动推进 mainClock"]
-    J -- "否" --> D
+    A["Test method creates a ComposeTestRule"] --> B["setContent composes the UI under test"]
+    B --> C["Rule waits for composition and layout to be idle"]
+    C --> D["Finder locates a node on the semantics tree"]
+    D --> E{"Does the node exist?"}
+    E -- "No" --> F["Assertion fails and prints the semantics tree"]
+    E -- "Yes" --> G["Asserter asserts visibility and enabled state"]
+    G --> H["Action performs a click or input"]
+    H --> I["Rule automatically advances recomposition and animations and waits for idle"]
+    I --> J{"Is extra waiting needed?"}
+    J -- "Yes" --> K["waitUntil polls the condition, or advance mainClock manually"]
+    J -- "No" --> D
     K --> D
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例用易变的文案定位、以 `Thread.sleep` 代替同步，且在无限动画下永远等不到空闲。
+The counter-example locates nodes by volatile copy, uses `Thread.sleep` instead of synchronization, and with an infinite animation can never reach idle.
 
 ```kotlin
-// 反例：文案定位脆弱，sleep 等待不可靠
+// Counter-example: brittle text-based locating, unreliable sleep waiting
 @get:Rule
 val composeTestRule = createComposeRule()
 
@@ -79,17 +79,17 @@ val composeTestRule = createComposeRule()
 fun badLoginTest() {
     composeTestRule.setContent { LoginScreen() }
 
-    // 文案一改测试就挂；页面里可能还有第二个"登录"
-    composeTestRule.onNodeWithText("登录").performTextInput("user@example.com")
-    Thread.sleep(2000)                        // 手写等待，机器慢就随机失败
-    composeTestRule.onNodeWithText("登录").performClick()  // 命中哪个节点不确定
+    // The test breaks as soon as the copy changes; there may also be a second "Sign in" on the screen
+    composeTestRule.onNodeWithText("Sign in").performTextInput("user@example.com")
+    Thread.sleep(2000)                        // Hand-written wait: fails randomly on a slow machine
+    composeTestRule.onNodeWithText("Sign in").performClick()  // Which node gets hit is uncertain
 }
 ```
 
-正例一：用 testTag 建立稳定契约，断言与操作分开写。
+Correct example 1 builds a stable contract with testTag, keeping assertions and actions separate.
 
 ```kotlin
-// 正例 1：testTag 定位 + 明确断言
+// Correct example 1: testTag locating + explicit assertions
 @Composable
 fun LoginScreen(onSubmit: (String) -> Unit) {
     var email by rememberSaveable { mutableStateOf("") }
@@ -97,13 +97,13 @@ fun LoginScreen(onSubmit: (String) -> Unit) {
         OutlinedTextField(
             value = email,
             onValueChange = { email = it },
-            modifier = Modifier.testTag("emailField"),   // 只服务测试的契约
+            modifier = Modifier.testTag("emailField"),   // A contract that exists only for tests
         )
         Button(
             onClick = { onSubmit(email) },
             enabled = email.contains("@"),
             modifier = Modifier.testTag("submitButton"),
-        ) { Text("登录") }
+        ) { Text("Sign in") }
     }
 }
 
@@ -111,83 +111,83 @@ fun LoginScreen(onSubmit: (String) -> Unit) {
 fun loginButtonEnablesOnlyWithValidEmail() {
     composeTestRule.setContent { AppTheme { LoginScreen(onSubmit = {}) } }
 
-    // 初始态：邮箱为空时按钮禁用
+    // Initial state: the button is disabled while the email is empty
     composeTestRule.onNodeWithTag("submitButton")
         .assertIsDisplayed()
         .assertIsNotEnabled()
 
     composeTestRule.onNodeWithTag("emailField").performTextInput("a@b.com")
 
-    // 输入合法后按钮应变为可用，无需任何 sleep
+    // After valid input the button should become enabled, with no sleep needed
     composeTestRule.onNodeWithTag("submitButton").assertIsEnabled()
     composeTestRule.onNodeWithTag("submitButton").performClick()
 }
 ```
 
-正例二：状态提升到测试里，通过断言渲染结果验证回调，而不是去 mock ViewModel。
+Correct example 2 hoists state into the test and verifies callbacks by asserting on rendered results instead of mocking the ViewModel.
 
 ```kotlin
-// 正例 2：测试无状态组件 —— 自己持有状态，断言 UI 随状态变化
+// Correct example 2: testing a stateless component — hold state yourself, assert the UI follows it
 @Test
 fun errorMessageShowsAfterFailure() {
     composeTestRule.setContent {
         var error by remember { mutableStateOf<String?>(null) }
         SubmitForm(
             errorMessage = error,
-            onSubmit = { error = "网络不可用" },   // 模拟失败结果
+            onSubmit = { error = "Network unavailable" },   // Simulate a failure result
         )
     }
 
     composeTestRule.onNodeWithTag("submit").performClick()
-    composeTestRule.onNodeWithText("网络不可用").assertIsDisplayed()
+    composeTestRule.onNodeWithText("Network unavailable").assertIsDisplayed()
 }
 ```
 
-正例三：列表滚动与异步等待，用 `performScrollToNode` 与 `waitUntil`。
+Correct example 3 shows list scrolling and async waiting with `performScrollToNode` and `waitUntil`.
 
 ```kotlin
-// 正例 3：长列表与异步数据的正确等待方式
+// Correct example 3: the right way to wait on long lists and async data
 @Test
 fun itemAppearsAfterLoad() {
-    composeTestRule.mainClock.autoAdvance = false    // 存在持续动画时关闭自动推进
+    composeTestRule.mainClock.autoAdvance = false    // Disable auto-advance when ongoing animations exist
     composeTestRule.setContent { FeedScreen() }
 
-    composeTestRule.mainClock.advanceTimeBy(500)     // 手动推进到目标时刻
+    composeTestRule.mainClock.advanceTimeBy(500)     // Manually advance to the target moment
 
-    // 轮询等待条件成立，超时时间由测试框架控制
+    // Poll until the condition holds; the test framework controls the timeout
     composeTestRule.waitUntil(timeoutMillis = 3_000) {
         composeTestRule.onAllNodesWithTag("feedItem").fetchSemanticsNodes().isNotEmpty()
     }
 
     composeTestRule.onNodeWithTag("feedList")
-        .performScrollToNode(hasTestTag("feedItem").and(hasText("第 20 条")))
+        .performScrollToNode(hasTestTag("feedItem").and(hasText("Item 20")))
         .assertIsDisplayed()
 
-    // 触摸手势：直接对节点施加滑动
+    // Touch gestures: swipe directly on the node
     composeTestRule.onNodeWithTag("feedList").performTouchInput { swipeUp() }
 }
 ```
 
-依赖别漏：`implementation("androidx.compose.ui:ui-test-junit4")` 配 `debugImplementation("androidx.compose.ui:ui-test-manifest")`，否则 `createComposeRule` 找不到宿主 Activity。
+Don't forget the dependencies: `implementation("androidx.compose.ui:ui-test-junit4")` paired with `debugImplementation("androidx.compose.ui:ui-test-manifest")`, otherwise `createComposeRule` can't find a host Activity.
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| "用文案定位最直观" | 文案随产品调整变化，多语言下还会不同；稳定契约应是 `testTag` |
-| "需要 `Thread.sleep` 等界面" | 测试规则每步后自动等待空闲，手写等待只会引入随机失败 |
-| "无限动画下也能等到空闲" | 永远不会空闲，必须 `mainClock.autoAdvance = false` 后手动推进 |
-| "合并语义树里找不到子节点就是没渲染" | 先加 `useUnmergedTree = true` 再判断，默认树会合并子节点 |
-| "断言存在就等于可见" | `assertExists` 只检查语义树，可见性要用 `assertIsDisplayed` |
-| "测试里直接 new ViewModel 更真实" | 依赖图与网络在测试环境不可控，应测无状态组件或注入假实现 |
+| "Locating by text is the most intuitive" | Copy changes with product changes and differs across languages; the stable contract should be `testTag` |
+| "You need `Thread.sleep` to wait for the UI" | The test rule automatically waits for idle after each step; hand-written waits only introduce flaky failures |
+| "You can still reach idle with an infinite animation" | It will never be idle; you must set `mainClock.autoAdvance = false` and advance manually |
+| "Not finding a child node in the merged tree means it wasn't rendered" | Try `useUnmergedTree = true` first; the default tree merges child nodes |
+| "Asserting existence equals asserting visibility" | `assertExists` only checks the semantics tree; use `assertIsDisplayed` for visibility |
+| "Creating a new ViewModel inside the test is more realistic" | Dependency graphs and network are uncontrollable in the test environment; test stateless components or inject fake implementations |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能说出 finder、asserter、action 三类 API 各举两个方法名。
-- [ ] 能解释合并语义树对 `onNodeWithText` 的影响，并知道何时用 `useUnmergedTree`。
-- [ ] 能在无限动画场景下正确使用 `mainClock` 与 `advanceTimeBy`。
-- [ ] 知道 `ui-test-junit4` 与 `ui-test-manifest` 的依赖位置差异。
+- [ ] Can name the three API families — finder, asserter, action — and give two method names for each.
+- [ ] Can explain how the merged semantics tree affects `onNodeWithText`, and know when to use `useUnmergedTree`.
+- [ ] Can correctly use `mainClock` and `advanceTimeBy` in infinite animation scenarios.
+- [ ] Know the difference in dependency placement between `ui-test-junit4` and `ui-test-manifest`.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

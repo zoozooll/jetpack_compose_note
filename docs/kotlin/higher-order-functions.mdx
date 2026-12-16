@@ -1,94 +1,94 @@
 ---
-title: "高阶函数与函数类型：从 Function 接口到 it 约定"
+title: "Higher-Order Functions and Function Types: From the Function Interface to the it Convention"
 sidebar_position: 11
-sidebar_label: "高阶函数与函数类型"
-description: "讲清函数类型的语法、it 与显式参数的选择、带接收者函数类型的差别、lambda 对象的创建时机，以及尾随 lambda 的参数顺序约定。"
+sidebar_label: "Higher-Order Functions & Function Types"
+description: "This guide explains the syntax of function types, choosing between it and explicit parameters, how function types with receivers differ, when lambda objects are created, and the parameter-order convention for trailing lambdas."
 ---
 
-# 高阶函数与函数类型
+# Higher-Order Functions and Function Types
 
-> 首页条目：**高阶函数与函数类型 —— `(Int) -> String`、`(A, B) -> C`、`it` 单参数约定**
+> Home entry: **Higher-Order Functions and Function Types — `(Int) -> String`, `(A, B) -> C`, the single-parameter `it` convention**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. 函数类型 `(Int) -> String` 是 `Function1<Int, String>` 的语法糖，要表示**可空的函数**必须整体加括号写 `((Int) -> String)?`；`(Int) -> String?` 表示返回值可空，两者完全不同。
-2. 单参数 lambda 的隐式参数名是 `it`；一旦显式命名参数，`it` 就不可用；多参数必须显式声明，对 `Pair` / `Map.Entry` 可以用解构 `{ (k, v) -> }`。嵌套 lambda 时内层的 `it` 会遮蔽外层，必须显式命名。
-3. 函数类型参数在**非 `inline`** 的高阶函数里会被实例化成对象，每次调用（尤其捕获了外部变量时）都可能新建；因此标准库的 `let/map/filter/forEach/run/repeat` 全部是 `inline` 的，自定义高阶函数也要按同样标准决定是否内联。
+1. The function type `(Int) -> String` is syntactic sugar for `Function1<Int, String>`. To represent a **nullable function**, you must wrap the whole type in parentheses and write `((Int) -> String)?`; `(Int) -> String?` means the return value is nullable, and the two are completely different.
+2. The implicit parameter name for a single-parameter lambda is `it`; once you name the parameter explicitly, `it` is no longer available. Multiple parameters must be declared explicitly, and `Pair` / `Map.Entry` can be destructured with `{ (k, v) -> }`. In nested lambdas, the inner `it` shadows the outer one, so you must name parameters explicitly.
+3. Function type parameters are instantiated as objects in **non-`inline`** higher-order functions, and a new object may be created on every call (especially when outer variables are captured). That is why standard library functions `let/map/filter/forEach/run/repeat` are all `inline`, and custom higher-order functions should decide on inlining by the same standard.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 函数类型的各种写法
+### 2.1 Ways to Write Function Types
 
-| 写法 | 含义 | 使用要点 |
+| Form | Meaning | Key points |
 | --- | --- | --- |
-| `() -> Unit` | 无参无返回 | 最常见于回调 |
-| `(Int) -> String` | 一个 `Int` 参数，返回 `String` | 参数类型与返回类型被推断 |
-| `(A, B) -> C` | 两个参数 | 多参数 lambda 必须显式声明参数名 |
-| `Int.() -> Boolean` | 带接收者 | 内部可直接用 `this` 与 `Int` 的成员，`it` 消失 |
-| `((Int) -> Unit)?` | 可空函数类型 | 外层括号不能省，调用时要用 `?.invoke()` |
-| `(Int) -> Unit?` | 返回可空 `Unit` | 几乎总是写错，注意区分 |
-| `suspend () -> Unit` | 挂起函数类型 | 只能在 `suspend` 函数或协程体内调用 |
-| `typealias OnClick = (View) -> Unit` | 类型别名 | 减少长签名噪音，不产生新类型 |
+| `() -> Unit` | No parameters, no return value | Most common for callbacks |
+| `(Int) -> String` | One `Int` parameter, returns `String` | Parameter types and return type are inferred |
+| `(A, B) -> C` | Two parameters | Multi-parameter lambdas must declare parameter names explicitly |
+| `Int.() -> Boolean` | With receiver | You can use `this` and `Int` members directly inside; `it` disappears |
+| `((Int) -> Unit)?` | Nullable function type | The outer parentheses are mandatory; call with `?.invoke()` |
+| `(Int) -> Unit?` | Returns nullable `Unit` | Almost always a mistake; take care to distinguish |
+| `suspend () -> Unit` | Suspending function type | Can only be called from a `suspend` function or coroutine body |
+| `typealias OnClick = (View) -> Unit` | Type alias | Reduces noisy long signatures and does not create a new type |
 
-带接收者的函数类型与 `(Int) -> Boolean` 在 JVM 上是同一个 `Function1`；差别只在 lambda 内部能否用 `this` 直接调成员，以及调用点的写法。
+A function type with a receiver and `(Int) -> Boolean` are the same `Function1` on the JVM; the difference is only whether members can be called directly via `this` inside the lambda, and how the call site is written.
 
-### 2.2 lambda 的参数约定
+### 2.2 Lambda Parameter Conventions
 
-| 写法 | 参数 | 说明 |
+| Form | Parameters | Notes |
 | --- | --- | --- |
-| `list.map { println(it) }` | 隐式 `it` | 仅单参数时可用 |
-| `list.map { x -> println(x) }` | 显式命名 | 覆盖 `it`，可读性更好 |
-| `map.forEach { (k, v) -> }` | 解构 | 依赖 `Map.Entry` 的 `component1/component2` |
-| `list.fold(0) { acc, x -> acc + x }` | 两参必须显式 | `it` 不适用于多参 |
-| `list.map { _, v -> v }` | 下划线占位 | 表示忽略该参数 |
-| `forEach { if (x == 1) return@forEach }` | 标签返回 | 只退出当前 lambda，不影响外层 |
+| `list.map { println(it) }` | Implicit `it` | Only usable with a single parameter |
+| `list.map { x -> println(x) }` | Explicitly named | Overrides `it`; more readable |
+| `map.forEach { (k, v) -> }` | Destructuring | Relies on `component1/component2` of `Map.Entry` |
+| `list.fold(0) { acc, x -> acc + x }` | Two parameters must be explicit | `it` does not apply to multiple parameters |
+| `list.map { _, v -> v }` | Underscore placeholder | Indicates ignoring that parameter |
+| `forEach { if (x == 1) return@forEach }` | Labeled return | Exits only the current lambda, not the outer function |
 
-### 2.3 lambda 对象的创建时机
+### 2.3 When Lambda Objects Are Created
 
-| 情况 | 是否分配对象 | 说明 |
+| Situation | Allocates an object? | Notes |
 | --- | --- | --- |
-| 非 inline 函数 + 不捕获外部变量 | 可能复用单例 | 依赖编译器优化，不保证 |
-| 非 inline 函数 + 捕获外部变量 | 每次都新建 | 闭包对象，字段保存捕获的值 |
-| inline 函数 | 不分配 | 函数体被复制到调用点，lambda 体直接展开 |
-| lambda 作为返回值返回 | 必然分配 | 要么捕获，要么是常量单例 |
-| 函数引用 `::foo` | 可能新建 | 自 Kotlin 1.5 起对无捕获引用有优化，但不要依赖 |
+| Non-inline function + no captured variables | May reuse a singleton | Depends on compiler optimization; not guaranteed |
+| Non-inline function + captures outer variables | New object every time | Closure object whose fields store the captured values |
+| Inline function | No allocation | The function body is copied to the call site and the lambda body is expanded directly |
+| Lambda returned as a value | Always allocates | Either captures or is a constant singleton |
+| Function reference `::foo` | May create a new object | Non-capturing references have been optimized since Kotlin 1.5, but do not rely on it |
 
-这就是「给集合链式调用传 lambda 不心疼，给自定义回调接口传 lambda 要小心」的原因。
+This is why "passing lambdas to chained collection calls is cheap, but passing lambdas to custom callback interfaces deserves care".
 
-### 2.4 参数顺序与尾随 lambda
+### 2.4 Parameter Order and Trailing Lambdas
 
-只有**最后一个参数**是函数类型时，才能把 lambda 写在圆括号外：
+You can place a lambda outside the parentheses only when the **last parameter** is a function type:
 
 ```kotlin
-fun load(url: String, onSuccess: (String) -> Unit, onError: (Throwable) -> Unit)   // 不能尾随
-fun load(url: String, onResult: (Result<String>) -> Unit)                         // 可以尾随
+fun load(url: String, onSuccess: (String) -> Unit, onError: (Throwable) -> Unit)   // cannot be trailing
+fun load(url: String, onResult: (Result<String>) -> Unit)                         // can be trailing
 ```
 
-所以设计 API 时把函数类型参数放最后，并尽量收敛成一个 `Result` 回调，调用点会明显更干净。
+So when designing an API, put function type parameters last and converge them into a single `Result` callback where possible; call sites become noticeably cleaner.
 
-## 三、执行流程图
+## 3. Execution Flow Diagram
 
 ```mermaid
 flowchart TD
-    A["调用一个高阶函数并传入 lambda"] --> B{"该函数是 inline 吗"}
-    B -- "是" --> C["函数体与 lambda 体在调用点展开"]
-    C --> D{"lambda 里有 return 吗"}
-    D -- "有" --> E["非局部返回 直接返回外层函数"]
-    D -- "没有" --> F["无对象分配 执行完毕"]
-    B -- "否" --> G{"lambda 捕获了外部变量吗"}
-    G -- "是" --> H["新建 Function 对象保存捕获值"]
-    G -- "否" --> I["可能复用单例对象"]
-    H --> J["调用对象的 invoke 方法"]
+    A["Call a higher-order function and pass a lambda"] --> B{"Is the function inline?"}
+    B -- "Yes" --> C["Function body and lambda body are expanded at the call site"]
+    C --> D{"Is there a return inside the lambda?"}
+    D -- "Yes" --> E["Non-local return: returns directly from the outer function"]
+    D -- "No" --> F["No object allocation; execution finishes"]
+    B -- "No" --> G{"Does the lambda capture outer variables?"}
+    G -- "Yes" --> H["New Function object stores the captured values"]
+    G -- "No" --> I["May reuse a singleton object"]
+    H --> J["Call the object's invoke method"]
     I --> J
-    J --> K["lambda 内的 return 只能返回 lambda 本身"]
+    J --> K["return inside the lambda can only return from the lambda itself"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例：函数类型参数放在第一位、给非 inline 高阶函数传捕获型 lambda、嵌套 lambda 里依赖 `it`。
+Bad example: putting function type parameters first, passing capturing lambdas to non-inline higher-order functions, and relying on `it` inside nested lambdas.
 
 ```kotlin
-// 反例 1：函数类型放在第一个参数，调用点无法用尾随 lambda，只能写成冗长的括号形式
+// Bad example 1: function type in the first parameter position; call sites cannot use a trailing lambda and must write verbose parentheses
 fun retry(times: Int = 3, block: () -> Unit, onFail: (Throwable) -> Unit = {}) {
     repeat(times) {
         try {
@@ -100,7 +100,7 @@ fun retry(times: Int = 3, block: () -> Unit, onFail: (Throwable) -> Unit = {}) {
     }
 }
 
-// 反例 2：非 inline 的高阶函数，每次调用都新建闭包对象，且退化成回调嵌套
+// Bad example 2: a non-inline higher-order function creates a new closure object on every call and degrades into nested callbacks
 class Loader {
     fun loadAll(urls: List<String>, onEach: (String, Int) -> Unit) {
         urls.forEachIndexed { index, url -> onEach(url, index) }
@@ -108,18 +108,18 @@ class Loader {
 }
 
 fun demo(loader: Loader, prefix: String) {
-    // 捕获了 prefix，每次调用都产生新的闭包对象
+    // prefix is captured, so a new closure object is produced on every call
     loader.loadAll(listOf("a", "b")) { url, index -> println("$prefix$index$url") }
 
-    // 反例 3：嵌套 lambda 里 it 被内层遮蔽，读代码时极易搞错指代对象
+    // Bad example 3: in nested lambdas it is shadowed by the inner lambda, making the referent easy to misread
     listOf(listOf(1, 2), listOf(3)).forEach { it.forEach { println(it) } }
 }
 ```
 
-正例一：把函数类型参数放到最后、去掉多余的默认回调，让调用点可以用尾随 lambda。
+Good example 1: put the function type parameter last and drop redundant default callbacks so call sites can use a trailing lambda.
 
 ```kotlin
-// 参数顺序：普通参数在前，唯一的函数类型参数在最后
+// Parameter order: regular parameters first, the single function type parameter last
 inline fun retry(times: Int = 3, block: () -> Unit) {
     var lastError: Throwable? = null
     repeat(times) {
@@ -134,35 +134,35 @@ inline fun retry(times: Int = 3, block: () -> Unit) {
 }
 
 fun demo() {
-    // 尾随 lambda 写法，配合 inline 无对象分配
+    // Trailing lambda syntax, combined with inline so there is no object allocation
     retry(times = 3) {
         println("attempt")
     }
 }
 ```
 
-正例二：用显式参数名消除 `it` 遮蔽，用带接收者的函数类型让调用点更自然。
+Good example 2: use explicit parameter names to avoid `it` shadowing, and function types with receivers to make call sites more natural.
 
 ```kotlin
 fun showMatrix(matrix: List<List<Int>>) {
-    // 显式命名后不会因为嵌套而混淆
+    // Explicit names prevent confusion from nesting
     matrix.forEach { row ->
         row.forEach { cell -> print("$cell ") }
         println()
     }
 }
 
-// 带接收者的函数类型：内部用 this 调成员，适合 DSL 式配置
+// Function type with receiver: call members via this inside, ideal for DSL-style configuration
 fun buildConfig(block: StringBuilder.() -> Unit): String =
     StringBuilder().apply(block).toString()
 
 fun config(): String = buildConfig {
-    append("debug=true")     // 直接用接收者的成员，无需 it
+    append("debug=true")     // use receiver members directly, no it needed
     append("\nlevel=2")
 }
 ```
 
-正例三：用 `typealias` 收敛长签名，用函数引用替代薄包装 lambda。
+Good example 3: use `typealias` to tame long signatures, and function references instead of thin wrapper lambdas.
 
 ```kotlin
 typealias OnItemClick = (id: Long, name: String) -> Unit
@@ -171,37 +171,37 @@ class ListBinder {
     private var listener: OnItemClick? = null
 
     fun setOnItemClick(l: OnItemClick) {
-        listener = l                     // 非 inline 场景，保存回调对象是合理的
+        listener = l                     // in non-inline code, storing the callback object is reasonable
     }
 
     fun bind(id: Long, name: String) {
-        listener?.invoke(id, name)       // 可空函数类型必须用 invoke 或 ?.invoke
+        listener?.invoke(id, name)       // nullable function types must be called with invoke or ?.invoke
     }
 }
 
 fun reference(): List<String> =
-    listOf("a", "b").map(String::uppercase)   // 方法引用比 { it.uppercase() } 更直接
+    listOf("a", "b").map(String::uppercase)   // a method reference is more direct than { it.uppercase() }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| `(Int) -> String?` 表示「可空的函数」 | 它表示返回 `String?`；可空函数必须写 `((Int) -> String)?` |
-| 嵌套 lambda 里 `it` 指的是外层 | 永远指最内层 lambda 的单参数，嵌套时必须显式命名 |
-| 高阶函数都没有额外开销 | 非 inline 且捕获变量时每次调用都会新建闭包对象 |
-| `return` 在 lambda 里就是退出外层函数 | 只有 inline 函数才允许非局部返回，普通 lambda 里要写标签 `return@xxx` |
-| 函数类型参数可以随便放位置 | 只有最后一个函数类型参数才能尾随，否则调用点被迫写括号 |
-| `suspend` lambda 可以传给普通函数直接执行 | 挂起 lambda 只能在 `suspend` 上下文中调用，普通函数签名接不住 |
+| `(Int) -> String?` means "nullable function" | It means the return type is `String?`; a nullable function must be written `((Int) -> String)?` |
+| `it` in a nested lambda refers to the outer lambda | It always refers to the single parameter of the innermost lambda; name parameters explicitly when nesting |
+| Higher-order functions have no extra overhead | Non-inline functions that capture variables create a new closure object on every call |
+| `return` inside a lambda exits the outer function | Non-local returns are only allowed in inline functions; ordinary lambdas need a label like `return@xxx` |
+| Function type parameters can go in any position | Only the last function type parameter can be trailing; otherwise call sites are forced to write parentheses |
+| A `suspend` lambda can be passed to an ordinary function and executed directly | Suspending lambdas can only be called in a `suspend` context; ordinary function signatures cannot accept them |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能写出四种函数类型（无参、单参、带接收者、可空）的正确语法，并指出括号的必要性。
-- [ ] 能解释 `it` 的适用范围，以及嵌套 lambda 中为什么必须显式命名。
-- [ ] 知道什么情况下传 lambda 会分配对象，以及 `inline` 如何消除这部分开销。
-- [ ] 能说明尾随 lambda 的参数位置约束，并把它应用到自己写的 API 设计上。
+- [ ] Can write the correct syntax for four function types (no parameters, one parameter, with receiver, nullable) and point out where parentheses are necessary.
+- [ ] Can explain the scope of `it` and why nested lambdas require explicit parameter names.
+- [ ] Know when passing a lambda allocates an object, and how `inline` eliminates that overhead.
+- [ ] Can explain the parameter-position constraint for trailing lambdas and apply it to your own API design.
 
-## 延伸阅读
+## Further Reading
 
-- 返回分区索引 [Kotlin 语言基础](/docs/kotlin)
-- 返回首页总览 [知识清单](/)
+- Back to section index [Kotlin Language Basics](/docs/kotlin)
+- Back to home overview [Knowledge Base](/)

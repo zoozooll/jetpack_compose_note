@@ -1,23 +1,23 @@
 ---
-title: "DNS 与自定义 Dns：把域名解析从系统手里接过来"
+title: "DNS & Custom Dns: Taking Domain Resolution Out of the System's Hands"
 sidebar_position: 16
-sidebar_label: "DNS 与自定义 Dns"
-description: "从 Dns 接口签名讲到 HTTPDNS 与 DNS over HTTPS，说明自定义解析如何与 TLS、SNI 正确共存。"
+sidebar_label: "DNS & Custom Dns"
+description: "Starts from the Dns interface signature and moves to HTTPDNS and DNS over HTTPS, explaining how custom resolution coexists correctly with TLS and SNI."
 ---
 
-# DNS 与自定义 Dns
+# DNS & Custom Dns
 
-> 首页条目：**DNS 与自定义 Dns —— Dns 接口、HTTPDNS、DNS over HTTPS 解析**
+> Home entry: **DNS & Custom Dns — the Dns interface, HTTPDNS, and DNS over HTTPS resolution**
 
-## 一、核心结论
+## 1. Core Takeaways
 
-1. `OkHttpClient.Builder.dns(dns)` 替换的是**域名到 IP 的解析这一步**，默认实现是 `Dns.SYSTEM`，内部就是 `InetAddress.getAllByName(hostname)`，即完全交给系统解析器（Android 上还有系统级缓存）。
-2. 自定义 DNS **只改变 IP 来源，不改变请求语义**：`Request` 的 URL、`Host` 头、TLS 的 SNI 与证书域名校验仍然用原始域名，所以 HTTPDNS 不会破坏 HTTPS 校验；反之，如果你手动把 IP 拼进 URL，SNI 与 Cookie 域全部会错。
-3. 解析结果是 `List<InetAddress>`：返回**多个 IP** 可以让 OkHttp 在多条路由间重试；返回**空列表**会直接抛 `UnknownHostException`；返回的地址要自带 TTL 缓存，否则每次 `Call` 都会重新解析。
+1. `OkHttpClient.Builder.dns(dns)` replaces **the step that resolves a domain name to IP addresses**. The default implementation is `Dns.SYSTEM`, which internally is just `InetAddress.getAllByName(hostname)`, i.e. completely delegated to the system resolver (plus system-level caching on Android).
+2. A custom DNS **changes only the source of IPs, not the request semantics**: the `Request` URL, the `Host` header, TLS SNI, and certificate domain verification still use the original domain name, so HTTPDNS does not break HTTPS validation; conversely, if you manually splice an IP into the URL, SNI and cookie domains all go wrong.
+3. The resolution result is a `List<InetAddress>`: returning **multiple IPs** lets OkHttp retry across multiple routes; returning **an empty list** directly throws `UnknownHostException`; the returned addresses should carry their own TTL cache, otherwise every `Call` resolves again.
 
-## 二、原理拆解
+## 2. How It Works
 
-接口只有一个方法：
+The interface has only one method:
 
 ```kotlin
 interface Dns {
@@ -25,78 +25,78 @@ interface Dns {
   fun lookup(hostname: String): List<InetAddress>
 
   companion object {
-    @JvmField val SYSTEM: Dns   // 默认实现，走 InetAddress.getAllByName
+    @JvmField val SYSTEM: Dns   // Default implementation, delegates to InetAddress.getAllByName
   }
 }
 ```
 
-`lookup` 在建立连接时被调用，位置在 `RouteSelector` 里：先把主机名解析成 IP 列表，再逐个组合成 `Route`（IP + 端口 + 代理 + TLS 配置）。因此：
+`lookup` is called when establishing a connection, inside `RouteSelector`: it first resolves the host name into a list of IPs, then combines them one by one into `Route`s (IP + port + proxy + TLS configuration). Therefore:
 
-- **一次 `Call` 内解析结果会被复用**，连接失败换下一个 IP 时不会再触发 `lookup`；只有新建 `Call` 才会再次解析。想要"过期重解析"必须自己实现 TTL 缓存。
-- 解析发生在 OkHttp 的连接线程（异步请求是 Dispatcher 线程池），**不要在里面做同步网络请求之外的阻塞重活**。
+- **Resolution results are reused within a single `Call`**; when a connection fails and the next IP is tried, `lookup` is not triggered again; only a new `Call` resolves again. If you want "re-resolve on expiry", you must implement TTL caching yourself.
+- Resolution happens on OkHttp's connection thread (the Dispatcher thread pool for async requests), so **don't do heavy blocking work in there** beyond the synchronous network request.
 
-`InetAddress` 的构造方式有个容易踩的细节：
+There is a subtle detail in how `InetAddress` is constructed:
 
-| 构造方式 | 是否触发反向解析 | 说明 |
+| Construction method | Triggers reverse lookup? | Notes |
 | --- | --- | --- |
-| `InetAddress.getByName("1.2.3.4")` | 否，但 hostname 会变成 `1.2.3.4` | 简单，但丢失原始域名信息 |
-| `InetAddress.getByAddress(hostname, bytes)` | **否** | 推荐：hostname 保持业务域名，日志可读 |
-| `InetAddress.getByAddress(bytes)` | 可能触发 PTR 查询 | 不建议，可能被运营商 DNS 拖慢 |
+| `InetAddress.getByName("1.2.3.4")` | No, but hostname becomes `1.2.3.4` | Simple, but loses the original domain information |
+| `InetAddress.getByAddress(hostname, bytes)` | **No** | Recommended: hostname stays the business domain, making logs readable |
+| `InetAddress.getByAddress(bytes)` | May trigger a PTR query | Not recommended; can be slowed down by carrier DNS |
 
-四种解析方案对比：
+Comparison of four resolution approaches:
 
-| 方案 | 解析主体 | 抗劫持 | 额外依赖 | 适用场景 |
+| Approach | Resolver | Hijack resistance | Extra dependency | Suitable for |
 | --- | --- | --- | --- | --- |
-| `Dns.SYSTEM` | 系统解析器 | 弱 | 无 | 默认，绝大多数 App 够用 |
-| 自定义 `Dns` + 本地 TTL 缓存 | 系统 + 自己缓存 | 弱 | 无 | 需要控制解析频率与日志 |
-| HTTPDNS | 自建 / 云厂商 HTTP 接口 | **强** | 需接入厂商 SDK 或接口 | 域名被劫持、CDN 调度要求高 |
-| DNS over HTTPS | 加密 DNS 服务 | **强** | `com.squareup.okhttp3:okhttp-dnsoverhttps` | 需要隐私与完整性，海外服务多 |
+| `Dns.SYSTEM` | System resolver | Weak | None | Default; sufficient for the vast majority of apps |
+| Custom `Dns` + local TTL cache | System + your own cache | Weak | None | When you need to control resolution frequency and logging |
+| HTTPDNS | Self-hosted / cloud vendor HTTP API | **Strong** | Requires a vendor SDK or API | Domain hijacking, demanding CDN scheduling |
+| DNS over HTTPS | Encrypted DNS service | **Strong** | `com.squareup.okhttp3:okhttp-dnsoverhttps` | Privacy and integrity needs; common with overseas services |
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 sequenceDiagram
     participant C as Call
     participant RS as RouteSelector
-    participant D as 自定义 Dns
-    participant Cache as TTL 缓存
-    participant API as HTTPDNS 或 DoH 服务
-    participant S as 目标服务器
+    participant D as Custom Dns
+    participant Cache as TTL Cache
+    participant API as HTTPDNS or DoH Service
+    participant S as Target Server
 
-    C->>RS: newCall 请求 api.example.com
+    C->>RS: newCall requests api.example.com
     RS->>D: lookup api.example.com
-    D->>Cache: 查询是否未过期
-    alt 缓存命中
-        Cache-->>D: 返回 IP 列表
-    else 缓存过期
-        D->>API: 发起解析请求
-        API-->>D: IP 列表与 TTL
-        D->>Cache: 写入带过期时间的记录
+    D->>Cache: Check whether the entry is unexpired
+    alt Cache hit
+        Cache-->>D: Return IP list
+    else Cache expired
+        D->>API: Send resolution request
+        API-->>D: IP list and TTL
+        D->>Cache: Write entry with expiry time
     end
     D-->>RS: List of InetAddress
-    RS->>RS: 组合为 Route 并建立连接
-    RS->>S: TLS 握手 SNI 使用原始域名
-    S-->>RS: 证书域名与 api.example.com 匹配
+    RS->>RS: Combine into Route and establish connection
+    RS->>S: TLS handshake uses original domain for SNI
+    S-->>RS: Certificate domain matches api.example.com
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From the Problematic Approach to the Correct Approach
 
-反例：把解析结果拼进 URL 的主机位，看起来"绕过了 DNS"，实际把 TLS、Cookie、Host 头全部弄坏。
+Counter-example: splicing the resolved IP into the URL's host position looks like it "bypasses DNS", but in fact breaks TLS, cookies, and the Host header entirely.
 
 ```kotlin
-// 反例：手动把 IP 拼进 URL
+// Counter-example: manually splicing the IP into the URL
 val ip = httpDns.resolve("api.example.com")          // 1.2.3.4
 val request = Request.Builder()
-    .url("https://$ip/user/profile")                 // 严重问题：SNI 变成 IP
-    .header("Host", "api.example.com")               // 补了 Host 头也救不回证书校验
+    .url("https://$ip/user/profile")                 // Serious problem: SNI becomes the IP
+    .header("Host", "api.example.com")               // Adding the Host header still doesn't save certificate verification
     .build()
-// 结果：SSLPeerUnverifiedException，且服务端 Cookie 域、防盗链、CDN 回源全部错乱
+// Result: SSLPeerUnverifiedException, plus broken cookie domains, hotlink protection, and CDN origin routing
 ```
 
-正例一：自定义 `Dns`，带 TTL 缓存与多 IP 返回，原始域名保持不变。
+Correct example 1: a custom `Dns` with TTL caching and multiple IPs, keeping the original domain unchanged.
 
 ```kotlin
-// 正例一：只替换 IP 来源，域名仍是 api.example.com
+// Correct example 1: replace only the source of IPs; the domain stays api.example.com
 class HttpDns(private val resolver: HttpDnsApi) : Dns {
 
     private data class Entry(val addresses: List<InetAddress>, val expireAt: Long)
@@ -107,11 +107,11 @@ class HttpDns(private val resolver: HttpDnsApi) : Dns {
         val now = System.currentTimeMillis()
         cache[hostname]?.let { if (it.expireAt > now) return it.addresses }
 
-        val result = resolver.resolve(hostname)          // 返回 ip 列表 + ttl 秒
-            ?: throw UnknownHostException("HTTPDNS 无结果: $hostname")
+        val result = resolver.resolve(hostname)          // Returns IP list + TTL in seconds
+            ?: throw UnknownHostException("HTTPDNS returned no result: $hostname")
 
         val addresses = result.ips.map { ip ->
-            // 用原始域名作为 hostname，避免反向解析，日志也可读
+            // Use the original domain as the hostname to avoid reverse lookups and keep logs readable
             InetAddress.getByAddress(hostname, InetAddress.getByName(ip).address)
         }
         if (addresses.isEmpty()) throw UnknownHostException(hostname)
@@ -126,15 +126,15 @@ val client = OkHttpClient.Builder()
     .build()
 ```
 
-正例二：用官方 `okhttp-dnsoverhttps` 走加密 DNS，依赖 `com.squareup.okhttp3:okhttp-dnsoverhttps`。
+Correct example 2: use the official `okhttp-dnsoverhttps` for encrypted DNS; the dependency is `com.squareup.okhttp3:okhttp-dnsoverhttps`.
 
 ```kotlin
-// 正例二：DoH 解析，走 POST application/dns-message 的二进制格式
-val bootstrapClient = OkHttpClient.Builder().build()   // 用于访问 DoH 服务本身的 client
+// Correct example 2: DoH resolution using the binary POST application/dns-message format
+val bootstrapClient = OkHttpClient.Builder().build()   // Client used to reach the DoH service itself
 
 val dohDns = DnsOverHttps.Builder()
     .client(bootstrapClient)
-    .url("https://dns.google/dns-query".toHttpUrl())   // 也支持 Cloudflare 的 1.1.1.1
+    .url("https://dns.google/dns-query".toHttpUrl())   // Cloudflare's 1.1.1.1 is also supported
     .includeIPv6(false)
     .build()
 
@@ -143,24 +143,24 @@ val client = OkHttpClient.Builder()
     .build()
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| 认为自定义 DNS 会影响 Host 头或证书校验 | 不会。URL 域名不变时，`Host`、SNI、证书校验仍用域名，这正是 `Dns` 接口的价值 |
-| 解析结果返回空列表 | OkHttp 直接抛 `UnknownHostException`，业务侧看到的是一次硬失败，解析无结果时必须显式抛或回退 `Dns.SYSTEM` |
-| 用 `InetAddress.getByName(ip)` 后直接返回 | 得到的地址 hostname 是 IP 字符串，日志排查困难；用 `getByAddress(hostname, bytes)` 更清晰 |
-| 不做 TTL 缓存 | 每个新 `Call` 都会重新解析，HTTPDNS 接口会被高频调用并可能触发限流 |
-| 以为 `retryOnConnectionFailure` 会重新解析 DNS | 同一 `Call` 内复用同一批 IP；只有新的 `Call` 才会再次 `lookup` |
-| 在 DoH 场景下用默认 client 访问 DoH 域名 | DoH 服务的域名本身还要解析，形成引导依赖；应使用独立的 bootstrap client 或 IP 直连的 DoH 地址 |
+| Thinking a custom DNS affects the Host header or certificate verification | It does not. As long as the URL domain is unchanged, `Host`, SNI, and certificate verification still use the domain—this is exactly the value of the `Dns` interface |
+| Returning an empty list from resolution | OkHttp immediately throws `UnknownHostException`, which the caller sees as a hard failure; when resolution yields nothing you must throw explicitly or fall back to `Dns.SYSTEM` |
+| Returning `InetAddress.getByName(ip)` directly | The resulting address has an IP string as its hostname, making log troubleshooting hard; `getByAddress(hostname, bytes)` is clearer |
+| Skipping TTL caching | Every new `Call` resolves again, so the HTTPDNS API gets called very frequently and may be rate-limited |
+| Assuming `retryOnConnectionFailure` re-resolves DNS | The same batch of IPs is reused within one `Call`; only a new `Call` triggers `lookup` again |
+| Using the default client to reach the DoH domain | The DoH service's own domain still needs resolution, creating a bootstrapping dependency; use a separate bootstrap client or a DoH URL that connects to an IP directly |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能写出 `Dns.lookup(hostname: String): List<InetAddress>` 的签名，并说明默认值 `Dns.SYSTEM` 的实现。
-- [ ] 能解释为什么自定义 DNS 不会破坏 SNI 与证书域名校验。
-- [ ] 能实现带 TTL 缓存、多 IP 返回、失败抛 `UnknownHostException` 的 `Dns`。
-- [ ] 知道 `okhttp-dnsoverhttps` 的存在，并能用 `DnsOverHttps.Builder` 配置 DoH。
+- [ ] Can write the signature `Dns.lookup(hostname: String): List<InetAddress>` and explain the implementation of the default `Dns.SYSTEM`.
+- [ ] Can explain why a custom DNS does not break SNI or certificate domain verification.
+- [ ] Can implement a `Dns` with TTL caching, multiple IPs, and `UnknownHostException` on failure.
+- [ ] Know that `okhttp-dnsoverhttps` exists and can configure DoH with `DnsOverHttps.Builder`.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

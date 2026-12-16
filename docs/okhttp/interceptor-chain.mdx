@@ -1,39 +1,39 @@
 ---
-title: "拦截器链：责任链模型与应用/网络拦截器的差异"
+title: "Interceptor Chain: The Chain-of-Responsibility Model and Differences Between Application and Network Interceptors"
 sidebar_position: 11
-sidebar_label: "拦截器链"
-description: "从 RealInterceptorChain 的递归调用讲清 OkHttp 拦截器链，以及应用拦截器与网络拦截器的执行位置、调用次数与适用场景。"
+sidebar_label: "Interceptor Chain"
+description: "Explains OkHttp's interceptor chain through the recursive calls of RealInterceptorChain, plus the execution position, invocation count, and use cases of application and network interceptors."
 ---
 
-# 拦截器链
+# Interceptor Chain
 
-> 首页条目：**拦截器链 —— `RealInterceptorChain`、`proceed(request)` 的责任链模型**
+> Home entry: **Interceptor Chain — `RealInterceptorChain`, the chain-of-responsibility model of `proceed(request)`**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. OkHttp 的一次请求不是"一个方法调用"，而是**一串拦截器依次 `proceed()` 的递归调用**：每个拦截器在处理完自己的逻辑后，把请求交给下一个拦截器，拿到响应后再反向处理。
-2. 拦截器分两类：**应用拦截器**（`addInterceptor`）只在链的最外层执行一次；**网络拦截器**（`addNetworkInterceptor`）位于连接之后，**重定向、重试时会被多次执行**。
-3. 真正的网络 I/O 只发生在链条最末端：`CallServerInterceptor` 把请求写进 socket。前面的拦截器都在做"加工请求 / 加工响应"。
+1. An OkHttp request is not "a single method call" but **a recursive sequence of interceptors each calling `proceed()` in turn**: each interceptor finishes its own logic, hands the request to the next interceptor, and then processes the response on the way back.
+2. Interceptors come in two kinds: **application interceptors** (`addInterceptor`) run only once at the outermost layer of the chain; **network interceptors** (`addNetworkInterceptor`) sit after the connection is established and **run multiple times across redirects and retries**.
+3. Real network I/O happens only at the very end of the chain: `CallServerInterceptor` writes the request to the socket. All earlier interceptors are "processing the request / processing the response".
 
-## 二、责任链是怎么串起来的
+## 2. How the Chain of Responsibility Is Wired Together
 
-`RealInterceptorChain` 内部持有一个 `interceptors: List<Interceptor>` 和一个 `index`。核心逻辑只有一句：
+Internally `RealInterceptorChain` holds an `interceptors: List<Interceptor>` and an `index`. The core logic is a single statement:
 
 ```kotlin
-// 简化后的核心实现
+// Simplified core implementation
 fun proceed(request: Request): Response {
     val next = RealInterceptorChain(
         interceptors = interceptors,
-        index = index + 1, // 关键：下标前移，指向下一个拦截器
+        index = index + 1, // Key: advance the index to point at the next interceptor
         request = request,
-        // ... 连接、超时等上下文
+        // ... connection, timeout, and other context
     )
     val interceptor = interceptors[index]
     return interceptor.intercept(next)
 }
 ```
 
-因此每个拦截器拿到的 `chain` 都是"**指向自己下一个位置**"的链对象，调用 `chain.proceed(request)` 就等于"把请求交给下一个"。
+Therefore the `chain` each interceptor receives is a chain object "**pointing at its own next position**", and calling `chain.proceed(request)` is equivalent to "handing the request to the next one".
 
 ```kotlin
 class HeaderInterceptor : Interceptor {
@@ -42,29 +42,29 @@ class HeaderInterceptor : Interceptor {
             .header("X-Client", "android")
             .build()
 
-        val response = chain.proceed(newRequest)   // 向后传递，并在此处等待返回
-        return response.newBuilder()               // 反向处理响应
+        val response = chain.proceed(newRequest)   // Pass it along and wait for the return here
+        return response.newBuilder()               // Process the response on the way back
             .header("X-Trace", "intercepted")
             .build()
     }
 }
 ```
 
-`chain.proceed()` 之后的代码，就是"响应回流"的时机——这也是做耗时统计最自然的位置。
+The code after `chain.proceed()` is the moment "the response flows back" — which is also the most natural place to measure elapsed time.
 
-## 三、一条请求在链上的完整流转
+## 3. A Request's Full Journey Through the Chain
 
 ```mermaid
 sequenceDiagram
-    participant App as 应用代码
-    participant AC as 应用拦截器
+    participant App as Application code
+    participant AC as Application interceptor
     participant RF as RetryAndFollowUp
     participant BR as Bridge
     participant CA as Cache
     participant CN as Connect
-    participant NC as 网络拦截器
+    participant NC as Network interceptor
     participant SR as CallServer
-    participant S as 服务器
+    participant S as Server
 
     App->>AC: newCall(request)
     AC->>RF: proceed()
@@ -73,8 +73,8 @@ sequenceDiagram
     CA->>CN: proceed()
     CN->>NC: proceed()
     NC->>SR: proceed()
-    SR->>S: 写入 HTTP 报文
-    S-->>SR: 响应报文
+    SR->>S: write HTTP message
+    S-->>SR: response message
     SR-->>NC: Response
     NC-->>CN: Response
     CN-->>CA: Response
@@ -84,28 +84,28 @@ sequenceDiagram
     AC-->>App: Response
 ```
 
-注意 `RetryAndFollowUpInterceptor` 与 `CacheInterceptor` 的位置：
+Note where `RetryAndFollowUpInterceptor` and `CacheInterceptor` sit:
 
-- 它们在**应用拦截器之内、网络拦截器之外**，所以重定向和重试发生时，网络拦截器会被重复调用，而应用拦截器只调用一次。
-- 缓存命中时链条会在 `Cache` 处提前结束，**根本不会走到网络拦截器**。
+- They are **inside the application interceptors and outside the network interceptors**, so when redirects and retries happen, network interceptors are invoked repeatedly while application interceptors run only once.
+- On a cache hit the chain ends early at `Cache` and **never reaches the network interceptors**.
 
-## 四、应用拦截器 vs 网络拦截器
+## 4. Application Interceptor vs Network Interceptor
 
-| 维度 | 应用拦截器 `addInterceptor` | 网络拦截器 `addNetworkInterceptor` |
+| Dimension | Application interceptor `addInterceptor` | Network interceptor `addNetworkInterceptor` |
 | --- | --- | --- |
-| 执行位置 | 链的最外层 | 连接建立之后、写报文之前 |
-| 调用次数 | 每次 `Call` 一次 | 重定向、重试、失败重连时**多次** |
-| 能否看到重定向的中间请求 | 不能，只看到最终请求 | 能，每次跳转都会经过 |
-| 缓存命中时是否执行 | 会 | **不会** |
-| 能否拿到真实连接信息 | 不完整 | 可拿到 `connection`、协议、TLS 信息 |
-| 适合做什么 | 统一 Header、鉴权、加解密、Mock、全局日志 | 流量统计、网络质量监控、抓包分析 |
-| 修改 body 的风险 | 低 | 高（可能被多次读取，需 `peekBody`） |
+| Execution position | Outermost layer of the chain | After the connection is established, before writing the message |
+| Invocation count | Once per `Call` | **Multiple times** on redirects, retries, and reconnects |
+| Can it see intermediate redirect requests | No, only the final request | Yes, every hop passes through |
+| Does it run on a cache hit | Yes | **No** |
+| Can it access real connection info | Incomplete | Can obtain `connection`, protocol, and TLS info |
+| Good for | Unified headers, auth, encryption/decryption, Mock, global logging | Traffic stats, network quality monitoring, packet capture analysis |
+| Risk of modifying the body | Low | High (it may be read multiple times; use `peekBody`) |
 
-**选型口诀**：业务逻辑（鉴权、签名、重试策略）放应用拦截器；观测与诊断（流量、耗时、协议）放网络拦截器。
+**Rule of thumb**: put business logic (auth, signing, retry policy) in application interceptors; put observability and diagnostics (traffic, timing, protocol) in network interceptors.
 
-## 五、代码：两个典型拦截器
+## 5. Code: Two Typical Interceptors
 
-### 应用拦截器：统一鉴权与 401 兜底
+### Application Interceptor: Unified Auth and 401 Fallback
 
 ```kotlin
 class AuthInterceptor(private val tokenProvider: TokenProvider) : Interceptor {
@@ -116,9 +116,9 @@ class AuthInterceptor(private val tokenProvider: TokenProvider) : Interceptor {
 
         val response = chain.proceed(request)
 
-        // 401 说明 token 失效：刷新后重建请求，最多重试一次
+        // 401 means the token expired: refresh it, rebuild the request, and retry at most once
         if (response.code == 401 && !request.url.encodedPath.contains("refresh")) {
-            response.close()   // 必须关闭旧响应，否则连接泄漏
+            response.close()   // Must close the old response, otherwise the connection leaks
             val newToken = tokenProvider.refreshBlocking()
             val retried = request.newBuilder()
                 .header("Authorization", "Bearer $newToken")
@@ -130,7 +130,7 @@ class AuthInterceptor(private val tokenProvider: TokenProvider) : Interceptor {
 }
 ```
 
-### 网络拦截器：统计真实流量与耗时
+### Network Interceptor: Measure Real Traffic and Latency
 
 ```kotlin
 class TrafficInterceptor(private val onStats: (Stats) -> Unit) : Interceptor {
@@ -154,30 +154,30 @@ class TrafficInterceptor(private val onStats: (Stats) -> Unit) : Interceptor {
     }
 }
 
-// 注册：应用拦截器在前，网络拦截器在后方
+// Registration: application interceptors first, network interceptors after
 val client = OkHttpClient.Builder()
     .addInterceptor(AuthInterceptor(tokenProvider))
     .addNetworkInterceptor(TrafficInterceptor(::recordStats))
     .build()
 ```
 
-## 六、常见坑
+## 6. Common Pitfalls
 
-1. **不关闭响应体**：拦截器里读取或替换了 `ResponseBody` 却没有 `close()`，连接不会归还连接池，最终表现为"请求越来越慢、偶发超时"。用 `use { }` 或 `response.peekBody(maxBytes)` 更安全。
-2. **在网络拦截器里做业务重试**：网络拦截器位于重定向之内，重试会与 `RetryAndFollowUpInterceptor` 叠加，容易放大概数级流量并触发服务端限流。
-3. **在拦截器里执行阻塞操作**：拦截器运行在调用线程（异步请求是 Dispatcher 线程池），做数据库或磁盘写入会拖慢整条链。
-4. **日志拦截器顺序颠倒**：`HttpLoggingInterceptor` 放最外层时看不到重定向的中间过程，需要用 `addNetworkInterceptor` 才能观测每次跳转。
-5. **修改 encrypted 请求**：HTTPS 场景下，网络拦截器看到的仍是明文 Request；想要真正操作 TLS 层需要用 `SSLSocketFactory` 或 `EventListener`。
+1. **Not closing the response body**: an interceptor that reads or replaces a `ResponseBody` without `close()` prevents the connection from returning to the pool, which shows up as "requests getting slower and occasional timeouts". Using `use { }` or `response.peekBody(maxBytes)` is safer.
+2. **Doing business retries in a network interceptor**: network interceptors sit inside redirects, so retries stack with `RetryAndFollowUpInterceptor`, easily multiplying traffic exponentially and triggering server rate limits.
+3. **Running blocking operations inside an interceptor**: interceptors run on the calling thread (for async requests, the Dispatcher thread pool); database or disk writes slow down the entire chain.
+4. **Reversed logging interceptor order**: when `HttpLoggingInterceptor` is placed at the outermost layer it cannot see intermediate redirect hops; use `addNetworkInterceptor` to observe every hop.
+5. **Modifying encrypted requests**: in HTTPS scenarios, network interceptors still see a plaintext Request; to truly operate at the TLS layer you need `SSLSocketFactory` or `EventListener`.
 
-## 七、自测清单
+## 7. Self-Check List
 
-- [ ] 能写出 `RealInterceptorChain.proceed()` 的递归本质，说明 `index` 的作用。
-- [ ] 能说清重定向时应用拦截器与网络拦截器各执行几次，以及为什么。
-- [ ] 知道缓存命中时为什么不会执行网络拦截器。
-- [ ] 能在拦截器里正确统计耗时并保证 `ResponseBody` 被关闭。
+- [ ] Can describe the recursive nature of `RealInterceptorChain.proceed()` and explain the role of `index`.
+- [ ] Can explain how many times application and network interceptors each run during a redirect, and why.
+- [ ] Knows why network interceptors do not run on a cache hit.
+- [ ] Can correctly measure elapsed time in an interceptor and ensure the `ResponseBody` is closed.
 
-## 延伸阅读
+## Further Reading
 
-- 相邻条目（待补充详情页）：拦截器分类、自定义拦截器、`EventListener` 监控、响应体必须关闭
-- 返回分区索引 [OkHttp 网络层](/docs/okhttp)
-- 返回首页总览 [知识清单](/)
+- Adjacent entries (detail pages to be added): Interceptor Types, Custom Interceptors, `EventListener` Monitoring, Always Close Response Bodies
+- Back to section index [OkHttp Network Layer](/docs/okhttp)
+- Back to home overview [Knowledge Base](/)

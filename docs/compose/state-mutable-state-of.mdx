@@ -1,147 +1,147 @@
 ---
-title: "State 与 mutableStateOf：读取即订阅，写入即失效"
+title: "State & mutableStateOf: Read to Subscribe, Write to Invalidate"
 sidebar_position: 4
-sidebar_label: "State 与 mutableStateOf"
-description: "Compose 的可观察状态由 mutableStateOf 创建，靠快照系统实现\"读取即订阅、写入即失效\"，by 委托只是语法糖。"
+sidebar_label: "State & mutableStateOf"
+description: "Compose's observable state is created by mutableStateOf and relies on the snapshot system to achieve \"read to subscribe, write to invalidate\"; the by delegate is just syntactic sugar."
 ---
 
-# State 与 mutableStateOf
+# State & mutableStateOf
 
-> 首页条目：**State 与 mutableStateOf —— `mutableStateOf` + `by` 委托，读取即订阅**
+> Homepage entry: **State & mutableStateOf — `mutableStateOf` + `by` delegation, read to subscribe**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. `mutableStateOf(value)` 返回一个 `MutableState<T>`，它实现了 `State<T>` 与 `MutableState<T>` 两个接口：**读 `.value` 时向当前快照注册读取，写 `.value` 时让读过它的代码块失效**。这套机制叫"读取即订阅"，不需要手动 `notifyDataSetChanged`。
-2. `var x by remember { mutableStateOf(0) }` 只是语法糖：`by` 把 `getValue` / `setValue` 扩展函数挂上去，等价于 `x.value`。必须导入 `androidx.compose.runtime.getValue` 与 `setValue`，否则委托无法解析。
-3. `mutableStateOf` 的第二个参数是 `SnapshotMutationPolicy`，决定"新值是否算变化"。默认的 `structuralEqualityPolicy` 用 `==` 比较，所以 `data class` 的 `copy` 只要内容相同就不会触发重组；需要"引用变了才算变"时换成 `referentialEqualityPolicy`。
+1. `mutableStateOf(value)` returns a `MutableState<T>` that implements both `State<T>` and `MutableState<T>`: **reading `.value` registers a read with the current snapshot, and writing `.value` invalidates the code blocks that read it**. This mechanism is called "read to subscribe" and requires no manual `notifyDataSetChanged`.
+2. `var x by remember { mutableStateOf(0) }` is just syntactic sugar: `by` hooks up the `getValue` / `setValue` extension functions, which is equivalent to `x.value`. You must import `androidx.compose.runtime.getValue` and `setValue`, otherwise the delegate cannot be resolved.
+3. The second parameter of `mutableStateOf` is a `SnapshotMutationPolicy`, which decides whether a new value counts as a change. The default `structuralEqualityPolicy` compares with `==`, so a `copy` of a `data class` will not trigger recomposition as long as the content is the same; when you need "changed only if the reference changed", switch to `referentialEqualityPolicy`.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 写入到重组的完整链路
+### 2.1 The Full Path from Write to Recomposition
 
-`MutableState` 的实现类是 `SnapshotMutableStateImpl`。它内部持有一个 `StateRecord`，`value` 的 getter 会调用 `readable(this)` 把当前快照与这个 state 关联起来，setter 会调用 `writable(this)` 并与上一次记录做策略比较：
+The implementation class of `MutableState` is `SnapshotMutableStateImpl`. It internally holds a `StateRecord`; the `value` getter calls `readable(this)` to associate the current snapshot with this state, and the setter calls `writable(this)` and compares against the previous record using the policy:
 
 ```text
-读：composer 所在的 Snapshot 记录 state -> 当前 record
-写：新建 record，policy.equivalent(old, new) 为 false 时通知所有 Snapshot 的写观察者
-通知：被标记失效的 scope 交给 Recomposer 排队重组
+Read: the Snapshot containing the composer records state -> current record
+Write: creates a new record; when policy.equivalent(old, new) is false, notifies all write observers of the Snapshot
+Notify: scopes marked invalid are queued by Recomposer for recomposition
 ```
 
-因此有三条推论：**在组合里读、在组合外写，是最自然的模式**；**在组合外读、在组合内写（例如在 `onClick` 里读）不会让该 composable 失效**——这也是性能优化的常用手段；**比较策略决定重组次数**。
+This leads to three corollaries: **read in composition and write outside composition is the most natural pattern**; **reading outside composition and writing inside composition (for example, reading in `onClick`) will not invalidate that composable** — which is also a common performance optimization; **the comparison policy determines the number of recompositions**.
 
-### 2.2 三种比较策略
+### 2.2 The Three Comparison Policies
 
-| 策略 | 判定"变了"的依据 | 适用场景 | 代价 |
+| Policy | Basis for "changed" | Use case | Cost |
 | --- | --- | --- | --- |
-| `structuralEqualityPolicy`（默认） | `old == new` 为 false | 绝大多数 `data class`、基本类型 | 每次写入都做一次 `equals` |
-| `referentialEqualityPolicy` | `old === new` 为 false | 每次都要重新计算的对象，或 `List` 包装后只想按引用比较 | 极少误判，但可能"内容相同也重组" |
-| `neverEqualPolicy` | 永远认为变了 | 需要强制刷新，例如手动触发重绘 | 每次写入必然重组，慎用 |
+| `structuralEqualityPolicy` (default) | `old == new` is false | The vast majority of `data class` types and primitives | An `equals` call on every write |
+| `referentialEqualityPolicy` | `old === new` is false | Objects recomputed every time, or a wrapped `List` that should only be compared by reference | Very few false positives, but may "recompose even when content is the same" |
+| `neverEqualPolicy` | Always considered changed | Forced refresh, e.g. manually triggering a redraw | Recomposition on every write; use with caution |
 
-### 2.3 State 家族
+### 2.3 The State Family
 
-| 类型 | 创建方式 | 元素是否可观察 | 说明 |
+| Type | Creation | Are elements observable | Notes |
 | --- | --- | --- | --- |
-| `MutableState<T>` | `mutableStateOf` | 整体替换可观察 | 单个值，最常用 |
-| `SnapshotStateList<T>` | `mutableStateListOf` | 增删改都可观察 | 直接 `add` / `removeAt` 会触发重组 |
-| `SnapshotStateMap<K, V>` | `mutableStateMapOf` | `put` / `remove` 可观察 | 适合稀疏数据 |
-| `State<T>`（只读） | 通过参数或 `produceState` | 只读 | 用来做"只能消费不能修改"的契约 |
+| `MutableState<T>` | `mutableStateOf` | Whole replacement is observable | A single value, most common |
+| `SnapshotStateList<T>` | `mutableStateListOf` | Adds, removals and updates are all observable | Calling `add` / `removeAt` directly triggers recomposition |
+| `SnapshotStateMap<K, V>` | `mutableStateMapOf` | `put` / `remove` are observable | Good for sparse data |
+| `State<T>` (read-only) | Via parameters or `produceState` | Read-only | A contract for "consume only, cannot modify" |
 
-普通 `List` 与 `mutableListOf` **不是**可观察集合，改元素内容不会触发重组，这是最常见的坑之一。
+A plain `List` or `mutableListOf` is **not** an observable collection; changing its contents will not trigger recomposition, which is one of the most common pitfalls.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["Composable 执行 Text 时读取 state.value"] --> B["当前 Record 被登记到快照的读取集合"]
-    B --> C["后续回调中执行 state.value = new"]
-    C --> D{"policy.equivalent 认为值变了吗"}
-    D -- "没变" --> E["不通知，不产生任何重组"]
-    D -- "变了" --> F["写入新 Record 并通知失效"]
-    F --> G["Recomposer 收到失效信号，标记对应重组范围"]
-    G --> H["在下一帧执行该范围内的 composable"]
+    A["Composable reads state.value when executing Text"] --> B["Current Record is registered in the snapshot's read set"]
+    B --> C["A later callback executes state.value = new"]
+    C --> D{"Does policy.equivalent consider the value changed"}
+    D -- "No" --> E["No notification, no recomposition"]
+    D -- "Yes" --> F["Write a new Record and notify invalidation"]
+    F --> G["Recomposer receives the invalidation signal and marks the matching recomposition scope"]
+    G --> H["Execute the composables in that scope on the next frame"]
     H --> A
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-下面这段演示三种典型错误：用局部变量冒充状态、用可变集合改内容、忘记 `remember`。
+The following example demonstrates three typical mistakes: using a local variable as state, mutating a mutable collection, and forgetting `remember`.
 
 ```kotlin
-// 反例 1：普通局部变量不是 State，写入不会通知任何人
+// Anti-pattern 1: a plain local variable is not State; writes notify nobody
 @Composable
 fun BadCounter() {
-    var count = 0                       // 每次重组都被重置为 0
-    Button(onClick = { count++ }) {     // 改了局部变量，但没有观察者
-        Text("点击 $count 次")           // 永远不会变
+    var count = 0                       // reset to 0 on every recomposition
+    Button(onClick = { count++ }) {     // mutates the local variable, but nobody observes it
+        Text("Clicked $count times")    // never updates
     }
 }
 
-// 反例 2：普通可变集合不是快照集合，增删元素不触发重组
+// Anti-pattern 2: a plain mutable collection is not a snapshot collection; adding or removing elements does not trigger recomposition
 @Composable
 fun BadList() {
-    val items = remember { mutableListOf<String>() }   // 类型是 MutableList，不是 SnapshotStateList
+    val items = remember { mutableListOf<String>() }   // type is MutableList, not SnapshotStateList
     Column {
-        Button(onClick = { items.add("新笔记") }) { Text("添加") }
-        Text("共 ${items.size} 条")   // 数字不会刷新
+        Button(onClick = { items.add("new note") }) { Text("Add") }
+        Text("${items.size} items in total")   // the number never refreshes
     }
 }
 
-// 反例 3：忘记 remember，MutableState 每次重组都被重建
+// Anti-pattern 3: forgetting remember recreates MutableState on every recomposition
 @Composable
 fun BadInput() {
-    val text = mutableStateOf("")        // 每次重组都是新实例，输入框永远是空
+    val text = mutableStateOf("")        // a new instance every recomposition, so the field stays empty
     BasicTextField(value = text.value, onValueChange = { text.value = it })
 }
 ```
 
-正例一是标准写法：`remember` 保住实例，`by` 委托消除 `.value` 噪音。
+The first good example is the standard pattern: `remember` keeps the instance alive, and `by` delegation removes the `.value` noise.
 
 ```kotlin
-// 正例 1：remember + mutableStateOf + 属性委托
+// Good example 1: remember + mutableStateOf + property delegation
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 
 @Composable
 fun GoodCounter() {
-    // remember 让同一个 MutableState 实例跨重组存活
+    // remember keeps the same MutableState instance alive across recompositions
     var count by remember { mutableStateOf(0) }
 
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        // 这里读取 count → 这个 Text 订阅了它
-        Text(text = "点击 $count 次", style = MaterialTheme.typography.titleLarge)
-        Button(onClick = { count++ }) {   // lambda 在点击时才读写，Button 本身不订阅
-            Text("加一")
+        // Reading count here -> this Text subscribes to it
+        Text(text = "Clicked $count times", style = MaterialTheme.typography.titleLarge)
+        Button(onClick = { count++ }) {   // the lambda reads and writes only on click; Button itself does not subscribe
+            Text("Add one")
         }
     }
 }
 ```
 
-正例二演示"读取位置决定重组范围"，把读取下推到最小单元，并说明集合该怎么选。
+The second good example demonstrates "the read location determines the recomposition scope": push the read down to the smallest unit and explain how to choose collections.
 
 ```kotlin
-// 正例 2：集合用 SnapshotStateList，读取点下推
+// Good example 2: use SnapshotStateList for collections and push read points down
 @Composable
 fun GoodList() {
-    // mutableStateListOf 返回 SnapshotStateList，增删改都可观察
+    // mutableStateListOf returns a SnapshotStateList; adds, removals and updates are all observable
     val items = remember { mutableStateListOf<String>() }
 
     Column {
-        Button(onClick = { items.add("笔记 " + (items.size + 1)) }) { Text("添加") }
-        // 只有这个 Text 读取 size，所以只有它随增删重组
-        Text(text = "共 ${items.size} 条")
+        Button(onClick = { items.add("Note " + (items.size + 1)) }) { Text("Add") }
+        // Only this Text reads size, so only it recomposes when items are added or removed
+        Text(text = "${items.size} items in total")
         items.forEach { item ->
-            // 循环变量作为 key 之外的场景，此处仅演示读取
+            // Beyond using the loop variable as a key, this only demonstrates reading
             Text(text = item)
         }
     }
 }
 
-// 示例 B：不可变数据用 copy 赋新对象，默认结构相等策略可过滤无效重组
+// Example B: for immutable data, assign a new object via copy; the default structural equality policy filters out no-op recompositions
 data class UiState(val keyword: String, val page: Int)
 
 @Composable
 fun SearchBar(state: UiState, onStateChange: (UiState) -> Unit) {
-    // copy 生成新对象；若内容与旧值相等，structuralEqualityPolicy 判定未变化，不会重组
+    // copy creates a new object; if the content equals the old value, structuralEqualityPolicy treats it as unchanged and skips recomposition
     BasicTextField(
         value = state.keyword,
         onValueChange = { onStateChange(state.copy(keyword = it)) },
@@ -149,24 +149,24 @@ fun SearchBar(state: UiState, onStateChange: (UiState) -> Unit) {
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Fact |
 | --- | --- |
-| "写了 `mutableStateOf` 就一定会自动刷新界面" | 必须配合 `remember` 保住实例，并且必须真的在组合中读取 `.value`；只写不读不会有人重组 |
-| "`by` 委托是另一种存储机制" | 它只是 `getValue` / `setValue` 扩展函数，没有导入这两个扩展就会编译报错 |
-| "在 `onClick` 里读状态会让按钮重组" | 读取发生在事件回调时，不在组合作用域内，不会订阅，反而更省 |
-| "`mutableListOf` 加了 `remember` 就能驱动 UI" | 普通 `MutableList` 没有快照记录，必须换 `mutableStateListOf` 或整体替换新列表 |
-| "改 `data class` 的字段会触发重组" | `val` 属性无法修改；可变属性改了不会产生新对象，默认结构相等策略压根看不到这次变化，必须 `copy` |
-| "重组的开销来自写入次数" | 开销来自失效范围的大小；优化点是缩小读取点，而不是压缩写入 |
+| "Once `mutableStateOf` is used, the UI will definitely refresh automatically" | You must pair it with `remember` to keep the instance alive, and you must actually read `.value` in composition; writing without reading causes no recomposition |
+| "`by` delegation is another storage mechanism" | It is just the `getValue` / `setValue` extension functions; without importing those two extensions it fails to compile |
+| "Reading state inside `onClick` will recompose the button" | The read happens during the event callback, not inside a composition scope, so it does not subscribe and is actually cheaper |
+| "Adding `remember` to `mutableListOf` makes it drive the UI" | A plain `MutableList` has no snapshot records; switch to `mutableStateListOf` or replace the whole list |
+| "Changing a field of a `data class` triggers recomposition" | `val` properties cannot be modified; mutating a mutable property does not produce a new object, so the default structural equality policy never sees the change; you must use `copy` |
+| "Recomposition cost comes from the number of writes" | The cost comes from the size of the invalidated scope; the optimization point is narrowing read points, not reducing writes |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能解释"读取即订阅"依赖快照系统的读取观察者，并说出写入后由谁负责排队重组。
-- [ ] 知道 `by` 委托需要导入哪两个扩展函数，能写出等价的 `.value` 形式。
-- [ ] 能针对 `data class` 场景选对 `SnapshotMutationPolicy`，并说明默认策略为什么会"吞掉"内容相同的写入。
-- [ ] 能一眼看出代码里"读在父级"导致重组范围过大的问题，并把读取点下推。
+- [ ] Can explain that "read to subscribe" relies on the snapshot system's read observers, and say who is responsible for queuing recomposition after a write.
+- [ ] Knows which two extension functions `by` delegation requires, and can write the equivalent `.value` form.
+- [ ] Can pick the right `SnapshotMutationPolicy` for a `data class` scenario, and explain why the default policy "swallows" writes with identical content.
+- [ ] Can spot at a glance when "reading at the parent level" makes the recomposition scope too large, and push the read point down.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

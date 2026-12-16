@@ -1,96 +1,96 @@
 ---
-title: "SSE 流式响应：EventSource 解析 text/event-stream 与断线重连"
+title: "SSE Streaming: EventSource, text/event-stream Parsing, and Reconnection"
 sidebar_position: 27
-sidebar_label: "SSE 流式响应"
-description: "用 okhttp-sse 的 EventSources、EventSourceListener 接收服务端推送，并处理读超时、Last-Event-ID 与手动重连。"
+sidebar_label: "SSE Streaming"
+description: "Receive server pushes with okhttp-sse's EventSources and EventSourceListener, and handle read timeouts, Last-Event-ID, and manual reconnection."
 ---
 
-# SSE 流式响应
+# SSE Streaming
 
-> 首页条目：**SSE 流式响应 —— okhttp-sse EventSource、服务端推送与断线恢复**
+> Home entry: **SSE Streaming — okhttp-sse EventSource, server push, and recovery after disconnects**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. SSE 是"一条不结束的 HTTP 响应"，OkHttp 用独立模块 `com.squareup.okhttp3:okhttp-sse` 实现：`EventSources.createFactory(client).newEventSource(request, listener)` 会把 `Content-Type: text/event-stream` 的报文体按 `data:` / `id:` / `event:` / `retry:` 字段解析后回调。
-2. `EventSourceListener` 只有四个回调：`onOpen`、`onEvent`、`onClosed`、`onFailure`。触发 `onFailure` 之后该 `EventSource` 已不可用，**OkHttp 不会自动重连**，重连逻辑（含 `Last-Event-ID`）必须自己写。
-3. 长连接场景必须放宽 `readTimeout`（设为 `0` 表示无限，或设为 2~3 倍心跳间隔），否则服务端静默超过默认 `10s` 就会抛 `SocketTimeoutException`，现象是"每隔十几秒断一次"。
+1. SSE is "an HTTP response that never ends". OkHttp implements it in a separate module `com.squareup.okhttp3:okhttp-sse`: `EventSources.createFactory(client).newEventSource(request, listener)` parses a `Content-Type: text/event-stream` response body by `data:` / `id:` / `event:` / `retry:` fields and delivers callbacks.
+2. `EventSourceListener` has only four callbacks: `onOpen`, `onEvent`, `onClosed`, `onFailure`. After `onFailure` fires, that `EventSource` is unusable; **OkHttp does not reconnect automatically**, so reconnection logic (including `Last-Event-ID`) must be written by you.
+3. Long-lived connections must relax `readTimeout` (set to `0` for unlimited, or 2-3 times the heartbeat interval); otherwise, if the server stays silent longer than the default `10s`, OkHttp throws `SocketTimeoutException`, which looks like "disconnecting every dozen seconds or so".
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 EventSource 只是对 Response body 的逐行状态机
+### 2.1 EventSource is just a line-by-line state machine over the Response body
 
-`RealEventSource.onResponse` 拿到成功的 `Response` 后并没有读完整包体，而是把 `response.body.source()` 交给 `ServerSentEventReader`，由它在 `BufferedSource.readUtf8LineStrict()` 上循环：
+After receiving a successful `Response`, `RealEventSource.onResponse` does not read the full body; instead it hands `response.body.source()` to `ServerSentEventReader`, which loops on `BufferedSource.readUtf8LineStrict()`:
 
-- 普通行按 `字段名: 值` 拆分，累积到当前的 `data` / `type` / `id` 缓冲；
-- 遇到空行意味着"一个事件结束"，此时才回调 `onEvent(eventSource, id, type, data)`；
-- 以 `:` 开头的行是注释（通常是心跳 `: keep-alive`），只刷新读超时，不会产生事件。
+- Normal lines are split as `field name: value` and accumulated into the current `data` / `type` / `id` buffers;
+- An empty line means "one event has ended", and only then is `onEvent(eventSource, id, type, data)` called back;
+- Lines starting with `:` are comments (usually the heartbeat `: keep-alive`); they only refresh the read timeout and produce no event.
 
-所以 SSE 的"实时"本质是：数据一到就回调一次，而不是等连接结束。
+So the "real-time" nature of SSE is: call back once whenever data arrives, instead of waiting for the connection to end.
 
-### 2.2 协议字段与回调参数的对应关系
+### 2.2 Protocol Fields and Callback Parameters
 
-| 协议行 | 含义 | OkHttp 中的落点 |
+| Protocol line | Meaning | Where it lands in OkHttp |
 | --- | --- | --- |
-| `data: 内容` | 事件负载，多行会以 `\n` 拼接 | `onEvent` 的 `data: String` 参数 |
-| `id: 42` | 事件序号，重连时由客户端回传 | `onEvent` 的 `id: String?` 参数 |
-| `event: update` | 事件类型，缺省为 `message` | `onEvent` 的 `type: String?` 参数 |
-| `retry: 3000` | 建议重连间隔毫秒 | **OkHttp 不解析也不自动重连**，需自行读取 |
-| 空行 | 分隔一次事件 | 触发一次 `onEvent` |
-| `: keep-alive` | 注释行，心跳 | 被忽略，但会刷新 `readTimeout` |
+| `data: content` | Event payload; multiple lines are joined with `\n` | The `data: String` parameter of `onEvent` |
+| `id: 42` | Event sequence number, sent back by the client on reconnect | The `id: String?` parameter of `onEvent` |
+| `event: update` | Event type; defaults to `message` | The `type: String?` parameter of `onEvent` |
+| `retry: 3000` | Suggested reconnect interval in milliseconds | **OkHttp neither parses it nor reconnects automatically**; read it yourself |
+| Empty line | Separates one event | Triggers one `onEvent` |
+| `: keep-alive` | Comment line, heartbeat | Ignored, but refreshes `readTimeout` |
 
-### 2.3 为什么它必须用长连接的超时配置
+### 2.3 Why It Must Use Long-Connection Timeout Settings
 
-`readTimeout(10, TimeUnit.SECONDS)` 的语义是"两次读取之间最长等待 10 秒"。SSE 在两次事件之间可能沉默几十秒，于是被 OkHttp 判为读超时并抛出 `SocketTimeoutException`，接着走 `onFailure`。同理 `callTimeout` 必须保持默认的 `0`（不限总时长），否则整条流会在总时长到达后被强杀。
+The semantics of `readTimeout(10, TimeUnit.SECONDS)` are "wait at most 10 seconds between two reads". SSE may stay silent for dozens of seconds between events, so OkHttp treats it as a read timeout, throws `SocketTimeoutException`, and then invokes `onFailure`. Similarly, `callTimeout` must stay at the default `0` (no total duration limit), otherwise the whole stream is killed once the total duration is reached.
 
-### 2.4 断线恢复靠的是应用层语义而不是库
+### 2.4 Disconnect Recovery Relies on Application-Layer Semantics, Not the Library
 
-服务端每次推事件都会带自增 `id`。客户端重连时应把最后一次收到的 `id` 放进请求头 `Last-Event-ID`，服务端据此补发遗漏事件。这条链路库不提供，需要自己在 `onEvent` 里记 `lastEventId`、在 `onFailure` / `onClosed` 里按退避策略重建 `EventSource`。OkHttp 5 的 `okhttp-sse` 包结构保持不变，仍是 `okhttp3.sse.*`，因此上面的写法可直接沿用。
+The server attaches an incrementing `id` to every pushed event. On reconnect, the client should send the last received `id` in the `Last-Event-ID` request header, and the server replays missed events accordingly. The library does not provide this wiring; you need to record `lastEventId` in `onEvent` and rebuild the `EventSource` with a backoff strategy in `onFailure` / `onClosed`. The package structure of `okhttp-sse` in OkHttp 5 is unchanged and is still `okhttp3.sse.*`, so the code above can be used as-is.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["构造 GET Request 设置 Accept text/event-stream"] --> B["EventSources.createFactory 创建 Factory"]
-    B --> C["newEventSource 发起长连接"]
-    C --> D{"响应码 200 且 Content-Type 正确"}
-    D -- "否" --> E["onFailure 回调 携带 response"]
-    D -- "是" --> F["onOpen 回调 拿到 response"]
-    F --> G["ServerSentEventReader 逐行读取 body"]
-    G --> H{"读到空行"}
-    H -- "否" --> I["累积 data id event 字段"]
+    A["Build GET Request with Accept text/event-stream"] --> B["EventSources.createFactory creates Factory"]
+    B --> C["newEventSource opens long-lived connection"]
+    C --> D{"Response code 200 and Content-Type correct"}
+    D -- "No" --> E["onFailure callback with response"]
+    D -- "Yes" --> F["onOpen callback receives response"]
+    F --> G["ServerSentEventReader reads body line by line"]
+    G --> H{"Empty line read"}
+    H -- "No" --> I["Accumulate data id event fields"]
     I --> G
-    H -- "是" --> J["onEvent 回调 id type data"]
-    J --> K["记录 lastEventId"]
+    H -- "Yes" --> J["onEvent callback with id type data"]
+    J --> K["Record lastEventId"]
     K --> G
-    G -- "流结束" --> L["onClosed 回调"]
-    G -- "IOException 或超时" --> M["onFailure 回调"]
-    M --> N{"是否仍在页面存活期"}
-    N -- "是" --> O["带 Last-Event-ID 退避重连"]
+    G -- "Stream ended" --> L["onClosed callback"]
+    G -- "IOException or timeout" --> M["onFailure callback"]
+    M --> N{"Still within page lifetime"}
+    N -- "Yes" --> O["Reconnect with Last-Event-ID and backoff"]
     O --> B
-    N -- "否" --> P["停止 不再重连"]
+    N -- "No" --> P["Stop, no more reconnects"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From the Problematic Version to the Correct Version
 
-下面这段是常见错误：用普通 `Call` 把流一次性读完，导致首包要等连接结束才处理，实时性完全丢失，且 `readTimeout` 会直接把长连接掐断。
+The code below is a common mistake: reading the stream to completion with a regular `Call`, so the first packet isn't processed until the connection ends, real-time behavior is completely lost, and `readTimeout` cuts the long connection off.
 
 ```kotlin
-// 反例：把事件流当成普通 JSON 响应
+// Counter-example: treating the event stream as a normal JSON response
 fun listenWrong(url: String) {
     val request = Request.Builder().url(url).build()
     val response = client.newCall(request).execute()
-    // 阻塞直到服务端关闭连接，期间一条事件也处理不了
+    // Blocks until the server closes the connection; not a single event is processed in the meantime
     val all = response.body.string()
     all.split("\n\n").forEach { println(it) }
 }
 ```
 
-正确写法一：交给 `EventSource`，只关心回调。
+Correct approach 1: hand it to `EventSource` and only care about callbacks.
 
 ```kotlin
-// 正例：用 EventSource 接收推送
+// Good example: receive pushes with EventSource
 private val sseClient = OkHttpClient.Builder()
-    .readTimeout(0, TimeUnit.MILLISECONDS)   // 长连接不限读超时
+    .readTimeout(0, TimeUnit.MILLISECONDS)   // No read timeout for the long-lived connection
     .retryOnConnectionFailure(true)
     .build()
 
@@ -103,12 +103,12 @@ fun startSse(url: String, onMessage: (String) -> Unit): EventSource {
 
     val listener = object : EventSourceListener() {
         override fun onOpen(eventSource: EventSource, response: Response) {
-            // 握手成功，可在此重置重连退避计数
+            // Handshake succeeded; reset the reconnect backoff counter here
             Log.d("SSE", "open, protocol=${response.protocol}")
         }
 
         override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
-            lastEventId = id          // 记住序号，重连时回传
+            lastEventId = id          // Remember the sequence number to send back on reconnect
             onMessage(data)
         }
 
@@ -117,7 +117,7 @@ fun startSse(url: String, onMessage: (String) -> Unit): EventSource {
         }
 
         override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-            // 注意：此回调后 EventSource 已关闭，需要重建
+            // Note: after this callback the EventSource is closed and must be rebuilt
             Log.w("SSE", "failed code=${response?.code}", t)
         }
     }
@@ -126,10 +126,10 @@ fun startSse(url: String, onMessage: (String) -> Unit): EventSource {
 }
 ```
 
-正确写法二：带 `Last-Event-ID` 与指数退避的重连管理。
+Correct approach 2: reconnection management with `Last-Event-ID` and exponential backoff.
 
 ```kotlin
-// 正例：失败后按退避重建 EventSource，并补发 Last-Event-ID
+// Good example: rebuild EventSource with backoff after failure and resend Last-Event-ID
 class SseSession(private val url: String) {
     private var eventSource: EventSource? = null
     private var lastEventId: String? = null
@@ -144,7 +144,7 @@ class SseSession(private val url: String) {
 
         eventSource = EventSources.createFactory(sseClient).newEventSource(request, object : EventSourceListener() {
             override fun onOpen(eventSource: EventSource, response: Response) {
-                attempt = 0                       // 成功即清零退避
+                attempt = 0                       // Reset backoff on success
             }
 
             override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
@@ -152,7 +152,7 @@ class SseSession(private val url: String) {
             }
 
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                val delayMs = minOf(30_000L, 500L shl attempt)   // 500ms 起翻倍，上限 30s
+                val delayMs = minOf(30_000L, 500L shl attempt)   // Starts at 500ms and doubles, capped at 30s
                 attempt++
                 handler.postDelayed({ if (!destroyed) connect() }, delayMs)
             }
@@ -161,30 +161,30 @@ class SseSession(private val url: String) {
 
     fun close() {
         destroyed = true
-        eventSource?.cancel()   // cancel 会关闭底层连接，不再有回调
+        eventSource?.cancel()   // cancel closes the underlying connection and stops further callbacks
         handler.removeCallbacksAndMessages(null)
     }
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| 认为 `EventSource` 断了会自己重连 | 库只在 `onFailure` 里通知你，重连、`Last-Event-ID`、退避全部要自己实现 |
-| 沿用默认 `readTimeout(10s)` | 两次事件间隔一旦超过 10 秒就抛 `SocketTimeoutException`，长连接必须显式设为 0 |
-| 在 `onEvent` 里做耗时操作 | 回调跑在 OkHttp 的读取线程，阻塞会拖慢解析并堆积内存，应切到自己的消费队列 |
-| 用 `onClosed` 判断服务端正常结束就停止监听 | 网络闪断也常表现为流结束，业务上通常仍需按退避重连 |
-| 收到 `retry:` 字段就以为客户端会自动使用 | OkHttp 不实现该字段语义，重连间隔需要自己解析或写死策略 |
-| 忘记 `eventSource.cancel()` | 页面退出后连接仍活着，持续占用线程与电量，还可能触发已销毁 UI 的更新 |
+| Thinking `EventSource` reconnects by itself when disconnected | The library only notifies you via `onFailure`; reconnection, `Last-Event-ID`, and backoff all have to be implemented by you |
+| Keeping the default `readTimeout(10s)` | As soon as the gap between events exceeds 10 seconds, `SocketTimeoutException` is thrown; long-lived connections must explicitly set it to 0 |
+| Doing long-running work in `onEvent` | The callback runs on OkHttp's reader thread; blocking slows parsing and piles up memory, so hand off to your own consumer queue |
+| Stopping listeners when `onClosed` indicates a normal server-side end | A brief network drop often shows up as stream end too, so in practice you usually still need to reconnect with backoff |
+| Assuming the client automatically uses a `retry:` field | OkHttp does not implement that field's semantics; you need to parse the reconnect interval yourself or hard-code a strategy |
+| Forgetting `eventSource.cancel()` | After the page exits, the connection stays alive, keeps consuming threads and battery, and may still update a destroyed UI |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能写出 `EventSources.createFactory(client).newEventSource(request, listener)` 的完整调用并说明三个参数。
-- [ ] 能说清 `data` / `id` / `event` / `retry` 四个字段在 OkHttp 中的处理差异。
-- [ ] 知道长连接为什么要把 `readTimeout` 设为 0，以及 `callTimeout` 为什么不能用。
-- [ ] 能在 `onFailure` 之后重建 `EventSource` 并携带 `Last-Event-ID`。
+- [ ] Be able to write the full `EventSources.createFactory(client).newEventSource(request, listener)` call and explain its three parameters.
+- [ ] Be able to explain how OkHttp handles the `data` / `id` / `event` / `retry` fields differently.
+- [ ] Know why long-lived connections need `readTimeout` set to 0, and why `callTimeout` can't be used.
+- [ ] Be able to rebuild the `EventSource` after `onFailure` and carry `Last-Event-ID`.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

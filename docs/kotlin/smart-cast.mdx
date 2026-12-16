@@ -1,116 +1,116 @@
 ---
-title: "智能转换：编译器凭什么相信你的判断"
+title: "Smart Casts: Why the Compiler Trusts Your Check"
 sidebar_position: 5
-sidebar_label: "智能转换"
-description: "讲清 smart cast 的成立条件、编译器插入的 CHECKCAST、全部失效场景，以及用快照、let、contract 修复的三种手段。"
+sidebar_label: "Smart Casts"
+description: "Explains the conditions for smart casts, the CHECKCAST the compiler inserts, every failure case, and three fixes: snapshots, let, and contracts."
 ---
 
-# 智能转换
+# Smart Casts
 
-> 首页条目：**智能转换（smart cast）—— `is` 判断后自动转型；`val` 属性与局部变量可智能转换**
+> Home entry: **Smart casts — automatic casting after an `is` check; `val` properties and local variables can be smart-cast**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. 智能转换不是运行时机制：你在 `is` 或判空之后使用该值，编译器把它的**静态类型收窄**，并在需要的地方插入 `CHECKCAST` 指令。变量本身的运行时类型没变。
-2. 成立条件只有一个——**编译器能证明检查与使用之间该值不会变**。因此无自定义 getter 的 `val`、同作用域内没被闭包捕获的局部 `var` 可以；`var` 属性、自定义 getter、跨模块 `val`、`lateinit`、Java 字段一律不可以。
-3. 失效时的修复顺序是：先把值**取快照到局部 `val`**，其次用 `?.let { }` 把非空分支关进作用域，最后才考虑显式 `as`；如果失效原因来自自定义函数，加 `contract` 也能让编译器重新信任。
+1. A smart cast is not a runtime mechanism: when you use the value after an `is` or null check, the compiler **narrows its static type** and inserts a `CHECKCAST` instruction where needed. The variable's runtime type does not change.
+2. There is only one condition — **the compiler can prove the value will not change between the check and the use**. Therefore a `val` without a custom getter and a local `var` not captured by a closure in the same scope work; `var` properties, custom getters, cross-module `val`, `lateinit`, and Java fields do not.
+3. When it fails, fix in this order: first **take a snapshot into a local `val`**, then use `?.let { }` to confine the non-null branch to a scope, and only then consider an explicit `as`; if the failure comes from a custom function, adding a `contract` lets the compiler trust it again.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 编译期发生的事
+### 2.1 What Happens at Compile Time
 
-对 `if (x is String) { x.length }`，编译器做三步：
+For `if (x is String) { x.length }`, the compiler does three steps:
 
-1. 在分支入口生成 `INSTANCEOF` 检查；
-2. 进入分支后，把 `x` 的静态类型标记为 `String`，于是 `x.length` 能解析到 `String.length()`；
-3. 在调用前插入 `CHECKCAST java/lang/String`，因为 JVM 层面变量槽里声明的仍是 `Object`。
+1. Emits an `INSTANCEOF` check at the branch entry;
+2. After entering the branch, marks `x`'s static type as `String`, so `x.length` resolves to `String.length()`;
+3. Inserts `CHECKCAST java/lang/String` before the call, because at the JVM level the variable slot is still declared as `Object`.
 
-如果 `x` 本身就是 `String` 类型（比如 `String?` 判空后使用），第 2 步之后**不需要 `CHECKCAST`**，因为 JVM 描述符已经是 `String`。这也是空安全判空比 `is` 检查更轻的原因。
+If `x` is already of type `String` (for example, after a null check on `String?`), **no `CHECKCAST` is needed** after step 2, because the JVM descriptor is already `String`. This is also why null-safety checks are lighter than `is` checks.
 
-### 2.2 稳定性的判定规则
+### 2.2 Stability Rules
 
-| 场景 | 能否智能转换 | 原因 |
+| Scenario | Smart cast possible | Reason |
 | --- | --- | --- |
-| 局部 `val` | 是 | 不可重新赋值，结论始终有效 |
-| 局部 `var`，同作用域内 | 是 | 作用域内没有并发写入与闭包捕获 |
-| 局部 `var` 被 lambda 捕获 | 否 | lambda 可能延迟执行，检查结论可能过期 |
-| 类的 `val` 属性，无自定义 getter，同模块 | 是 | 视为稳定，读一次等于读多次 |
-| 类的 `val` 属性，跨模块 | 否 | 编译器不能确认对方是否用 `final` 编译，无法保证稳定 |
-| 类的 `var` 属性 | 否 | 可能被其它线程改回 null 或其它类型 |
-| 自定义 getter 的属性 | 否 | 每次读取都可能返回不同值 |
-| `lateinit var` | 否 | 编译器无法跟踪初始化时机 |
-| Java 字段 / 平台类型 | 否 | 没有 `final` 与稳定性信息 |
-| 委托属性 `by` | 否 | 每次读取都走 `getValue` |
+| Local `val` | Yes | Cannot be reassigned, so the conclusion always holds |
+| Local `var` within the same scope | Yes | No concurrent writes or closure capture in the scope |
+| Local `var` captured by a lambda | No | The lambda may run later; the check conclusion may be stale |
+| Class `val` property, no custom getter, same module | Yes | Considered stable; reading once equals reading many times |
+| Class `val` property, cross-module | No | The compiler cannot confirm the other side compiled it as `final` and cannot guarantee stability |
+| Class `var` property | No | Another thread may change it back to null or another type |
+| Property with a custom getter | No | Each read may return a different value |
+| `lateinit var` | No | The compiler cannot track initialization timing |
+| Java fields / platform types | No | No `final` or stability information |
+| Delegated property `by` | No | Every read goes through `getValue` |
 
-### 2.3 让编译器重新信任：contract
+### 2.3 Regaining Compiler Trust: contract
 
-Kotlin 1.3 引入的实验性 `contract` 已在后续版本稳定，标准库的 `requireNotNull`、`checkNotNull`、`isNullOrEmpty`、`takeIf` 都带了 contract。自定义校验函数只要声明了 contract，调用点也能触发智能转换：
+The experimental `contract` introduced in Kotlin 1.3 has been stable in later versions; the standard library's `requireNotNull`, `checkNotNull`, `isNullOrEmpty`, and `takeIf` all come with contracts. A custom validation function only needs to declare a contract for call sites to trigger smart casts:
 
 ```kotlin
 fun requireValid(input: String?): String {
     contract { returns() implies (input != null) }
-    require(!input.isNullOrBlank()) { "input 不能为空" }
+    require(!input.isNullOrBlank()) { "input must not be blank" }
     return input
 }
 ```
 
-注意 `contract` 块必须是函数体的第一条语句，且只能描述有限的几种语义（`returns() implies`、`returns(false) implies`、`callsInPlace`）。
+Note that the `contract` block must be the first statement of the function body, and can only describe a limited set of semantics (`returns() implies`, `returns(false) implies`, `callsInPlace`).
 
-### 2.4 集合场景的替代方案
+### 2.4 Alternatives for Collections
 
-对 `List<Any>` 想按类型筛选，不要写 `for` 加 `is` 再 `as`，直接用 `filterIsInstance<String>()`，它内部已经做了类型检查并返回 `List<String>`，无 unchecked 警告。
+To filter a `List<Any>` by type, do not write a `for` loop with `is` then `as`; use `filterIsInstance<String>()` directly. It already performs the type check internally and returns `List<String>`, with no unchecked warning.
 
-## 三、执行流程图
+## 3. Execution Flowchart
 
 ```mermaid
 flowchart TD
-    A["在 is 或判空之后使用变量"] --> B{"编译器能证明值不会变吗"}
-    B -- "能" --> C["收窄静态类型并使用"]
-    C --> D{"JVM 描述符需要转换吗"}
-    D -- "需要" --> E["插入 CHECKCAST 指令"]
-    D -- "不需要" --> F["直接调用成员"]
-    B -- "不能" --> G{"失效原因是可变属性吗"}
-    G -- "是" --> H["先取出局部 val 快照"]
-    G -- "否" --> I{"原因是自定义函数校验吗"}
-    I -- "是" --> J["给函数加 contract 声明"]
-    I -- "否" --> K["改用 let 作用域或 filterIsInstance"]
+    A["Use a variable after an is or null check"] --> B{"Can the compiler prove the value will not change?"}
+    B -- "Yes" --> C["Narrow the static type and use it"]
+    C --> D{"Does the JVM descriptor need a cast?"}
+    D -- "Yes" --> E["Insert a CHECKCAST instruction"]
+    D -- "No" --> F["Call members directly"]
+    B -- "No" --> G{"Is the cause a mutable property?"}
+    G -- "Yes" --> H["Take a local val snapshot first"]
+    G -- "No" --> I{"Is the cause a custom validation function?"}
+    I -- "Yes" --> J["Add a contract declaration to the function"]
+    I -- "No" --> K["Switch to a let scope or filterIsInstance"]
     H --> C
     J --> C
     K --> C
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例把可变属性直接塞进 `is` 分支，编译器拒绝智能转换，作者往往顺手加一个 `as` 掩盖问题。
+The counterexample stuffs a mutable property directly into an `is` branch; the compiler refuses the smart cast, and authors often add an `as` to paper over the problem.
 
 ```kotlin
 class EventHolder {
-    // var 属性：其它线程随时可能改写它
+    // var property: another thread may overwrite it at any time
     var payload: Any? = null
 
     fun handle() {
         if (payload is String) {
-            // 编译错误：Smart cast to 'String' is impossible,
+            // Compile error: Smart cast to 'String' is impossible,
             // because 'payload' is a mutable property that could have been changed by this time
             val len = payload.length
 
-            // 有人会这样"绕过"：一旦并发改写，这里就抛 ClassCastException
+            // Some people "work around" it like this: a concurrent write causes ClassCastException here
             val unsafe = (payload as String).length
         }
     }
 }
 ```
 
-正例一：把属性取成本地快照，一次读取后所有判断都基于这个快照。
+Positive example 1: take a local snapshot of the property, so after one read every check is based on that snapshot.
 
 ```kotlin
 class EventHolder {
     var payload: Any? = null
 
     fun handle() {
-        val snapshot = payload ?: return   // 局部 val，稳定
+        val snapshot = payload ?: return   // local val, stable
         if (snapshot is String) {
-            println(snapshot.length)       // 智能转换成立
+            println(snapshot.length)       // smart cast succeeds
         } else if (snapshot is Int) {
             println(snapshot + 1)
         }
@@ -118,59 +118,59 @@ class EventHolder {
 }
 ```
 
-正例二：需要用 `when` 做多分支时，把 subject 直接声明在 `when` 里，配合 sealed 类型可获得穷尽检查。
+Positive example 2: when a multi-branch `when` is needed, declare the subject directly inside `when`; combined with sealed types, this yields exhaustiveness checking.
 
 ```kotlin
 class EventHolder {
     var payload: Any? = null
 
     fun describe(): String {
-        // when 的 subject 会存成临时局部 val，分支内可直接智能转换
+        // the when subject is stored in a temporary local val, so branches can smart cast directly
         return when (val value = payload) {
-            null -> "空事件"
-            is String -> "字符串，长度 ${value.length}"
-            is Int -> "整数，值 $value"
-            is List<*> -> "列表，大小 ${value.size}"
-            else -> "其它类型 ${value::class.simpleName}"
+            null -> "Empty event"
+            is String -> "String, length ${value.length}"
+            is Int -> "Integer, value $value"
+            is List<*> -> "List, size ${value.size}"
+            else -> "Other type ${value::class.simpleName}"
         }
     }
 }
 ```
 
-正例三：自定义校验函数加 `contract`，让调用点也能智能转换。
+Positive example 3: add a `contract` to a custom validation function so call sites can smart-cast too.
 
 ```kotlin
 fun requireNonBlank(value: String?): String {
-    contract { returns() implies (value != null) }   // 告诉编译器：正常返回意味着非空
-    require(!value.isNullOrBlank()) { "value 不能为空白" }
+    contract { returns() implies (value != null) }   // tells the compiler: a normal return implies non-null
+    require(!value.isNullOrBlank()) { "value must not be blank" }
     return value
 }
 
 fun use(raw: String?) {
     requireNonBlank(raw)
-    println(raw.length)   // 有了 contract，这里不再需要 !! 或 ?.
+    println(raw.length)   // with the contract, no !! or ?. is needed here
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Fact |
 | --- | --- |
-| 智能转换是运行时自动转型 | 是编译期收窄静态类型，最多插入一条 `CHECKCAST`，没有额外对象创建 |
-| 属性是 `val` 就一定能智能转换 | 还需「无自定义 getter + 同模块编译」，跨模块的 `val` 也会失效 |
-| 加了 `!!` 或 `as` 就解决了 | 那是关闭检查而非解决问题，并发或数据变化时直接抛异常 |
-| 局部 `var` 一律不能智能转换 | 同作用域内没被闭包捕获时是可以的，只有被 lambda 捕获或跨协程才失效 |
-| `lateinit var` 判空后能用 | `lateinit` 属性不参与智能转换；判空本身也不合法，它的类型就是非空 |
-| `filterIsInstance` 与 `is` 加 `as` 等价 | 前者无 unchecked 警告且返回正确泛型，后者会产生 unchecked cast 并可能在别处抛异常 |
+| Smart casts are automatic casts at runtime | They narrow the static type at compile time and insert at most one `CHECKCAST`; no extra object is created |
+| If a property is `val`, it can definitely be smart-cast | It also requires "no custom getter + compiled in the same module"; cross-module `val` still fails |
+| Adding `!!` or `as` solves it | That disables the check rather than solving the problem; it throws directly when concurrency or data changes occur |
+| Local `var` can never be smart-cast | It can when not captured by a closure in the same scope; only lambda capture or cross-coroutine use invalidates it |
+| A `lateinit var` can be used after a null check | `lateinit` properties do not participate in smart casts; a null check itself is invalid because their type is non-null |
+| `filterIsInstance` is equivalent to `is` plus `as` | The former has no unchecked warning and returns the correct generic type, while the latter produces an unchecked cast and may throw elsewhere |
 
-## 六、自测清单
+## 6. Self-Test Checklist
 
-- [ ] 能解释智能转换时编译器做了什么（静态类型收窄 + 必要时插入 `CHECKCAST`）。
-- [ ] 能列举四种智能转换失效的场景，并知道每种对应哪种修复手段。
-- [ ] 知道 `contract { returns() implies (...) }` 的作用，能写出一个触发智能转换的校验函数。
-- [ ] 能说明 `when (val value = x)` 相比先写 `val value = x` 再 `when (value)` 的差别。
+- [ ] I can explain what the compiler does for a smart cast (narrowing the static type + inserting `CHECKCAST` when necessary).
+- [ ] I can list four scenarios where smart casts fail and know the corresponding fix for each.
+- [ ] I know what `contract { returns() implies (...) }` does and can write a validation function that triggers a smart cast.
+- [ ] I can explain the difference between `when (val value = x)` and writing `val value = x` followed by `when (value)`.
 
-## 延伸阅读
+## Further Reading
 
-- 返回分区索引 [Kotlin 语言基础](/docs/kotlin)
-- 返回首页总览 [知识清单](/)
+- Back to section index [Kotlin Language Basics](/docs/kotlin)
+- Back to home overview [Knowledge Base](/)

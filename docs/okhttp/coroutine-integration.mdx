@@ -1,92 +1,92 @@
 ---
-title: "与协程集成：suspendCancellableCoroutine 包装 enqueue"
+title: "Coroutine Integration: Wrapping enqueue with suspendCancellableCoroutine"
 sidebar_position: 7
-sidebar_label: "与协程集成"
-description: "对比 withContext、suspendCancellableCoroutine 与官方 await 三种封装方式，讲清协程取消为什么打不断阻塞中的 execute。"
+sidebar_label: "Coroutine Integration"
+description: "Compares withContext, suspendCancellableCoroutine, and the official await wrapper, and explains why coroutine cancellation cannot interrupt a blocking execute."
 ---
 
-# 与协程集成
+# Coroutine Integration
 
-> 首页条目：**与协程集成 —— suspendCancellableCoroutine 包装 enqueue、withContext(IO)**
+> Home entry: **Coroutine Integration — wrapping enqueue with suspendCancellableCoroutine, withContext(IO)**
 
-## 一、核心结论
+## 1. Core Takeaways
 
-1. 推荐写法是 `suspendCancellableCoroutine` 包装 `enqueue`：协程挂起期间不占线程，回调里 `resume` 恢复；再在 `invokeOnCancellation` 里调用 `call.cancel()`，把协程取消真正传导到网络层。
-2. `withContext(Dispatchers.IO) { call.execute() }` 代码最短，但**协程取消不会中断阻塞中的 `execute()`**：页面已经关闭，socket 还在传数据，直到请求自己结束。
-3. 回调恢复必须判断 `cont.isActive`。协程已被取消后再 `resume` 会抛 `IllegalStateException`，这类崩溃往往只在快速返回上一页时偶现。
+1. The recommended approach is `suspendCancellableCoroutine` wrapping `enqueue`: while the coroutine is suspended no thread is occupied, and the callback resumes it via `resume`; then in `invokeOnCancellation` call `call.cancel()` so coroutine cancellation actually propagates to the network layer.
+2. `withContext(Dispatchers.IO) { call.execute() }` is the shortest code, but **coroutine cancellation does not interrupt a blocking `execute()`**: the screen is already closed while the socket keeps transferring data until the request finishes on its own.
+3. Resuming from the callback must check `cont.isActive`. Calling `resume` after the coroutine has been cancelled throws `IllegalStateException`, and this kind of crash often only appears intermittently when quickly navigating back.
 
-## 二、原理拆解
+## 2. How It Works
 
-三种封装方式的真实差异，集中在"占不占线程"和"能不能被取消"上：
+The real differences among the three wrapping approaches come down to "does it occupy a thread" and "can it be cancelled":
 
-| 写法 | 线程占用 | 能否被协程取消打断 | 代码量 | 适用场景 |
+| Approach | Thread usage | Interruptible by coroutine cancellation | Code size | Suitable for |
 | --- | --- | --- | --- | --- |
-| `execute()` + `withContext(IO)` | 占用一个 IO 线程直到请求结束 | 否 | 最少 | 后台批处理、测试、确定短耗时 |
-| `enqueue` + `suspendCancellableCoroutine` | 不占调度线程，只占 OkHttp 线程池 | 是，需自行 `invokeOnCancellation` | 中等 | Android 界面请求，推荐默认方案 |
-| `okhttp-coroutines` 构件的 `Call.await()` | 同 `enqueue` | 是，构件内部已处理 | 最少 | 已引入该构件时首选 |
+| `execute()` + `withContext(IO)` | Occupies an IO thread until the request finishes | No | Smallest | Background batch jobs, tests, known short durations |
+| `enqueue` + `suspendCancellableCoroutine` | Does not occupy a dispatcher thread, only an OkHttp thread pool thread | Yes, requires your own `invokeOnCancellation` | Medium | Android UI requests, the recommended default |
+| `Call.await()` from the `okhttp-coroutines` artifact | Same as `enqueue` | Yes, handled inside the artifact | Smallest | Preferred when the artifact is already included |
 
-`withContext` 的取消语义是"把协程从调度器上摘下来"，它并不干预已经进入 JVM 阻塞调用的代码。`execute()` 阻塞在 `socketRead` 上，协程被取消后这个调用仍会继续，直到读到数据、超时或连接被关闭。`runInterruptible` 能发线程中断，但 socket 读不响应 `Thread.interrupt()`，最终还是要靠 `call.cancel()` 关闭 socket。
+`withContext`'s cancellation semantics are "detach the coroutine from the dispatcher"; it does not intervene in code that has already entered a blocking JVM call. `execute()` blocks in `socketRead`, and after the coroutine is cancelled that call continues until data arrives, a timeout occurs, or the connection is closed. `runInterruptible` can send a thread interrupt, but socket reads do not respond to `Thread.interrupt()`, so ultimately you still rely on `call.cancel()` to close the socket.
 
-`SuspendCancellableCoroutine` 的关键在于两个方向的桥接：
+The key to `SuspendCancellableCoroutine` is bridging in both directions:
 
-- 网络 → 协程：`onResponse` / `onFailure` 里 `resume` 或 `resumeWithException`，并且要先判断 `isActive`。
-- 协程 → 网络：`invokeOnCancellation { call.cancel() }`，让挂起点被取消时立刻中断底层请求。
+- Network to coroutine: `resume` or `resumeWithException` inside `onResponse` / `onFailure`, checking `isActive` first.
+- Coroutine to network: `invokeOnCancellation { call.cancel() }`, so cancelling the suspension point immediately aborts the underlying request.
 
-还有一个容易漏的点：`onFailure` 里的 `IOException` 不都是"错误"。取消导致的失败 message 是 `Canceled`，应当用 `call.isCanceled()` 判断后静默处理，否则用户点了返回还会看到"网络异常"的提示。
+Another easy-to-miss point: not every `IOException` in `onFailure` is an "error". A failure caused by cancellation has the message `Canceled`, so check `call.isCanceled()` and handle it silently; otherwise the user taps back and still sees a "network error" message.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 sequenceDiagram
-    participant VM as "ViewModel 协程"
-    participant W as "await 挂起函数"
+    participant VM as "ViewModel coroutine"
+    participant W as "await suspend function"
     participant D as "OkHttp Dispatcher"
-    participant N as "网络"
-    VM->>W: "调用 await 进入挂起"
-    W->>D: "enqueue 提交请求"
-    D->>N: "写出请求"
-    N-->>D: "返回响应"
-    D-->>W: "onResponse 在后台线程回调"
-    W->>VM: "resume 恢复协程 回到原调度器"
-    VM->>W: "页面销毁 协程被取消"
-    W->>N: "invokeOnCancellation 触发 call cancel"
-    N-->>D: "抛出 Canceled"
-    D-->>W: "onFailure 但协程已不活跃 直接丢弃"
+    participant N as "Network"
+    VM->>W: "Call await and suspend"
+    W->>D: "enqueue submits the request"
+    D->>N: "Write request"
+    N-->>D: "Return response"
+    D-->>W: "onResponse is called back on a background thread"
+    W->>VM: "resume restores coroutine on its original dispatcher"
+    VM->>W: "Screen destroyed, coroutine cancelled"
+    W->>N: "invokeOnCancellation triggers call cancel"
+    N-->>D: "Throws Canceled"
+    D-->>W: "onFailure but coroutine is inactive, discard it"
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From the Problematic Approach to the Correct Approach
 
-反例：只用 `withContext(IO)` 包 `execute()`，取消了也停不下来。
+Counter-example: wrapping `execute()` in `withContext(IO)` only; even after cancellation it does not stop.
 
 ```kotlin
-// 反例：协程取消后请求继续跑，页面销毁后仍在消耗流量
+// Counter-example: the request keeps running after coroutine cancellation and still consumes data after the screen is destroyed
 suspend fun loadProfile(): String = withContext(Dispatchers.IO) {
-    // 这里阻塞住，协程被取消也不会中断 socketRead
+    // Blocked here; cancelling the coroutine does not interrupt socketRead
     client.newCall(request).execute().use { it.body?.string().orEmpty() }
 }
 
-// 反例二：回调里无脑 resume，协程已取消就抛 IllegalStateException
+// Counter-example 2: blindly resuming in the callback throws IllegalStateException once the coroutine is cancelled
 fun loadWrong(cont: CancellableContinuation<String>) {
     client.newCall(request).enqueue(object : Callback {
         override fun onFailure(call: Call, e: IOException) {
-            cont.resumeWithException(e)      // 协程已取消时会崩溃
+            cont.resumeWithException(e)      // Crashes if the coroutine was already cancelled
         }
 
         override fun onResponse(call: Call, response: Response) {
-            cont.resume(response.body?.string().orEmpty())   // 同样没有判活
+            cont.resume(response.body?.string().orEmpty())   // Also missing an active check
         }
     })
 }
 ```
 
-正例一：手写一个可取消的 `awaitResponse()` 扩展，两个方向都桥接好。
+Correct example 1: hand-write a cancellable `awaitResponse()` extension that bridges both directions.
 
 ```kotlin
-// 正例一：enqueue 包装成挂起函数，取消可传导
+// Correct example 1: wrap enqueue into a suspend function so cancellation propagates
 suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine { cont ->
     enqueue(object : Callback {
         override fun onFailure(call: Call, e: IOException) {
-            // 协程可能已被取消，先判活再恢复
+            // The coroutine may have been cancelled, so check liveness before resuming
             if (cont.isActive) cont.resumeWithException(e)
         }
 
@@ -94,27 +94,27 @@ suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine { cont 
             if (cont.isActive) {
                 cont.resume(response)
             } else {
-                // 协程已取消，必须关闭响应体，否则连接泄漏
+                // The coroutine was cancelled, so close the response body or the connection leaks
                 response.close()
             }
         }
     })
 
-    // 协程取消时中断网络请求
+    // Abort the network request when the coroutine is cancelled
     cont.invokeOnCancellation { cancel() }
 }
 
-// 再包一层成"取文本"的常用形态
+// Then wrap once more into the common "fetch text" form
 suspend fun Call.awaitText(): String =
     awaitResponse().use { it.body?.string().orEmpty() }
 ```
 
-正例二：在 Repository 里使用，配合调度器注入与取消的静默处理。
+Correct example 2: use it in a repository with an injected dispatcher and silent handling of cancellation.
 
 ```kotlin
 class ProfileRepository(
     private val factory: Call.Factory,
-    // 调度器注入，单测可替换为 TestDispatcher
+    // Injected dispatcher so unit tests can substitute a TestDispatcher
     private val io: CoroutineDispatcher = Dispatchers.IO,
 ) {
     suspend fun load(id: String): Result<Profile> = withContext(io) {
@@ -123,12 +123,12 @@ class ProfileRepository(
             .build()
         val call = factory.newCall(request)
         try {
-            val json = call.awaitText()          // 挂起，不占线程
+            val json = call.awaitText()          // Suspends without occupying a thread
             Result.success(jsonAdapter.fromJson(json))
         } catch (e: IOException) {
             if (call.isCanceled()) {
-                // 用户离开页面导致的取消，不作为错误上报
-                throw CancellationException("已取消")
+                // Cancellation caused by the user leaving the screen is not reported as an error
+                throw CancellationException("Canceled")
             }
             Result.failure(e)
         }
@@ -136,24 +136,24 @@ class ProfileRepository(
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| `withContext(IO)` 的取消能打断 `execute()` | 阻塞调用不响应协程取消，必须 `call.cancel()` 关闭 socket |
-| 回调里可以放心 `resume` | 协程可能已取消，必须判断 `cont.isActive`，否则抛 `IllegalStateException` |
-| 取消产生的 `IOException` 应当提示用户 | 用 `call.isCanceled()` 判断后静默处理，避免误报网络错误 |
-| 协程取消后响应体不用管 | 放弃恢复时必须 `response.close()`，否则连接被丢弃 |
-| 直接把 `Call` 存进 ViewModel 就够了 | 还要在 `invokeOnCancellation` 或 `onCleared` 里 `cancel()` |
-| `await` 会自己切换调度器 | 它只负责挂起与恢复，线程切换仍要显式 `withContext` |
+| Cancellation of `withContext(IO)` can interrupt `execute()` | Blocking calls do not respond to coroutine cancellation; you must use `call.cancel()` to close the socket |
+| You can safely call `resume` in a callback | The coroutine may already be cancelled, so you must check `cont.isActive` or it throws `IllegalStateException` |
+| An `IOException` caused by cancellation should be shown to the user | Check `call.isCanceled()` and handle it silently to avoid false network error reports |
+| The response body doesn't matter after the coroutine is cancelled | When giving up on resuming you must call `response.close()`, otherwise the connection is discarded |
+| Storing the `Call` in the ViewModel is enough | You also need `cancel()` in `invokeOnCancellation` or `onCleared` |
+| `await` switches dispatchers on its own | It only handles suspension and resumption; switching threads still requires an explicit `withContext` |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能解释 `withContext(IO)` 的取消为什么打不断阻塞的 socket 读。
-- [ ] 能写出带 `isActive` 判断与 `invokeOnCancellation` 的 `awaitResponse()` 扩展。
-- [ ] 能说出协程取消后响应体为什么必须关闭。
-- [ ] 会用 `call.isCanceled()` 区分"取消"与"真实网络错误"。
+- [ ] Can explain why cancellation of `withContext(IO)` cannot interrupt a blocking socket read.
+- [ ] Can write an `awaitResponse()` extension with an `isActive` check and `invokeOnCancellation`.
+- [ ] Can explain why the response body must be closed after the coroutine is cancelled.
+- [ ] Can use `call.isCanceled()` to distinguish "cancellation" from a "real network error".
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

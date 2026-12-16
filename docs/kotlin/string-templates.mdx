@@ -1,125 +1,125 @@
 ---
-title: "字符串模板与原始字符串：$ 的边界与 trimIndent 的取舍"
+title: "String Templates and Raw Strings: The Boundaries of $ and trimIndent Trade-offs"
 sidebar_position: 3
-sidebar_label: "字符串模板与原始字符串"
-description: "讲清美元符加标识符与花括号表达式两种插值的解析规则、编译器如何把模板改写成 StringBuilder、原始字符串在转义与缩进上的真实行为。"
+sidebar_label: "String Templates & Raw Strings"
+description: "Explains the parsing rules for the two interpolations — dollar sign plus identifier and brace expressions — how the compiler rewrites templates into StringBuilder, and the real escaping and indentation behavior of raw strings."
 ---
 
-# 字符串模板与原始字符串
+# String Templates and Raw Strings
 
-> 首页条目：**字符串模板与原始字符串 —— `$name` / `${expr}` 插值，`"""` 多行文本配合 `trimIndent()` 去掉缩进**
+> Home entry: **String templates and raw strings — `$name` / `${expr}` interpolation, and `"""` multiline text with `trimIndent()` to strip indentation**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. `$identifier` 只能插入**一个标识符**，任何表达式都必须写 `${expr}`。`"$a.length"` 输出的是 `a` 的值加上字面量 `.length` 这 7 个字符，正确写法是 `"${a.length}"`。
-2. `$` 后紧跟的字符会被当作变量名的一部分解析：`"$1"` 里 `1` 不是合法标识符起始字符，`"$a_b"` 会被解析成变量 `a_b` 而不是 `a` 加 `_b`。想输出字面量美元符，普通字符串里写 `\$`，原始字符串里没有转义，只能写 `${'$'}`。
-3. 原始字符串 `"""..."""` 不做转义处理、保留换行与反斜杠，代价是**缩进会原样进入内容**：必须配合 `trimIndent()` 去掉公共缩进，或 `trimMargin()` 按标记符切掉前缀。
+1. `$identifier` can only interpolate **one identifier**; any expression must be written `${expr}`. `"$a.length"` outputs the value of `a` followed by the 7 literal characters `.length`; the correct form is `"${a.length}"`.
+2. Characters immediately following `$` are parsed as part of the variable name: in `"$1"`, `1` is not a valid identifier start character, and `"$a_b"` is parsed as the variable `a_b` rather than `a` plus `_b`. To output a literal dollar sign, write `\$` in a regular string; raw strings have no escapes, so the only option is `${'$'}`.
+3. Raw strings `"""..."""` do not process escapes and preserve newlines and backslashes, at the cost that **indentation enters the content as-is**: you must pair them with `trimIndent()` to remove common indentation, or `trimMargin()` to cut prefixes by a marker.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 编译器把模板改写成 StringBuilder
+### 2.1 The Compiler Rewrites Templates into StringBuilder
 
-`"a=$a, b=${b + 1}"` 会被编译成 `StringBuilder().append("a=").append(a).append(", b=").append(b + 1).toString()`。这条规则带来两个结论：
+`"a=$a, b=${b + 1}"` is compiled to `StringBuilder().append("a=").append(a).append(", b=").append(b + 1).toString()`. This rule leads to two conclusions:
 
-- 模板不是「零成本魔法」，**每个模板表达式都会创建一个 `StringBuilder`**（Kotlin 1.9 / 2.x 生成的仍是 `StringBuilder` 链，没有改用 Java 9 的 `invokedynamic` 拼接）。
-- 在循环里用模板累加，等于每轮新建一个 `StringBuilder`，复杂度退化为 O(n²)。
+- Templates are not "zero-cost magic": **every template expression creates a `StringBuilder`** (Kotlin 1.9 / 2.x still generates a `StringBuilder` chain, not Java 9's `invokedynamic` concatenation).
+- Accumulating with templates in a loop creates a new `StringBuilder` on every iteration, degrading complexity to O(n²).
 
-### 2.2 普通字符串与原始字符串的转义对照
+### 2.2 Escaping Comparison of Regular and Raw Strings
 
-| 需求 | 普通字符串 | 原始字符串 `"""..."""` |
+| Need | Regular string | Raw string `"""..."""` |
 | --- | --- | --- |
-| 换行 | `\n` | 直接回车换行 |
-| 制表符 | `\t` | 写 `\t` 得到反斜杠 + t 两个字符 |
-| 反斜杠 | `\\` | `\` 原样保留，正则可以写 `\d+` |
-| 字面量美元符 | `\$` | 无转义，只能 `${'$'}` |
-| 双引号 | `\"` | 直接写 `"` |
-| 连续三个双引号 | 直接写 | 需要拆成 `"""` 字符串拼接或改用普通字符串 |
-| 正则字面量 | `"\\d{3}"` | `"""\d{3}"""` |
-| 缩进对齐 | 手动空格 | `trimIndent()` / `trimMargin()` |
+| Newline | `\n` | a literal line break |
+| Tab | `\t` | writing `\t` yields backslash + t, two characters |
+| Backslash | `\\` | `\` is kept as-is; regexes can be written `\d+` |
+| Literal dollar sign | `\$` | no escapes; only `${'$'}` |
+| Double quote | `\"` | write `"` directly |
+| Three consecutive double quotes | write directly | must split into `"""` string concatenation or switch to a regular string |
+| Regex literal | `"\\d{3}"` | `"""\d{3}"""` |
+| Indentation alignment | manual spaces | `trimIndent()` / `trimMargin()` |
 
-原始字符串的最大收益是**正则与 SQL 不再需要双反斜杠**，这也是它在 Android 里最常用的场景。
+The biggest benefit of raw strings is that **regexes and SQL no longer need double backslashes**, which is also their most common use in Android.
 
-### 2.3 trimIndent 与 trimMargin 的真实语义
+### 2.3 Real Semantics of trimIndent and trimMargin
 
-| 方法 | 行为 | 适合场景 |
+| Method | Behavior | Good for |
 | --- | --- | --- |
-| `trimIndent()` | 找出所有非空白行的最小公共缩进，从每行删掉该缩进，并丢弃首尾的空行 | 整段模板字面量（SQL、JSON、HTML 片段） |
-| `trimMargin("|")` | 逐行删除「行首空白 + 标记符」之前的内容，参数默认是 `|` | 想保留不同缩进层级的文本，如嵌套 JSON |
+| `trimIndent()` | Finds the minimum common indentation of all non-blank lines, removes it from each line, and drops leading and trailing blank lines | Whole template literals (SQL, JSON, HTML fragments) |
+| `trimMargin("|")` | Removes everything up to the "leading whitespace + marker" on each line; the default marker is `|` | Text that should preserve different indentation levels, such as nested JSON |
 
-两个细节容易被忽略：
+Two details are easy to overlook:
 
-1. `trimIndent()` 只看**非空白行**，所以其中一行缩进更浅时，整段缩进会被拉齐到那一行，其他行反而失去对齐。
-2. 两者都会**丢弃首尾空行**。如果内容本身需要以空行开头，要改用 `trimIndent()` 之后手动 `+ "\n"`。
+1. `trimIndent()` only looks at **non-blank lines**, so if one line is less indented, the whole block is aligned to that line and the other lines lose their alignment.
+2. Both **drop leading and trailing blank lines**. If the content itself must start with a blank line, use `trimIndent()` and then append `+ "\n"` manually.
 
-### 2.4 格式化不要用模板
+### 2.4 Do Not Use Templates for Formatting
 
-模板只做拼接，不做格式化：`"$price"` 对 `9.989999999` 会原样输出，金额/百分比/日期一律走 `"%.2f".format(price)`、`String.format(Locale.US, "%1$tF", date)` 或 `NumberFormat`。使用 `String.format` 时**要显式传 `Locale`**，否则在部分机型上会随系统语言输出逗号小数点。
+Templates only concatenate, they do not format: `"$price"` outputs `9.989999999` as-is. For money, percentages, and dates, always use `"%.2f".format(price)`, `String.format(Locale.US, "%1$tF", date)`, or `NumberFormat`. When using `String.format`, **pass an explicit `Locale`**, otherwise on some devices the decimal separator follows the system language and outputs a comma.
 
-## 三、执行流程图
+## 3. Execution Flowchart
 
 ```mermaid
 flowchart TD
-    A["源码中出现双引号字符串"] --> B{"是否三引号原始字符串"}
-    B -- "是" --> C["保留换行与反斜杠 不处理转义"]
-    B -- "否" --> D["处理反斜杠转义序列"]
-    C --> E["扫描美元符"]
+    A["A double-quoted string appears in source"] --> B{"Is it a triple-quoted raw string?"}
+    B -- "Yes" --> C["Keep newlines and backslashes; no escape processing"]
+    B -- "No" --> D["Process backslash escape sequences"]
+    C --> E["Scan for dollar signs"]
     D --> E
-    E --> F{"美元符后是花括号吗"}
-    F -- "是" --> G["解析花括号内的完整表达式"]
-    F -- "否" --> H["读取一个标识符作为变量名"]
-    G --> I["生成 StringBuilder 的 append 调用"]
+    E --> F{"Is there a brace after the dollar sign?"}
+    F -- "Yes" --> G["Parse the full expression inside the braces"]
+    F -- "No" --> H["Read one identifier as the variable name"]
+    G --> I["Generate StringBuilder append calls"]
     H --> I
-    I --> J["调 toString 得到最终字符串"]
-    J --> K{"有多行缩进问题吗"}
-    K -- "有" --> L["调用 trimIndent 或 trimMargin"]
-    K -- "没有" --> M["直接使用"]
+    I --> J["Call toString to get the final string"]
+    J --> K{"Any multiline indentation issue?"}
+    K -- "Yes" --> L["Call trimIndent or trimMargin"]
+    K -- "No" --> M["Use directly"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-下面的反例把三个坑写在了一起：`$a.length` 只插入了变量、循环里用模板拼接、原始字符串里的美元符没有转义。
+The counterexample below combines three pitfalls: `$a.length` interpolates only the variable, templates are used for concatenation inside a loop, and the dollar sign in a raw string is not escaped.
 
 ```kotlin
 fun buildReport(names: List<String>, price: Double, limit: Int): String {
     var out = ""
     for (i in names.indices) {
-        // 反例 1：每次 += 都新建 StringBuilder，复杂度 O(n²)
-        out += "第 $i 位: ${names[i]}\n"
+        // Counterexample 1: each += creates a new StringBuilder, complexity O(n²)
+        out += "Item $i: ${names[i]}\n"
     }
 
     val a = "kotlin"
-    val wrong = "长度=$a.length"        // 反例 2：输出「长度=kotlin.length」
+    val wrong = "length=$a.length"        // Counterexample 2: outputs "length=kotlin.length"
 
-    // 反例 3：原始字符串里 $limit 被当作模板解析，想输出字面量必须转义
+    // Counterexample 3: $limit inside a raw string is parsed as a template; outputting a literal requires escaping
     val sql = """
         SELECT * FROM t WHERE id < $limit
     """
 
-    // 反例 4：金额没有格式化，可能输出 9.989999999999998
+    // Counterexample 4: money is not formatted and may output 9.989999999999998
     return "$out price=$price $wrong $sql"
 }
 ```
 
-正例一：用 `buildString` 做累积、用 `${}` 插入表达式、金额显式格式化。
+Positive example 1: use `buildString` for accumulation, use `${}` to interpolate expressions, and format money explicitly.
 
 ```kotlin
 fun buildReport(names: List<String>, price: Double, limit: Int): String {
     val body = buildString {
         names.forEachIndexed { i, name ->
-            append("第 ").append(i).append(" 位: ").append(name).append('\n')
+            append("Item ").append(i).append(": ").append(name).append('\n')
         }
     }
     val a = "kotlin"
-    val length = "长度=${a.length}"                       // 插入表达式，必须用花括号
-    val money = "price=%.2f".format(Locale.US, price)     // 显式 Locale，避免逗号小数点
+    val length = "length=${a.length}"                       // expression interpolation requires braces
+    val money = "price=%.2f".format(Locale.US, price)     // explicit Locale avoids comma decimal separators
     return body + length + " " + money + " limit=$limit"
 }
 ```
 
-正例二：原始字符串用 `trimIndent()` 去掉缩进，用 `${'$'}` 输出字面量美元符，正则不再双反斜杠。
+Positive example 2: use `trimIndent()` to strip indentation from a raw string, use `${'$'}` to output a literal dollar sign, and drop the double backslashes in regexes.
 
 ```kotlin
-// 每行前面的缩进会被 trimIndent 按最小公共缩进裁掉，首尾空行也会被丢弃
+// Leading indentation on each line is trimmed by trimIndent by the minimum common indent; leading/trailing blank lines are dropped too
 val sql = """
     SELECT id, name
     FROM user
@@ -127,17 +127,17 @@ val sql = """
       AND age > 18
 """.trimIndent()
 
-// 正则里直接写 \d，不必写成 "\\d"
+// In regex you can write \d directly instead of "\\d"
 val phone = Regex("""1[3-9]\d{9}""")
 
-// 原始字符串里想输出美元符号，只能借助模板表达式
-val template = """总价: ${'$'}{total}""".trimMargin()
+// To output a dollar sign inside a raw string, you can only use a template expression
+val template = """Total: ${'$'}{total}""".trimMargin()
 ```
 
-`trimMargin()` 适合内容本身需要保留缩进的场景：
+`trimMargin()` fits scenarios where the content itself must preserve indentation:
 
 ```kotlin
-// 每行到 | 为止的空白与标记符会被删除，标记符之后的缩进原样保留
+// Whitespace and the marker up to | on each line are removed; indentation after the marker is preserved as-is
 val json = """
     |{
     |  "id": 1,
@@ -146,25 +146,25 @@ val json = """
 """.trimMargin()
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Fact |
 | --- | --- |
-| `"$a.b"` 插入了属性 | 只插入变量 `a`，`.b` 是字面量，必须写 `"${a.b}"` |
-| 模板拼接很快，随便用在循环里 | 每个模板建一个 `StringBuilder`，循环累积应改用 `buildString` 或 `joinToString` |
-| 原始字符串能转义美元符 | 原始字符串不处理任何转义，`\$` 会原样输出反斜杠，只能用 `${'$'}` |
-| `trimIndent()` 会删掉所有前导空白 | 它只删「所有非空白行的最小公共缩进」，某行缩进更浅时其余行会保留差额 |
-| `"%.2f".format(x)` 结果稳定 | 不传 `Locale` 时小数点符号随系统语言变化，服务端解析会失败 |
-| 模板里可以写复杂表达式 | 可以但不该：嵌套三元式或集合算子应当先提取成局部 `val`，否则可读性断崖下跌 |
+| `"$a.b"` interpolates a property | Only the variable `a` is interpolated; `.b` is literal. Write `"${a.b}"` |
+| Template concatenation is fast, so use it freely in loops | Each template creates a `StringBuilder`; loop accumulation should use `buildString` or `joinToString` |
+| Raw strings can escape the dollar sign | Raw strings process no escapes; `\$` outputs a backslash as-is, and only `${'$'}` works |
+| `trimIndent()` removes all leading whitespace | It only removes the "minimum common indentation of all non-blank lines"; if one line is less indented, the others keep the difference |
+| `"%.2f".format(x)` produces stable results | Without passing `Locale`, the decimal separator varies with the system language, and server-side parsing fails |
+| Complex expressions can be written in templates | They can, but should not: nested ternaries or collection operators should first be extracted into local `val`s, otherwise readability drops sharply |
 
-## 六、自测清单
+## 6. Self-Test Checklist
 
-- [ ] 能说出 `"$a.length"` 与 `"${a.length}"` 输出差异的原因。
-- [ ] 能写出在原始字符串中输出字面量 `$` 的两种位置（普通字符串 / 原始字符串）各自的写法。
-- [ ] 知道 `trimIndent()` 与 `trimMargin()` 在缩进处理上的区别，并能给出各自适用的一段文本。
-- [ ] 能解释为什么循环内用模板累加是 O(n²)，以及 `buildString` 为什么能避免。
+- [ ] I can explain why `"$a.length"` and `"${a.length}"` output different results.
+- [ ] I know how to output a literal `$` in both places — a regular string and a raw string.
+- [ ] I know the difference between `trimIndent()` and `trimMargin()` for indentation, and can give a sample text suited to each.
+- [ ] I can explain why accumulating with templates in a loop is O(n²) and why `buildString` avoids it.
 
-## 延伸阅读
+## Further Reading
 
-- 返回分区索引 [Kotlin 语言基础](/docs/kotlin)
-- 返回首页总览 [知识清单](/)
+- Back to section index [Kotlin Language Basics](/docs/kotlin)
+- Back to home overview [Knowledge Base](/)

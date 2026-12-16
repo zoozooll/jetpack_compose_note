@@ -1,108 +1,108 @@
 ---
-title: "类与构造细节：主构造、次构造与初始化顺序"
+title: "Classes & Constructors: Primary, Secondary, and Initialization Order"
 sidebar_position: 18
-sidebar_label: "类与构造细节"
-description: "讲清主构造函数、次构造函数、init 块与属性初始化器的真实执行顺序，以及由此产生的空值陷阱。"
+sidebar_label: "Classes & Constructors"
+description: "Explains the actual execution order of primary constructors, secondary constructors, init blocks, and property initializers — and the null-value traps this creates."
 ---
 
-# 类与构造细节
+# Classes & Constructors
 
-> 首页条目：**类与构造细节 —— 主/次构造函数、init 块执行顺序、属性初始化顺序**
+> Home entry: **Classes & Constructors — primary/secondary constructors, init block execution order, property initialization order**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. 主构造函数写在类头，它的参数**只有在被 `val`/`var` 修饰时才是属性**，否则仅是一段构造期可见的局部数据，可以在属性初始化器和 `init` 块中使用。
-2. 执行顺序严格是：**父类构造 → 属性初始化器与 `init` 块按书写顺序交替执行 → 次构造函数体**；次构造函数必须先 `this(...)` 或 `super(...)` 委托，委托完成前不能碰任何成员。
-3. 属性声明顺序决定初始化顺序，**声明在后面的属性在被初始化之前读到的是默认值**（`null` / `0` / `false`），这是最常见的运行期 bug 源。
+1. A primary constructor is written in the class header, and its parameters **are properties only when marked with `val`/`var`**. Otherwise they are just constructor-scoped local data that can be used in property initializers and `init` blocks.
+2. The execution order is strictly: **superclass construction → property initializers and `init` blocks interleaved in written order → secondary constructor body**. A secondary constructor must first delegate via `this(...)` or `super(...)`, and cannot touch any member before delegation completes.
+3. Property declaration order determines initialization order: **a property declared later, if read before it is initialized, yields its default value** (`null` / `0` / `false`). This is the most common source of runtime bugs.
 
-## 二、原理拆解
+## 2. Under the Hood
 
-### 四类构造元素的定位
+### The Roles of the Four Constructor Elements
 
-| 元素 | 写法 | 能否赋值 `val` 属性 | 执行时机 |
+| Element | Syntax | Can assign `val` properties | Execution timing |
 | --- | --- | --- | --- |
-| 主构造函数参数 | `class A(val x: Int)` | 能，直接声明属性 | 最先，参数已就绪 |
-| 属性初始化器 | `val y = x * 2` | 是属性本身 | 按声明顺序，晚于主构造参数 |
-| `init` 块 | `init { ... }` | 能，可执行校验逻辑 | 与属性初始化器同序，按出现位置 |
-| 次构造函数 | `constructor(x: Int) : this()` | 能 | 最晚，在委托目标完成后执行 |
+| Primary constructor parameters | `class A(val x: Int)` | Yes, directly declares properties | First; parameters are already available |
+| Property initializers | `val y = x * 2` | The property itself | In declaration order, after primary constructor parameters |
+| `init` blocks | `init { ... }` | Yes, can run validation logic | Same order as property initializers, by position of appearance |
+| Secondary constructors | `constructor(x: Int) : this()` | Yes | Last, executed after the delegated target finishes |
 
-### 为什么顺序是这样
+### Why the Order Works This Way
 
-Kotlin 把主构造函数体、属性初始化器和 `init` 块**合并成一个构造器字节码**。编译器按源码出现顺序把这些语句铺开，插入到父类构造器调用之后。因此：
+Kotlin **merges the primary constructor body, property initializers, and `init` blocks into a single constructor bytecode method**. The compiler spreads these statements in source order and inserts them after the superclass constructor call. Therefore:
 
-- 主构造参数在任何时候都可读（它们是构造器形参）；
-- 属性初始化器的右值若引用了**后面才声明的属性**，会读到该字段的 JVM 默认值；
-- `init` 块中调用 `open` 函数是危险的：子类覆写版本可能在子类字段初始化前被执行。
+- Primary constructor parameters are readable at any time (they are constructor parameters);
+- If the right-hand side of a property initializer references **a property declared later**, it reads the JVM default value of that field;
+- Calling an `open` function in an `init` block is dangerous: the subclass override may run before the subclass fields are initialized.
 
-### 次构造函数的三条规则
+### The Three Rules of Secondary Constructors
 
-| 规则 | 说明 |
+| Rule | Explanation |
 | --- | --- |
-| 必须委托 | 每个次构造函数必须以 `: this(...)` 或 `: super(...)` 开头 |
-| 委托表达式不能引用本类成员 | 因为此时实例尚未构造完成 |
-| 与主构造并存时的典型用途 | 提供默认参数、Java 互操作的多签名、从其他类型转换 |
+| Must delegate | Every secondary constructor must start with `: this(...)` or `: super(...)` |
+| Delegation expressions cannot reference members of this class | Because the instance has not finished being constructed yet |
+| Typical uses when coexisting with a primary constructor | Provide default arguments, multiple signatures for Java interop, conversion from other types |
 
-若只是想要默认值，优先用主构造的默认参数（`class A(val x: Int = 0)`），而不是写一堆次构造函数。
+If you just want default values, prefer primary constructor default arguments (`class A(val x: Int = 0)`) over writing a pile of secondary constructors.
 
-### 校验逻辑该放哪
+### Where Validation Belongs
 
-`init` 块是放置「构造即校验」的最佳位置，可以用 `require`（抛 `IllegalArgumentException`）和 `check`（抛 `IllegalStateException`）。注意：`require` 应在**所有依赖它的属性都初始化之后**再执行，否则校验的是尚未赋值的字段。
+The `init` block is the best place for "validate on construction": you can use `require` (throws `IllegalArgumentException`) and `check` (throws `IllegalStateException`). Note: `require` should run **after all properties it depends on have been initialized**, otherwise you are validating fields that have not been assigned yet.
 
-## 三、执行流程图
+## 3. Sequence Diagram
 
 ```mermaid
 sequenceDiagram
-    participant Caller as "调用方"
-    participant Sub as "子类构造器"
-    participant Super as "父类构造器"
-    participant Fields as "属性与 init 块"
+    participant Caller as "Caller"
+    participant Sub as "Subclass constructor"
+    participant Super as "Superclass constructor"
+    participant Fields as "Properties and init blocks"
     Caller->>Sub: "new Sub(arg)"
-    Sub->>Super: "先调用父类构造器"
-    Super-->>Sub: "父类字段初始化完成"
-    Sub->>Fields: "按声明顺序执行属性初始化器与 init 块"
-    Fields-->>Sub: "本类字段就绪"
-    Sub->>Sub: "执行主构造体剩余语句"
-    Sub-->>Caller: "返回可用实例"
-    Note over Sub,Fields: "次构造函数在委托完成后才执行自己的语句"
+    Sub->>Super: "Call superclass constructor first"
+    Super-->>Sub: "Superclass fields initialized"
+    Sub->>Fields: "Run property initializers and init blocks in declaration order"
+    Fields-->>Sub: "This class's fields are ready"
+    Sub->>Sub: "Run the remaining statements of the primary constructor body"
+    Sub-->>Caller: "Returns a usable instance"
+    Note over Sub,Fields: "A secondary constructor runs its own statements only after delegation completes"
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例：`init` 块读取了后面才声明的属性，永远拿到 `null`。
+Bad example: the `init` block reads a property declared later, so it always gets `null`.
 
 ```kotlin
 class UserProfile(name: String, rawAge: String) {
-    // 反例：这个 init 块在 nickname 初始化之前执行
+    // Bad example: this init block runs before nickname is initialized
     init {
-        // nickname 此刻还是 null，拼接结果变成 "null" 前缀
-        displayName = "用户：" + nickname
+        // nickname is still null here, so the concatenated result starts with "null"
+        displayName = "User: " + nickname
     }
 
-    val nickname: String = name.trim()   // 声明在后面，晚于上面的 init
+    val nickname: String = name.trim()   // Declared later, after the init block above
     var displayName: String = ""
 }
 ```
 
-正例一：把依赖关系按「数据流顺序」排列，让校验发生在数据就绪之后。
+Good example 1: order dependencies along the "data flow", so validation happens after the data is ready.
 
 ```kotlin
 class UserProfile(name: String, rawAge: String) {
-    // 1. 先初始化所有基础属性
+    // 1. Initialize all base properties first
     val nickname: String = name.trim()
     val age: Int = rawAge.toIntOrNull() ?: 0
 
-    // 2. 再初始化派生属性，此时上面两个字段一定已就绪
-    val displayName: String = "用户：$nickname"
+    // 2. Then initialize derived properties; the two fields above are guaranteed to be ready
+    val displayName: String = "User: $nickname"
 
-    // 3. 最后做构造期校验，require 抛 IllegalArgumentException
+    // 3. Finally run construction-time validation; require throws IllegalArgumentException
     init {
-        require(nickname.isNotEmpty()) { "昵称不能为空" }
-        require(age in 0..150) { "年龄超出范围：$age" }
+        require(nickname.isNotEmpty()) { "Nickname must not be empty" }
+        require(age in 0..150) { "Age out of range: $age" }
     }
 }
 ```
 
-正例二：主构造 + 次构造委托，把「多签名」收敛到一个真实构造路径上。
+Good example 2: a primary constructor plus secondary constructor delegation, funneling "multiple signatures" into one real construction path.
 
 ```kotlin
 class DownloadTask(
@@ -110,45 +110,45 @@ class DownloadTask(
     val retry: Int,
     val timeoutMs: Long,
 ) {
-    // 次构造只是语法糖，最终都会走主构造，校验逻辑只写一份
+    // The secondary constructor is just syntactic sugar; it ultimately goes through the primary constructor, so validation is written once
     constructor(url: String) : this(url, retry = 3, timeoutMs = 30_000L) {
-        println("使用默认参数创建任务：$url")
+        println("Creating task with default parameters: $url")
     }
 
     constructor(url: String, timeoutSeconds: Int) : this(url, 3, timeoutSeconds * 1000L)
 
     init {
-        // 三个入口共用这段校验
-        require(url.startsWith("http")) { "非法 URL：$url" }
+        // All three entry points share this validation
+        require(url.startsWith("http")) { "Invalid URL: $url" }
     }
 }
 
 fun main() {
-    val a = DownloadTask("https://a.com/f.zip")          // 走次构造
-    val b = DownloadTask("https://b.com/f.zip", 60)      // 走次构造
-    val c = DownloadTask("https://c.com/f.zip", 1, 5000) // 直接主构造
+    val a = DownloadTask("https://a.com/f.zip")          // Goes through the secondary constructor
+    val b = DownloadTask("https://b.com/f.zip", 60)      // Goes through the secondary constructor
+    val c = DownloadTask("https://c.com/f.zip", 1, 5000) // Calls the primary constructor directly
     println(listOf(a, b, c).map { it.timeoutMs })
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| 主构造参数自动成为属性 | 只有加 `val`/`var` 才是属性；纯参数只能在初始化器和 `init` 中使用，成员函数访问不到 |
-| `init` 块和属性初始化器的先后由位置决定但不重要 | 严格按书写顺序执行，`init` 读到后声明属性会拿到默认值 `null` / `0` |
-| 在 `init` 或构造器里调用 `open` 函数没问题 | 子类覆写版本可能读到子类尚未初始化的字段；用 `final` 方法或延迟到构造完成后调用 |
-| 次构造函数可以随意访问本类属性 | 委托调用完成前实例未构造，引用成员或调用 `this.method()` 都会编译报错 |
-| 多个 `init` 块只有第一个生效 | 全部按顺序执行，和属性初始化器混排 |
-| 用次构造函数提供默认值更好读 | 默认参数 `val x: Int = 0` 更简洁；次构造适合 Java 多签名与类型转换场景 |
+| Primary constructor parameters automatically become properties | Only those marked `val`/`var` become properties; plain parameters can only be used in initializers and `init` blocks, and are inaccessible to member functions |
+| The order of `init` blocks and property initializers depends on position but doesn't matter | They execute strictly in written order; an `init` block reading a later property gets the default `null` / `0` |
+| Calling `open` functions in `init` or a constructor is fine | A subclass override may read subclass fields that are not yet initialized; use `final` methods or defer the call until after construction |
+| Secondary constructors can freely access this class's properties | Before delegation completes the instance is unconstructed; referencing members or calling `this.method()` is a compile error |
+| Only the first `init` block takes effect when there are several | All of them execute in order, interleaved with property initializers |
+| Providing defaults via secondary constructors reads better | Default parameters `val x: Int = 0` are cleaner; secondary constructors suit Java multi-signature and type-conversion scenarios |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能按顺序说出「父类构造 → 属性初始化器 / init 块 → 次构造体」的执行链条。
-- [ ] 能解释为什么 `init` 块中读后声明的属性会得到 `null`，并写出修复方式。
-- [ ] 能说出次构造函数必须满足的委托规则，以及何时该改用默认参数。
-- [ ] 能说明在主构造期调用 `open` 成员的具体风险，并给出规避写法。
+- [ ] I can state the execution chain in order: "superclass constructor → property initializers / init blocks → secondary constructor body".
+- [ ] I can explain why an `init` block reading a later-declared property gets `null`, and write the fix.
+- [ ] I can state the delegation rules a secondary constructor must satisfy, and when to switch to default parameters.
+- [ ] I can explain the specific risk of calling `open` members during primary construction, and give a workaround.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

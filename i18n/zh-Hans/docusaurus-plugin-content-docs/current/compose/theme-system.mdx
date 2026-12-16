@@ -1,0 +1,210 @@
+---
+title: "主题系统：MaterialTheme 的三个维度"
+sidebar_position: 26
+sidebar_label: "主题系统"
+description: "讲清 colorScheme、typography、shapes 三套 token 的组织方式，以及动态取色的接入与回退策略。"
+---
+
+# 主题系统
+
+> 首页条目：**主题系统 —— MaterialTheme 的 colorScheme / typography / shapes、动态取色**
+
+## 一、核心结论
+
+1. `MaterialTheme` 只做三件事：把 `colorScheme`、`typography`、`shapes` 通过 `CompositionLocal` 下发到整棵子树。所有 Material 3 组件都从这三套 token 取值，所以**改主题不需要改组件**。
+2. 颜色要按**角色**使用，不要按色值使用：`primary` 是主操作色，`primaryContainer` 是主色容器，`surface` 是页面底色，`onSurface` 是页面文字色。把 `Color(0xFF6750A4)` 直接写进组件，暗色模式下必然出错。
+3. 动态取色是 Android 12（API 31）起的能力：`dynamicLightColorScheme(context)` / `dynamicDarkColorScheme(context)` 会从壁纸生成整套配色。必须做 **SDK 版本判断 + 品牌色回退**，否则低版本设备会拿到空实现或崩溃。
+
+## 二、原理拆解
+
+### ColorScheme 的角色分工
+
+| 角色 | 语义 | 典型使用位置 |
+| --- | --- | --- |
+| `primary` / `onPrimary` | 主操作色与其上的前景色 | `Button` 容器、FAB |
+| `primaryContainer` / `onPrimaryContainer` | 主色的低饱和容器 | 选中态、强调卡片 |
+| `secondary` / `tertiary` | 辅助色、第三强调色 | 次级按钮、标签 |
+| `error` / `onError` | 错误态 | 删除按钮、错误提示 |
+| `surface` / `onSurface` | 页面主体底色与文字 | `Scaffold` 默认底色 |
+| `surfaceVariant` / `onSurfaceVariant` | 次级容器与说明文字 | 卡片底、辅助说明 |
+| `outline` / `outlineVariant` | 描边 | `OutlinedTextField` 边框、分割线 |
+| `background` / `onBackground` | 旧版页面底色 | 新代码建议优先 `surface` 系列 |
+
+`lightColorScheme()` 与 `darkColorScheme()` 都允许只覆盖部分角色，未覆盖的取默认值。一套品牌色通常只需要改 `primary`、`secondary`、`tertiary` 加上它们的 `on*` 与 `*Container`。
+
+### Typography 的 15 个尺度
+
+| 分类 | 尺度 | 默认字号与字重 |
+| --- | --- | --- |
+| Display | `displayLarge` / `displayMedium` / `displaySmall` | 57 / 45 / 36 sp |
+| Headline | `headlineLarge` / `headlineMedium` / `headlineSmall` | 32 / 28 / 24 sp |
+| Title | `titleLarge` / `titleMedium` / `titleSmall` | 22 / 16 / 14 sp，Medium 字重 |
+| Body | `bodyLarge` / `bodyMedium` / `bodySmall` | 16 / 14 / 12 sp |
+| Label | `labelLarge` / `labelMedium` / `labelSmall` | 14 / 12 / 11 sp，Medium 字重 |
+
+修改时用 `Typography().copy(bodyLarge = ...)`，不要手写整个 `Typography` 实例。
+
+### Shapes 的五个档位
+
+| 档位 | 默认圆角 | 典型组件 |
+| --- | --- | --- |
+| `extraSmall` | 4dp | 小徽标、Chip |
+| `small` | 8dp | `TextField`、`Snackbar` |
+| `medium` | 12dp | `Card`、`FilledTonalButton` |
+| `large` | 16dp | `FloatingActionButton`、大卡片 |
+| `extraLarge` | 28dp | `ModalBottomSheet`、`AlertDialog` |
+
+### 动态取色的两条路径
+
+| 方案 | 需要 API | 优点 | 缺点 |
+| --- | --- | --- | --- |
+| 品牌色 `lightColorScheme(primary = ...)` | 无 | 视觉统一、可控 | 不随用户壁纸变化 |
+| `dynamicLightColorScheme(context)` | 31+ | 与系统个性化一致 | 低版本必须回退，品牌感弱 |
+
+实践上建议提供三档开关：跟随系统（动态）→ 品牌亮色 → 品牌暗色，默认"跟随系统"。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["AppTheme 被调用"] --> B{"darkTheme 参数来源"}
+    B -- "跟随系统" --> C["isSystemInDarkTheme 判断"]
+    B -- "用户手动指定" --> D["读取用户设置的状态"]
+    C --> E{"是否允许动态取色且 SDK 大于等于 31"}
+    D --> E
+    E -- "是" --> F["dynamicDarkColorScheme 或 dynamicLightColorScheme"]
+    E -- "否" --> G["品牌 darkColorScheme 或 lightColorScheme"]
+    F --> H["组成 ColorScheme"]
+    G --> H
+    H --> I["与 Typography、Shapes 一起注入 MaterialTheme"]
+    I --> J["组件通过 MaterialTheme.colorScheme 读取角色色"]
+    J --> K{"读取位置"}
+    K -- "组合阶段" --> L["重建颜色相关的组合逻辑"]
+    K -- "Modifier 绘制 lambda" --> M["只重绘，成本最低"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例把色值写死在组件里，并且在每个组件里各自判断暗色模式，主题切换后界面只变了一半。
+
+```kotlin
+// 反例：色值硬编码 + 每个组件各自判断暗色，切主题必然漏改
+@Composable
+fun BadCard(title: String) {
+    val isDark = isSystemInDarkTheme()          // 组件内重复判断
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = if (isDark) Color(0xFF1E1E1E) else Color(0xFFFFFFFF)
+        )
+    ) {
+        Text(text = title, color = if (isDark) Color(0xFFE0E0E0) else Color(0xFF222222))
+    }
+}
+```
+
+正例一给出完整的 `AppTheme`：动态取色 + 品牌色回退 + 亮暗切换。
+
+```kotlin
+// 正例一：一处定义主题，动态取色带 SDK 判断与回退
+private val LightColors = lightColorScheme(
+    primary = Color(0xFF6750A4),
+    onPrimary = Color(0xFFFFFFFF),
+    primaryContainer = Color(0xFFEADDFF),
+    secondary = Color(0xFF625B71),
+    tertiary = Color(0xFF7D5260),
+    error = Color(0xFFB3261E)
+)
+
+private val DarkColors = darkColorScheme(
+    primary = Color(0xFFD0BCFF),
+    onPrimary = Color(0xFF381E72),
+    primaryContainer = Color(0xFF4F378B),
+    secondary = Color(0xFFCCC2DC),
+    tertiary = Color(0xFFEFB8C8),
+    error = Color(0xFFF2B8B5)
+)
+
+@Composable
+fun AppTheme(
+    darkTheme: Boolean = isSystemInDarkTheme(),
+    dynamicColor: Boolean = true,
+    content: @Composable () -> Unit
+) {
+    val colorScheme = when {
+        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+            val context = LocalContext.current
+            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+        }
+        darkTheme -> DarkColors
+        else -> LightColors
+    }
+
+    MaterialTheme(
+        colorScheme = colorScheme,
+        typography = AppTypography,
+        shapes = AppShapes,
+        content = content
+    )
+}
+```
+
+正例二定制 `Typography` 与 `Shapes`，组件只按角色取色，不再出现任何色值。
+
+```kotlin
+// 正例二：用 copy 只改需要的尺度，组件按角色取色
+val AppTypography = Typography().copy(
+    titleLarge = TextStyle(
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 20.sp,
+        lineHeight = 28.sp,
+        letterSpacing = 0.sp
+    ),
+    bodyMedium = TextStyle(fontSize = 14.sp, lineHeight = 20.sp)
+)
+
+val AppShapes = Shapes(
+    extraSmall = RoundedCornerShape(4.dp),
+    small = RoundedCornerShape(8.dp),
+    medium = RoundedCornerShape(12.dp),
+    large = RoundedCornerShape(16.dp),
+    extraLarge = RoundedCornerShape(24.dp)
+)
+
+@Composable
+fun ThemedCard(title: String) {
+    Card(
+        shape = MaterialTheme.shapes.medium,
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant
+        )
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 直接写 `Color(0xFF...)` 更可控 | 绕过主题后暗色模式必然失效，应使用角色色或 `MaterialTheme.colorScheme` 派生 |
+| `background` 是页面底色首选 | Material 3 建议优先 `surface` 系列，`background` 是兼容旧版保留的角色 |
+| 动态取色在所有设备可用 | 仅 API 31+ 支持，必须做版本判断并回退到品牌色 |
+| 自定义 `Typography` 要从头 new 一个 | 用 `Typography().copy(...)` 只覆盖需要的尺度，其余保持默认 |
+| 可以在 `remember` 里读 `MaterialTheme` | 它是组合期属性，应在组合中读取后作为参数传入 |
+| 主题切换只影响颜色 | `typography` 与 `shapes` 同样在 `MaterialTheme` 中，切换主题三个维度都会变 |
+
+## 六、自测清单
+
+- [ ] 能列出至少 6 个 `ColorScheme` 角色，并说明 `primary` 与 `primaryContainer` 的使用差别。
+- [ ] 能写出一个带动态取色与 SDK 判断的 `AppTheme`。
+- [ ] 知道 `Typography` 与 `Shapes` 如何用 `copy` 局部定制，能在组件中按 token 取值。
+- [ ] 能解释为什么硬编码色值会在暗色模式下失效，以及 `background` 与 `surface` 的关系。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

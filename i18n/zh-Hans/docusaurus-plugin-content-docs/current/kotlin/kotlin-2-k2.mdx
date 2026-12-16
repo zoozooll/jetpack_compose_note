@@ -1,0 +1,217 @@
+---
+title: "Kotlin 2.x 与 K2：编译器重写、KMP 多平台共享与 Gradle Kotlin DSL"
+sidebar_position: 46
+sidebar_label: "Kotlin 2.x 与 K2"
+description: "讲清 K2 前端重写带来的编译速度与智能转换改进、Kotlin 2.0 的构建脚本迁移点、KMP 的 expect / actual 共享逻辑，以及 Gradle Kotlin DSL 的类型安全写法。"
+---
+
+# Kotlin 2.x 与 K2
+
+> 首页条目：**Kotlin 2.x 与 K2 —— K2 编译器、KMP 多平台共享逻辑、Gradle Kotlin DSL**
+
+## 一、核心结论
+
+1. K2 是**编译器前端的完全重写**（新的解析器 + 新的类型推断），Kotlin 2.0 起默认启用，官方给出的编译速度提升约为原来的 2 倍，并带来更强的智能转换与更一致的报错。
+2. Kotlin 2.0 的迁移重点是构建脚本：`kotlinOptions { jvmTarget = "17" }` 被 `compilerOptions { jvmTarget.set(JvmTarget.JVM_17) }` 取代；`kapt` 仍依赖 K1 前端生成桩，长期方案是迁移到 KSP。
+3. KMP（Kotlin Multiplatform）用 `expect` / `actual` 声明平台差异，`commonMain` 中的代码必须只依赖标准库与已发布的跨平台库；Gradle Kotlin DSL（`build.gradle.kts`）是唯一能完整使用类型安全访问器与版本目录的写法。
+
+## 二、原理拆解
+
+### 1. K2 改了什么
+
+编译流程可以粗分为**前端**（解析、解析符号、类型检查）与**后端**（生成 IR 与目标平台字节码）。K1 的前端基于一种被大量打补丁的旧架构，存在推断不一致与性能瓶颈；K2 用统一的数据流与解析器重写了前端：
+
+| 方面 | K1（1.x 时代） | K2（2.0+） |
+| --- | --- | --- |
+| 前端架构 | 增量修补，规则分散 | 重写，统一约束求解 |
+| 编译速度 | 基准 | 官方称约 2 倍提升 |
+| 智能转换 | lambda 内、`when` 中场景受限 | 覆盖更多场景，如捕获的 `val`、`when` 主体 |
+| 错误报告 | 有时级联报错 | 更聚焦，减少无意义的后续错误 |
+| 编译器插件 | 直接操作 K1 内部结构 | 需按新插件 API 迁移 |
+| kapt | 原生支持 | 仍依赖 K1 前端生成桩，建议迁 KSP |
+
+一个实际影响：很多依赖编译器内部 API 的第三方插件（旧版 lombok、部分 Gradle 插件）在 2.0 初期不兼容，升级时需要逐个确认。
+
+### 2. 各版本的关键变化
+
+| 版本 | 关键变化 | 迁移动作 |
+| --- | --- | --- |
+| 1.9 | 提供 `-language-version 2.0` 预览 K2 | 提前在 CI 打开 K2 试跑 |
+| 2.0 | K2 默认启用；`compilerOptions` 取代 `kotlinOptions` | 改写 `build.gradle.kts` 中的编译配置 |
+| 2.0 | `kotlin-android-extensions` 早已移除 | 全面改用 ViewBinding / Compose |
+| 2.1 | `when` 的 guard 条件等语法预览 | 需显式开启语言特性预览 |
+| 2.x | K2 覆盖 JVM / Native / JS / Wasm 全部后端 | 多平台项目要同步升级各 target 插件 |
+
+### 3. expect / actual 的约束
+
+| 规则 | 说明 |
+| --- | --- |
+| `expect` 只能声明，不能有实现 | 声明在 `commonMain`，每个 target 的 `xxxMain` 提供 `actual` |
+| 每个 target 都必须有 `actual` | 少一个就编译失败，除非用 `expect` 的可选实现声明 |
+| 签名必须完全一致 | 参数类型、返回类型、可空性、默认值都要匹配 |
+| `actual` 可以更具体 | 例如 `expect` 声明为 `Any`，`actual` 不收窄（收窄会破坏契约） |
+| 不能 `expect` 一个类并只实现部分成员 | 类级别的 `expect class` 需要在各平台完整实现 |
+| `commonMain` 只能用跨平台 API | 不能用 `java.*`、`android.*`，否则其他 target 编不过 |
+
+工程上更常见的做法是**"expect 一个接口 + 各平台 actual 实现"**，而不是 `expect` 具体类：这样平台实现可以任意组织，也便于用 DI 替换成假实现做测试。
+
+### 4. Gradle Kotlin DSL 的三点收益
+
+| 收益 | 具体表现 |
+| --- | --- |
+| 类型安全 | 属性名写错、类型不匹配在 ID 中即报错，不必等到构建失败 |
+| 自动补全 | `tasks.register<Jar>("x")` 能补全全部配置项，`.kts` 与 `buildSrc` 共享类型 |
+| 版本目录 | `gradle/libs.versions.toml` + `alias(libs.plugins.kotlin.android)`，版本集中管理 |
+
+代价是配置阶段需要编译脚本（比 Groovy 慢一点），首次配置或修改脚本后有明显延迟。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["Gradle 解析 build.gradle.kts"] --> B["应用 kotlin 插件并读取版本目录"]
+    B --> C["K2 前端：解析源码并做类型推断"]
+    C --> D{"源码是 commonMain 吗"}
+    D -- "是" --> E["只校验跨平台 API，生成 expect 声明"]
+    D -- "否" --> F["使用平台 API，匹配对应的 actual 实现"]
+    E --> G["生成 IR 中间表示"]
+    F --> G
+    G --> H{"目标平台"}
+    H -- "JVM" --> I["生成 JVM 字节码"]
+    H -- "Android" --> I
+    H -- "Native" --> J["生成 LLVM 产物"]
+    H -- "JS or Wasm" --> K["生成 JS 或 Wasm 产物"]
+    I --> L["打包并输出构建产物"]
+    J --> L
+    K --> L
+```
+
+## 四、代码：从问题写法到正确写法
+
+### 反例 1：Kotlin 2.x 还在用 kotlinOptions
+
+```kotlin
+// 反例：kotlinOptions 在 2.0 起被标记为废弃，配置不会生效到 compilerOptions
+android {
+    kotlinOptions {
+        jvmTarget = "17"
+        freeCompilerArgs += "-opt-in=kotlinx.coroutines.ExperimentalCoroutinesApi"
+    }
+}
+```
+
+### 反例 2：把 expect 当万能适配层，签名不一致
+
+```kotlin
+// 反例：expect 返回 String?，actual 写成 String，签名不一致直接编译失败
+// commonMain
+expect fun platformName(): String?
+// androidMain
+actual fun platformName(): String = "Android"   // 不匹配
+```
+
+### 正例 1：改用 compilerOptions
+
+```kotlin
+// Kotlin 2.0 推荐写法，类型安全且支持 JvmTarget 枚举
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
+        freeCompilerArgs.add("-opt-in=kotlinx.coroutines.ExperimentalCoroutinesApi")
+        // 需要严格空安全时可在 2.x 逐步开启
+        // extraWarnings.set(true)
+    }
+}
+```
+
+### 正例 2：expect 一个接口，各平台 actual 实现
+
+```kotlin
+// commonMain
+expect interface PlatformLogger {
+    fun log(tag: String, msg: String)
+}
+
+expect fun createLogger(): PlatformLogger
+```
+
+```kotlin
+// androidMain
+actual interface PlatformLogger { actual fun log(tag: String, msg: String) }
+
+actual fun createLogger(): PlatformLogger = object : PlatformLogger {
+    override fun log(tag: String, msg: String) = android.util.Log.d(tag, msg)
+}
+
+// iosMain（Kotlin/Native）结构与 androidMain 完全一致，只是底层换成 println
+```
+
+### 正例 3：commonMain 只依赖跨平台库
+
+```kotlin
+// commonMain：kotlinx 系列都是跨平台的，可以安全使用
+import kotlinx.coroutines.delay
+import kotlinx.serialization.Serializable
+
+@Serializable
+data class User(val id: String, val name: String)
+
+suspend fun fetchUser(): User {
+    delay(10)                    // 跨平台可用
+    return User("1", "Tom")
+}
+```
+
+### 正例 4：版本目录 + 类型安全访问器
+
+```toml
+# gradle/libs.versions.toml
+[versions]
+kotlin = "2.1.0"
+coroutines = "1.9.0"
+
+[libraries]
+kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
+
+[plugins]
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+kotlin-multiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }
+```
+
+```kotlin
+// build.gradle.kts：插件与依赖全部通过 libs 访问器，版本集中在一处
+plugins {
+    alias(libs.plugins.kotlin.android)
+}
+
+dependencies {
+    implementation(libs.kotlinx.coroutines.core)
+}
+
+tasks.register<Copy>("copyDebug") {
+    from(layout.buildDirectory.dir("outputs"))
+    into(layout.buildDirectory.dir("dist"))
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 升级到 2.0 只需改版本号 | 编译器插件、kapt 相关插件、Gradle 插件都可能有兼容问题，需要逐个确认 |
+| `kotlinOptions` 仍然生效 | 2.0 起应迁移到 `compilerOptions`，旧写法已废弃且部分配置不再透传 |
+| K2 只是速度更快 | 类型推断与智能转换行为也变了，某些原本能编过的代码可能报错，需按新规则修正 |
+| `commonMain` 里可以写 `java.*` | 只有 JVM target 能编译；iOS / JS target 会直接失败 |
+| `expect` 与 `actual` 签名可以有小差异 | 参数、返回值、可空性必须完全一致，`actual` 不能收窄类型 |
+| Groovy 与 Kotlin DSL 完全等价 | 能力接近，但只有 `.kts` 能用类型安全访问器与版本目录的 IDE 补全 |
+
+## 六、自测清单
+
+- [ ] 能说出 K2 重写的是编译器的哪一部分，以及它对插件生态的影响。
+- [ ] 知道 Kotlin 2.0 中 `kotlinOptions` 的替代写法，并能写出 `compilerOptions` 配置。
+- [ ] 能写出 `expect` / `actual` 的一组声明，并说明签名必须一致的具体含义。
+- [ ] 能解释版本目录（`libs.versions.toml`）解决了什么问题，以及它在 `.kts` 中的访问方式。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

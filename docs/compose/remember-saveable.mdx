@@ -1,34 +1,34 @@
 ---
-title: "remember 与 rememberSaveable：跨重组记忆与跨进程恢复"
+title: "remember and rememberSaveable: Remembering Across Recompositions and Restoring Across Process Death"
 sidebar_position: 5
-sidebar_label: "remember 与 rememberSaveable"
-description: "remember 把值绑到调用位置以跨重组存活，rememberSaveable 再进一步把值写进 Bundle，从而跨越配置变更与进程重建。"
+sidebar_label: "remember & rememberSaveable"
+description: "remember binds a value to its call site so it survives recomposition, while rememberSaveable goes further and writes the value into a Bundle, surviving configuration changes and process recreation."
 ---
 
-# remember 与 rememberSaveable
+# remember & rememberSaveable
 
-> 首页条目：**remember 与 rememberSaveable —— 跨重组记忆状态；Saveable 支持配置变更与进程恢复**
+> Home entry: **remember & rememberSaveable — remember state across recompositions; Saveable supports configuration changes and process restoration**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. `remember` 把值存进当前 group 的槽位表，键是**调用位置**（必要时加上 `key`）。只要这个 group 不从组合树中移除，值就一直存在；一旦该分支被移出组合，值就被丢弃，下次进入重新初始化。
-2. `rememberSaveable` 在 `remember` 之上多做一件事：通过 `SaveableStateRegistry` 把值编码进宿主的 `Bundle`。界面销毁重建（旋屏、切换深色模式、进程被系统杀死后恢复）时可以还原，这是 `remember` 做不到的。
-3. 能否保存取决于类型：`Int`、`String`、`Boolean`、`Parcelable`、`Serializable` 等可进 `Bundle` 的类型开箱即用；其他类型必须提供 `Saver`（`mapSaver` / `listSaver` / 自定义 `Saver`），否则运行时直接抛异常。
+1. `remember` stores the value in the current group's slot table, keyed by the **call site** (plus `key` when necessary). As long as the group is not removed from the composition tree, the value persists; once that branch leaves composition, the value is discarded and re-initialized the next time it enters.
+2. `rememberSaveable` does one extra thing on top of `remember`: it encodes the value into the host's `Bundle` through `SaveableStateRegistry`. It can restore state when the UI is destroyed and recreated (screen rotation, switching dark mode, recovering after the process is killed by the system), which `remember` cannot do.
+3. Whether a value can be saved depends on its type: types that fit in a `Bundle` such as `Int`, `String`, `Boolean`, `Parcelable`, and `Serializable` work out of the box; any other type must provide a `Saver` (`mapSaver` / `listSaver` / a custom `Saver`), otherwise it throws an exception at runtime.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 三者的生命周期边界
+### 2.1 Lifecycle Boundaries of the Three
 
-| 机制 | 跨重组 | 跨配置变更 | 进程被杀后恢复 | 存储位置 | 典型用途 |
+| Mechanism | Across Recompositions | Across Configuration Changes | Restored After Process Death | Storage Location | Typical Use |
 | --- | --- | --- | --- | --- | --- |
-| `remember` | 是 | 否 | 否 | 槽位表 | 临时状态、派生缓存、`LazyListState` |
-| `rememberSaveable` | 是 | 是 | 是 | 槽位表 + `Bundle` | 输入框内容、滚动位置、Tab 选中项 |
-| `ViewModel` | 是 | 是 | 否（除非配合 `SavedStateHandle`） | `ViewModelStore` | 业务状态、请求结果 |
-| `SavedStateHandle` | 是 | 是 | 是 | `Bundle` | 需要在重建后还原的业务参数 |
+| `remember` | Yes | No | No | Slot table | Temporary state, derived cache, `LazyListState` |
+| `rememberSaveable` | Yes | Yes | Yes | Slot table + `Bundle` | Input field content, scroll position, selected Tab |
+| `ViewModel` | Yes | Yes | No (unless paired with `SavedStateHandle`) | `ViewModelStore` | Business state, request results |
+| `SavedStateHandle` | Yes | Yes | Yes | `Bundle` | Business parameters that must be restored after recreation |
 
-容量是选型的分水岭：`Bundle` 走 Binder 传输，整个进程共享约 1MB 的事务缓冲，往里塞大对象会直接 `TransactionTooLargeException`。
+Capacity is the dividing line for choosing: `Bundle` goes through Binder transport, and the whole process shares roughly a 1MB transaction buffer; stuffing large objects into it directly causes `TransactionTooLargeException`.
 
-### 2.2 rememberSaveable 的签名与 inputs
+### 2.2 The Signature and inputs of rememberSaveable
 
 ```text
 rememberSaveable(
@@ -39,64 +39,64 @@ rememberSaveable(
 ): T
 ```
 
-- `inputs`：与 `remember` 的 key 语义一致，任一输入变化就**丢弃旧值并重新初始化**——注意它不会"自动把输入写回保存值"，这是最容易误解的地方。
-- `saver`：默认 `autoSaver()`，要求 `T` 本身可被 `Bundle` 打包。
-- `key`：同一组合位置上有多个 saveable 值时用于区分，避免冲突。
+- `inputs`: has the same semantics as `remember`'s key—whenever any input changes, the **old value is discarded and re-initialized**—note that it does not "automatically write the input back to the saved value", which is the most easily misunderstood part.
+- `saver`: defaults to `autoSaver()`, which requires `T` itself to be packable into a `Bundle`.
+- `key`: used to distinguish multiple saveable values at the same composition position and avoid conflicts.
 
-### 2.3 Saver 的三种写法
+### 2.3 The Three Ways to Write a Saver
 
-| 写法 | 签名 | 适用场景 |
+| Approach | Signature | Use Case |
 | --- | --- | --- |
-| `Saver` 自定义 | `Saver(save = { value -> Any }, restore = { Any -> T? })` | 需要精确控制序列化，或只保存部分字段 |
-| `listSaver` | `listSaver(save = { it.toList() }, restore = { it.toX() })` | 对象可拆成若干个可打包的标量 |
-| `mapSaver` | `mapSaver(save = { mapOf("k" to it.v) }, restore = { it["k"] as T })` | 字段较多、需要按名访问 |
+| Custom `Saver` | `Saver(save = { value -> Any }, restore = { Any -> T? })` | Need precise control over serialization, or to save only some fields |
+| `listSaver` | `listSaver(save = { it.toList() }, restore = { it.toX() })` | The object can be split into several packable scalars |
+| `mapSaver` | `mapSaver(save = { mapOf("k" to it.v) }, restore = { it["k"] as T })` | Many fields that need to be accessed by name |
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 sequenceDiagram
-    participant U as 用户旋屏
+    participant U as User rotates screen
     participant A as Activity
     participant R as SaveableStateRegistry
     participant C as Composable
-    U->>A: 触发配置变更，Activity 重建
-    A->>R: performSave，把所有 rememberSaveable 值写入 Bundle
-    A->>C: 旧组合离开，onDispose 执行，协程取消
-    A->>A: 新 Activity 实例创建
-    A->>R: performRestore，从 Bundle 读回快照
-    R->>C: 新组合在相同位置消费还原值
-    C-->>U: 输入框内容与选中项保持不变
+    U->>A: Triggers a configuration change, Activity recreates
+    A->>R: performSave writes all rememberSaveable values into the Bundle
+    A->>C: Old composition leaves, onDispose runs, coroutines cancel
+    A->>A: New Activity instance is created
+    A->>R: performRestore reads the snapshot back from the Bundle
+    R->>C: New composition consumes the restored values at the same positions
+    C-->>U: Input content and selected item remain unchanged
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Bad to Good
 
-反例演示两种失败：该用 saveable 却用了 `remember`，以及把不可打包的对象直接丢给 `rememberSaveable`。
+The bad examples demonstrate two failures: using `remember` where saveable is needed, and handing a non-packable object directly to `rememberSaveable`.
 
 ```kotlin
-// 反例 1：输入框内容只存在槽位表里，旋屏后丢失
+// Bad example 1: input content only lives in the slot table, lost after screen rotation
 @Composable
 fun BadSearchField() {
-    var keyword by remember { mutableStateOf("") }   // 配置变更后回到空字符串
+    var keyword by remember { mutableStateOf("") }   // resets to an empty string after configuration change
     TextField(value = keyword, onValueChange = { keyword = it })
 }
 
-// 反例 2：自定义类型不可打包，rememberSaveable 运行时报错
+// Bad example 2: the custom type is not packable, rememberSaveable throws at runtime
 data class Filter(val keyword: String, val minStars: Int)
 
 @Composable
 fun BadFilter() {
-    // 崩溃：Filter cannot be saved using the current SaveableStateRegistry
+    // Crash: Filter cannot be saved using the current SaveableStateRegistry
     val filter = rememberSaveable { mutableStateOf(Filter("", 0)) }
     Text(text = filter.value.keyword)
 }
 ```
 
-正例一是给自定义类型补 `Saver`，只序列化真正需要的标量。
+Good example 1 adds a `Saver` for the custom type, serializing only the scalars that are truly needed.
 
 ```kotlin
-// 正例 1：用 listSaver 把 data class 拆成可打包的标量
+// Good example 1: use listSaver to split the data class into packable scalars
 val FilterSaver = listSaver<Filter, Any>(
-    save = { listOf(it.keyword, it.minStars) },      // 只保存必要字段
+    save = { listOf(it.keyword, it.minStars) },      // save only the necessary fields
     restore = { Filter(it[0] as String, it[1] as Int) },
 )
 
@@ -105,57 +105,57 @@ fun GoodFilter() {
     var filter by rememberSaveable(stateSaver = FilterSaver) {
         mutableStateOf(Filter("", 0))
     }
-    // 旋屏、切主题、进程重建后都能还原
+    // Restored after screen rotation, theme changes, and process recreation
     Text(text = "${filter.keyword} / ${filter.minStars}")
 }
 ```
 
-正例二一并演示两件事：`inputs` 用于"参数变化就重置"，而"重建后要还原的框架状态"应交给自带 `Saver` 的实现。
+Good example 2 demonstrates two things at once: `inputs` is for "reset when the parameter changes", while "framework state that must be restored after recreation" should be handed to an implementation that comes with its own `Saver`.
 
 ```kotlin
-// 正例 2：Tab 切换时重置内部草稿，用 inputs 显式表达"参数变了就重置"
+// Good example 2: reset the internal draft when the Tab changes; use inputs to express "reset when the param changes"
 @Composable
 fun NoteEditor(tabId: String) {
-    // tabId 变化 → 丢弃旧草稿，按新 tab 重新初始化；同时仍然享受保存/恢复能力
+    // tabId changes → discard the old draft and re-initialize for the new tab; still gets save/restore capability
     var draft by rememberSaveable(tabId) { mutableStateOf("") }
 
     TextField(
         value = draft,
         onValueChange = { draft = it },
-        label = { Text("正在编辑 $tabId") },
+        label = { Text("Editing $tabId") },
     )
 }
 
-// 延伸：区分"要保存的小状态"与"不必保存的重状态"
+// Extension: distinguish "small state worth saving" from "heavy state not worth saving"
 @Composable
 fun NoteListScreen(items: List<Note>) {
-    // LazyListState 自带 Saver，rememberSaveable 可直接保存滚动位置
-    val listState = rememberLazyListState()          // 内部即为 rememberSaveable 实现
-    // 大列表来自 ViewModel，不进 Bundle；只有索引这类标量才适合保存
+    // LazyListState comes with its own Saver, so rememberSaveable can save the scroll position directly
+    val listState = rememberLazyListState()          // internally implemented with rememberSaveable
+    // Large lists come from the ViewModel and do not go into the Bundle; only scalars like indices are worth saving
     LazyColumn(state = listState) {
         items(items) { note -> Text(note.title) }
     }
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| "`rememberSaveable` 会自动把新值写回保存槽" | 它只在保存时机写一次；`inputs` 变化触发的是**重新初始化**，不是回写 |
-| "所有状态都该用 `rememberSaveable`" | 存进 `Bundle` 有 Binder 成本；大对象、临时缓存、可从数据源重算的值应该用 `remember` 或 ViewModel |
-| "`rememberSaveable` 能替代 ViewModel" | 它只覆盖"界面重建后还要的小状态"，请求中、业务逻辑、协程作用域仍需 ViewModel |
-| "`remember` 的 key 可以随便省略" | 同一位置多次调用时 key 用于区分身份；列表项必须靠 `key` 或 `items(key = ...)` 保证状态不串位 |
-| "给了 `Saver` 就一定能存任意对象" | `save` 返回的值本身仍必须可进 `Bundle`，返回 `Bitmap` 依旧会崩 |
-| "进程被杀后 `rememberSaveable` 一定能恢复" | 依赖宿主保存了状态；`Activity` 被 `finish`、或宿主未实现状态保存时不会恢复 |
+| "`rememberSaveable` automatically writes new values back to the saved slot" | It only writes once at save time; a change in `inputs` triggers **re-initialization**, not write-back |
+| "All state should use `rememberSaveable`" | Writing into a `Bundle` has Binder cost; large objects, temporary caches, and values recomputable from a data source should use `remember` or a ViewModel |
+| "`rememberSaveable` can replace a ViewModel" | It only covers "small state still needed after UI recreation"; in-flight requests, business logic, and coroutine scopes still need a ViewModel |
+| "The key of `remember` can be omitted freely" | When called multiple times at the same position, the key distinguishes identity; list items must rely on `key` or `items(key = ...)` to keep state aligned |
+| "With a `Saver` you can save any object" | The value returned by `save` must still fit into a `Bundle`; returning a `Bitmap` will still crash |
+| "`rememberSaveable` always restores after process death" | It depends on the host having saved the state; it will not restore if the `Activity` was `finish`ed or the host did not implement state saving |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能画出 `remember`、`rememberSaveable`、`ViewModel` 三者在"跨重组 / 跨配置变更 / 跨进程"上的覆盖矩阵。
-- [ ] 能写出一个 `listSaver` 或 `mapSaver`，把自定义 `data class` 变成可保存状态。
-- [ ] 能解释 `inputs` 变化时到底发生了什么，以及它与"自动回写"的区别。
-- [ ] 知道 `Bundle` 的容量风险，能判断某份状态该放 `remember`、`rememberSaveable` 还是 `ViewModel`。
+- [ ] Can draw the coverage matrix of `remember`, `rememberSaveable`, and `ViewModel` across "recomposition / configuration change / process death".
+- [ ] Can write a `listSaver` or `mapSaver` to turn a custom `data class` into saveable state.
+- [ ] Can explain what actually happens when `inputs` changes, and how it differs from "automatic write-back".
+- [ ] Know the capacity risk of `Bundle`, and can decide whether a piece of state belongs in `remember`, `rememberSaveable`, or a `ViewModel`.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

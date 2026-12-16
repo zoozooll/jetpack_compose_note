@@ -1,0 +1,220 @@
+---
+title: "下拉刷新：PullToRefreshBox 与刷新状态的一致性"
+sidebar_position: 47
+sidebar_label: "下拉刷新"
+description: "Material3 的 PullToRefreshBox 通过嵌套滚动驱动，isRefreshing 必须由数据层驱动，否则会出现重复请求与指示器卡死。"
+---
+
+# 下拉刷新
+
+> 首页条目：**下拉刷新 —— PullToRefreshBox 加 M3 下拉刷新组件，状态必须由数据层驱动**
+
+## 一、核心结论
+
+1. Material3 现役 API 是 `PullToRefreshBox(isRefreshing, onRefresh, state, indicator, content)` 与 `rememberPullToRefreshState()`，均标注 `@ExperimentalMaterial3Api`。旧写法 `Modifier.pullToRefresh(...)` 加独立指示器已在 1.3 起被取代。
+2. 手势不是"监听手指位移"，而是走**嵌套滚动（nested scroll）**：只有内容真的滚到顶部后继续下拉才会触发。因此内容必须可滚动，静态布局要套 `verticalScroll` 才能拉动。
+3. `isRefreshing` 必须是**数据层的真实状态**（来自 ViewModel 的 `isLoading`），不能在本地 `remember` 一个布尔量糊弄。否则会出现"指示器转了但数据没回来"或"刷新期间又被拉一次发出第二个请求"。
+
+## 二、原理拆解
+
+### 2.1 四种实现路线
+
+| 方案 | 依赖 | 可控性 | 现状 |
+| --- | --- | --- | --- |
+| `PullToRefreshBox` | `material3` 1.3+ | 高，可换指示器 | 推荐 |
+| `Modifier.pullToRefresh` + `PullToRefreshIndicator` | `material3` 1.2 | 中，需自行叠层 | 已被 `PullToRefreshBox` 取代 |
+| `Modifier.pullRefresh` + `rememberPullRefreshState` | `material`（M2） | 中 | 仅 M2 项目使用 |
+| 自行基于 `nestedScroll` 实现 | 无 | 最高 | 需要自己处理回弹与阈值，成本高 |
+
+### 2.2 关键参数与状态字段
+
+| 名称 | 类型 | 说明 |
+| --- | --- | --- |
+| `isRefreshing` | `Boolean` | 是否显示刷新中，应绑定数据层 |
+| `onRefresh` | `() -> Unit` | 越过阈值后触发一次，内部已做去重 |
+| `state` | `PullToRefreshState` | 由 `rememberPullToRefreshState()` 创建，可读 `distanceFraction` |
+| `indicator` | `@Composable BoxScope.() -> Unit` | 自定义指示器，默认 `PullToRefreshDefaults.Indicator` |
+| `state.progress` | `Float` | 0 到 1 的拉动进度，可用于自定义旋转与缩放 |
+| `state.distanceFraction` | `Float` | 相对阈值的距离比例 |
+
+### 2.3 嵌套滚动为什么重要
+
+`PullToRefreshBox` 在内部挂了一个 `NestedScrollConnection`：先让子级消费滚动（`onPreScroll`），子级滚不动时把剩余位移交回来（`onPostScroll`），累积到阈值就回调 `onRefresh`。这解释了三个现象：
+
+- 列表不在顶部时下拉只滚动列表，不触发刷新；
+- 内容不可滚动时收不到任何滚动事件，手势无效；
+- 横向滚动组件（`HorizontalPager`）不会误触发，因为轴不同。
+
+### 2.4 为什么状态必须在数据层
+
+`onRefresh` 只负责"通知"，不负责"等待"。框架无法知道你什么时候刷新完，`isRefreshing` 由你回传。若在 UI 里 `remember { mutableStateOf(false) }` 再用 `LaunchedEffect` 延时复位，就会出现：请求比延时慢 → 指示器提前消失；请求比延时快 → 指示器多转几秒；期间用户再拉 → 两个请求并发。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["手指下拉，列表已滚到顶部"] --> B["嵌套滚动把剩余位移交给 PullToRefreshBox"]
+    B --> C["state.distanceFraction 累积增加"]
+    C --> D{"是否越过触发阈值"}
+    D -- "否" --> E["松手回弹到原位，不触发刷新"]
+    D -- "是" --> F["回调 onRefresh 一次"]
+    F --> G["ViewModel 置 isRefreshing 为 true 并发起请求"]
+    G --> H["指示器进入旋转态"]
+    H --> I{"请求是否结束"}
+    I -- "否" --> H
+    I -- "是" --> J["数据层置 isRefreshing 为 false"]
+    J --> K["指示器收起，列表展示新数据"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例在 UI 里自己管布尔量与延时复位，刷新期间还能再拉一次，指示器与实际网络状态脱钩。
+
+```kotlin
+// 反例：本地布尔量 + 固定延时，状态与真实请求无关
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun BadFeedScreen(items: List<String>, onReload: () -> Unit) {
+    var refreshing by remember { mutableStateOf(false) }   // 本地状态，无人同步
+    PullToRefreshBox(
+        isRefreshing = refreshing,
+        onRefresh = {
+            refreshing = true
+            onReload()                                     // 发起后可重复触发
+            // 用固定延时假装请求结束，快慢都不对
+        },
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        LazyColumn { items(items) { Text(it) } }
+    }
+}
+```
+
+正例一：`isRefreshing` 来自 ViewModel，界面只做纯渲染。
+
+```kotlin
+// 正例 1：刷新状态由 ViewModel 持有，UI 无状态
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun FeedScreen(
+    items: List<FeedItem>,
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    PullToRefreshBox(
+        isRefreshing = isRefreshing,   // 数据层真实状态，请求结束自动收起
+        onRefresh = onRefresh,         // 只上报意图，不自己改状态
+        modifier = modifier.fillMaxSize(),
+    ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            items(items, key = { it.id }) { item ->
+                FeedRow(item)
+            }
+        }
+    }
+}
+
+// ViewModel 侧：用防抖保证同一时刻只有一个刷新在跑
+class FeedViewModel(private val repo: FeedRepository) : ViewModel() {
+    private val _isRefreshing = MutableStateFlow(false)
+    val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
+
+    fun refresh() {
+        if (_isRefreshing.value) return      // 二次下拉直接忽略
+        viewModelScope.launch {
+            _isRefreshing.value = true
+            runCatching { repo.load() }
+            _isRefreshing.value = false      // 无论成功失败都要复位
+        }
+    }
+}
+```
+
+正例二：自定义指示器，用 `state.progress` 做缩放与旋转，视觉更贴合品牌。
+
+```kotlin
+// 正例 2：自定义 indicator，读取 progress 做连续反馈
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun BrandPullToRefresh(
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val state = rememberPullToRefreshState()
+    PullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = onRefresh,
+        state = state,
+        modifier = Modifier.fillMaxSize(),
+        indicator = {
+            // progress 为 0 到 1，越接近阈值越大
+            val scale = 0.6f + 0.4f * state.progress
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 12.dp)
+                    .size(40.dp)
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        alpha = state.progress.coerceIn(0f, 1f)
+                    },
+                shape = CircleShape,
+                tonalElevation = 3.dp,
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    if (isRefreshing) {
+                        CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Default.ArrowDownward, contentDescription = null)
+                    }
+                }
+            }
+        },
+        content = content,
+    )
+}
+```
+
+正例三：内容本身不可滚动时，补一个 `verticalScroll`，否则手势完全收不到。
+
+```kotlin
+// 正例 3：静态内容也要可滚动，嵌套滚动才有位移可交
+PullToRefreshBox(isRefreshing = isRefreshing, onRefresh = onRefresh) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),  // 关键：让内容可滚动
+    ) {
+        ProfileHeader()
+        SettingsSection()
+    }
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| "在 UI 里 `remember` 一个 `refreshing` 就行" | 指示器会与真实请求脱钩，出现提前收起或永远转圈 |
+| "`onRefresh` 里可以放心连点" | 若 `isRefreshing` 未真实置位，可并发发起多次请求；应在数据层加防抖 |
+| "静态页面也能下拉" | 嵌套滚动需要内容可滚动，静态布局要套 `verticalScroll` |
+| "列表不在顶部也会触发刷新" | 只有子级消费不完的位移才会上交，未到顶部时优先滚动列表 |
+| "自定义 indicator 不用管 state" | 不读 `state.progress` 就没有跟随手感，只能用固定动画 |
+
+## 六、自测清单
+
+- [ ] 能说出 `PullToRefreshBox` 的四个主要参数，并说明 `isRefreshing` 应该来自哪里。
+- [ ] 能解释嵌套滚动如何决定"到顶才触发"，并举出一个手势失效的场景。
+- [ ] 能写出带防抖的刷新 ViewModel 片段，包含异常情况下的状态复位。
+- [ ] 能用 `state.progress` 自定义一个指示器的缩放或透明度。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

@@ -1,138 +1,138 @@
 ---
-title: "无障碍支持：contentDescription、semantics 与语义合并"
+title: "Accessibility: contentDescription, semantics, and semantic merging"
 sidebar_position: 37
-sidebar_label: "无障碍支持"
-description: "讲清内容描述与语义属性的分工、mergeDescendants 的合并规则，以及 heading、stateDescription、customActions 的实用写法。"
+sidebar_label: "Accessibility"
+description: "Clarifies the division of labor between content descriptions and semantic properties, the merging rules of mergeDescendants, and practical patterns for heading, stateDescription, and customActions."
 ---
 
-# 无障碍支持
+# Accessibility
 
-> 首页条目：**无障碍支持 —— contentDescription、semantics、mergeDescendants、heading()**
+> Home entry: **Accessibility — contentDescription, semantics, mergeDescendants, heading()**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. `contentDescription` 解决"这个没有文字的图形是什么"，`semantics { }` 解决"这个控件是什么角色、什么状态、能做什么操作"。前者是后者的一个属性，只给图标写描述而不给容器标 `role`，读屏仍会把它念成"按钮 未加标签"之外的一团模糊信息。
-2. `mergeDescendants = true` 把子树里的文本、状态合并成**一个**可聚焦节点，这是"一行卡片里三行文字只被读一次"的关键。`Modifier.clickable` 已经默认做了合并，但如果用 `pointerInput` 或自定义容器，就必须手动加。
-3. 语义是**贴在语义树上的属性集**，读屏按语义树遍历而不是按视图树。所以 `Modifier.clearAndSetSemantics { }` 能彻底屏蔽子节点的噪音（比如评分星星），而 `Modifier.semantics { }` 只是叠加，不会覆盖已有的子节点语义。
+1. `contentDescription` answers "what is this graphic that has no text", while `semantics { }` answers "what role is this control, what state is it in, and what actions can it perform". The former is one attribute of the latter; if you only describe an icon without giving its container a `role`, a screen reader will still read it as a vague blob rather than a "button, unlabeled".
+2. `mergeDescendants = true` merges the text and states in a subtree into **a single** focusable node, which is the key to "three lines of text in a card row are read only once". `Modifier.clickable` already merges by default, but if you use `pointerInput` or a custom container, you must add it manually.
+3. Semantics is a **set of attributes attached to the semantics tree**, and screen readers traverse the semantics tree rather than the view tree. That is why `Modifier.clearAndSetSemantics { }` can completely suppress noise from child nodes (such as rating stars), whereas `Modifier.semantics { }` only layers on top and does not overwrite existing child semantics.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 语义相关的修饰符
+### Semantics-related modifiers
 
-| 修饰符 | 是否合并子节点 | 是否清除已有属性 | 典型用途 |
+| Modifier | Merges descendants | Clears existing attributes | Typical use |
 | --- | --- | --- | --- |
-| `Modifier.semantics { }` | 否（默认 `mergeDescendants = false`） | 否，叠加 | 补充 `contentDescription`、`role`、`stateDescription` |
-| `Modifier.semantics(mergeDescendants = true) { }` | 是 | 否 | 让一行复杂卡片作为一个节点被朗读 |
-| `Modifier.clearAndSetSemantics { }` | 是（清空后重设） | 是 | 屏蔽装饰性内容，自己定义唯一语义 |
-| `Modifier.testTag("x")` | 否 | 否 | 测试定位，不参与读屏朗读 |
-| `Modifier.clickable { }` | 是（隐式开启） | 否 | 附带 `onClick` 动作与 `Role` 提示 |
+| `Modifier.semantics { }` | No (default `mergeDescendants = false`) | No, layers on top | Add `contentDescription`, `role`, `stateDescription` |
+| `Modifier.semantics(mergeDescendants = true) { }` | Yes | No | Let a complex card row be announced as a single node |
+| `Modifier.clearAndSetSemantics { }` | Yes (clears then resets) | Yes | Suppress decorative content and define a single semantic of your own |
+| `Modifier.testTag("x")` | No | No | Test targeting, not involved in screen reader announcements |
+| `Modifier.clickable { }` | Yes (implicitly enabled) | No | Adds an `onClick` action and a `Role` hint |
 
-判断顺序很简单：**要"加"就用 `semantics`，要"替"就用 `clearAndSetSemantics`，要"合"就开 `mergeDescendants`。**
+The decision order is simple: **to "add", use `semantics`; to "replace", use `clearAndSetSemantics`; to "merge", turn on `mergeDescendants`.**
 
-### 常用语义属性
+### Common semantic properties
 
-| 属性 | 类型 | 作用 |
+| Property | Type | Purpose |
 | --- | --- | --- |
-| `contentDescription` | `String?` | 无文字控件的描述，**会替换**子节点朗读内容 |
+| `contentDescription` | `String?` | Description for controls without text; **replaces** the spoken content of child nodes |
 | `role` | `Role?` | `Button` / `Checkbox` / `Switch` / `Tab` / `RadioButton` / `Image` / `DropdownList` |
-| `stateDescription` | `String?` | 状态文本，如"已选中""40% 电量" |
-| `heading()` | 函数 | 标记为标题，读屏支持按标题跳转 |
-| `disabled()` | 函数 | 声明为禁用态 |
-| `liveRegion` | `LiveRegionMode` | `Polite` / `Assertive`，内容变化时主动播报 |
-| `customActions` | `List<CustomAccessibilityAction>` | 附加操作，如"标记为已读"、"删除" |
-| `isTraversalGroup` / `traversalIndex` | `Boolean` / `Float` | 控制读屏遍历顺序 |
-| `testTag` | `String` | 测试用标识 |
+| `stateDescription` | `String?` | State text, such as "Selected" or "40% battery" |
+| `heading()` | function | Marks the node as a heading so screen readers can navigate by heading |
+| `disabled()` | function | Declares the disabled state |
+| `liveRegion` | `LiveRegionMode` | `Polite` / `Assertive`, proactively announces content changes |
+| `customActions` | `List<CustomAccessibilityAction>` | Extra actions, such as "Mark as read" or "Delete" |
+| `isTraversalGroup` / `traversalIndex` | `Boolean` / `Float` | Controls screen reader traversal order |
+| `testTag` | `String` | Test identifier |
 
-### 合并与拆分怎么权衡
+### Weighing merging against splitting
 
-| 场景 | 建议 | 理由 |
+| Scenario | Recommendation | Reason |
 | --- | --- | --- |
-| 可点击的列表项，内部多行文字 | 开启合并，一个节点 | 用户按一次就能听到完整信息 |
-| 一列独立的按钮 | 每个按钮单独成节点 | 合并后无法单独聚焦与点击 |
-| 评分星星（纯装饰） | `clearAndSetSemantics` 设成"评分 4.5 分" | 避免读出五颗星五遍 |
-| 进度条 | `progressBarRangeInfo` + `stateDescription` | 读屏需要百分比而不是像素 |
-| 页面大标题 | `heading()` | 支持"按标题浏览"快捷导航 |
+| Clickable list item with multiple lines of text | Enable merging, one node | One focus gesture gives the user the complete information |
+| A column of independent buttons | Each button as its own node | Merging would make individual focus and clicks impossible |
+| Rating stars (purely decorative) | Use `clearAndSetSemantics` to set "Rating 4.5 out of 5" | Avoid reading five stars five times |
+| Progress bar | `progressBarRangeInfo` + `stateDescription` | Screen readers need a percentage, not pixels |
+| Page main title | `heading()` | Enables quick "browse by heading" navigation |
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["组合生成 LayoutNode 树"] --> B["每个 Modifier.semantics 向 SemanticsConfiguration 写入属性"]
-    B --> C{"该节点开启了 mergeDescendants 吗"}
-    C -- "否" --> D["作为独立语义节点留在语义树"]
-    C -- "是" --> E["向下收集子节点的文本与状态"]
-    E --> F["子节点语义被吸收 不再单独可聚焦"]
-    F --> G["生成一个合并后的 SemanticsNode"]
-    D --> H["读屏按语义树遍历"]
+    A["Composition builds the LayoutNode tree"] --> B["Each Modifier.semantics writes properties to SemanticsConfiguration"]
+    B --> C{"Does this node enable mergeDescendants?"}
+    C -- "No" --> D["Stays in the semantics tree as an independent node"]
+    C -- "Yes" --> E["Collect text and states from child nodes downward"]
+    E --> F["Child semantics are absorbed and no longer independently focusable"]
+    F --> G["Produce one merged SemanticsNode"]
+    D --> H["Screen reader traverses the semantics tree"]
     G --> H
-    H --> I{"节点有 role 与动作吗"}
-    I -- "有" --> J["播报 角色 加 描述 加 状态 并提示可操作"]
-    I -- "无" --> K["只播报文本 用户不知道能做什么"]
-    J --> L{"用户执行无障碍操作 如双击 或上滑"}
-    L --> M["命中 onClick 或 customActions"]
-    M --> N["执行回调 状态更新后重新生成语义驱动播报"]
+    H --> I{"Does the node have a role and actions?"}
+    I -- "Yes" --> J["Announce role plus description plus state, and hint that it is actionable"]
+    I -- "No" --> K["Announces only text; the user does not know what it can do"]
+    J --> L{"User performs an accessibility action, such as double tap or swipe up"}
+    L --> M["Hits onClick or customActions"]
+    M --> N["Run callback; after state updates, semantics are regenerated to drive announcements"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例给图标写了与文字重复的描述，可点击行没有合并语义，星级用五个图标各自朗读。
+The counterexample gives icons descriptions that duplicate the text, leaves the clickable row without merged semantics, and uses five separate icons for the star rating.
 
 ```kotlin
-// 反例：描述重复、节点未合并、装饰图标产生噪音
+// Counterexample: duplicate descriptions, unmerged nodes, noisy decorative icons
 @Composable
 fun BadMessageRow(message: Message) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { open(message.id) }     // 只合并可点击范围内的文本
+            .clickable { open(message.id) }     // Only merges text within the clickable scope
             .padding(16.dp)
     ) {
         Icon(
             imageVector = Icons.Filled.Person,
-            contentDescription = "头像"          // 与下面的作者名重复朗读
+            contentDescription = "Avatar"        // Duplicates the author name read below
         )
         Column {
             Text(message.author)
             Text(message.content)
-            Text("3 分钟前")
+            Text("3 minutes ago")
         }
-        // 每颗星都是独立节点，读屏会念五遍"星标"
+        // Each star is an independent node; the screen reader says "Star" five times
         repeat(5) {
-            Icon(Icons.Filled.Star, contentDescription = "星标")
+            Icon(Icons.Filled.Star, contentDescription = "Star")
         }
     }
 }
 ```
 
-正例一给整行定义一处语义、显式合并，并补充角色与状态描述。
+Correct example 1 defines a single semantic for the whole row, merges explicitly, and fills in role and state descriptions.
 
 ```kotlin
-// 正例一：合并整行语义，描述一次讲清，角色与状态都补齐
+// Correct example 1: merge the whole row into one semantic, explain it once, complete role and state
 @Composable
 fun MessageRow(message: Message, unread: Boolean) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(
-                onClickLabel = "打开会话",
+                onClickLabel = "Open conversation",
                 role = Role.Button,
                 onClick = { open(message.id) }
             )
             .semantics(mergeDescendants = true) {
-                // 合并后由这一个描述统一朗读，避免碎片化
+                // After merging, this single description is announced as a whole, avoiding fragmentation
                 contentDescription = buildString {
                     append(message.author)
-                    append("，")
+                    append(", ")
                     append(message.content)
-                    append("，3 分钟前")
+                    append(", 3 minutes ago")
                 }
-                if (unread) stateDescription = "未读"
+                if (unread) stateDescription = "Unread"
             }
             .padding(16.dp)
     ) {
         Icon(
             imageVector = Icons.Filled.Person,
-            contentDescription = null,       // 装饰性，语义已由整行承担
+            contentDescription = null,       // Decorative; the whole row already carries the semantics
             modifier = Modifier.size(40.dp)
         )
         Spacer(Modifier.width(12.dp))
@@ -144,16 +144,16 @@ fun MessageRow(message: Message, unread: Boolean) {
 }
 ```
 
-正例二展示 `clearAndSetSemantics`、`heading()`、`liveRegion` 与自定义无障碍动作。
+Correct example 2 demonstrates `clearAndSetSemantics`, `heading()`, `liveRegion`, and custom accessibility actions.
 
 ```kotlin
-// 正例二：屏蔽噪声后重设语义
+// Correct example 2: suppress noise, then set semantics again
 @Composable
 fun RatingBar(rating: Int) {
     Row(
-        // 五个图标全部忽略，只留一句"评分 4 分"
+        // Ignore all five icons and leave only a single "Rated 4 out of 5"
         modifier = Modifier.clearAndSetSemantics {
-            contentDescription = "评分 $rating 分，满分 5 分"
+            contentDescription = "Rated $rating out of 5"
         }
     ) {
         repeat(5) { index ->
@@ -165,7 +165,7 @@ fun RatingBar(rating: Int) {
     }
 }
 
-// 标题语义：读屏可按标题快速跳转
+// Heading semantics: screen readers can jump quickly between headings
 @Composable
 fun SectionTitle(text: String) {
     Text(
@@ -175,17 +175,17 @@ fun SectionTitle(text: String) {
     )
 }
 
-// 倒计时：内容变化时主动播报，注意用 Polite 不要打断用户
+// Countdown: proactively announce content changes; use Polite so as not to interrupt the user
 @Composable
 fun Countdown(seconds: Int, onCancel: () -> Unit) {
     Text(
-        text = "剩余 $seconds 秒",
+        text = "$seconds seconds remaining",
         modifier = Modifier.semantics {
             liveRegion = LiveRegionMode.Polite
             customActions = listOf(
-                CustomAccessibilityAction("取消倒计时") {
+                CustomAccessibilityAction("Cancel countdown") {
                     onCancel()
-                    true            // 返回 true 表示动作已被处理
+                    true            // Returning true means the action was handled
                 }
             )
         }
@@ -193,24 +193,24 @@ fun Countdown(seconds: Int, onCancel: () -> Unit) {
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| 给每个图标都写 `contentDescription` 更友好 | 旁边已有文字的图标应传 `null`，否则读屏重复播报同一信息 |
-| `Modifier.semantics { }` 会覆盖子节点语义 | 它只叠加属性，要替换必须用 `clearAndSetSemantics { }` |
-| `clickable` 的 Row 会自动合并所有子文本 | 只会合并点击范围内可读的文本，复杂结构仍需显式 `mergeDescendants = true` |
-| `contentDescription` 可以写在容器上替代所有文本 | 一旦提供就会替换子节点朗读内容，信息不全反而更难理解 |
-| `testTag` 能增强无障碍 | 测试标签不参与读屏，两种目的应分开设置 |
-| `liveRegion` 用 `Assertive` 更"及时" | 它会打断当前播报，只在错误等关键场景用，常规变化用 `Polite` |
+| Writing `contentDescription` for every icon is more accessible | Icons next to existing text should pass `null`, otherwise the screen reader repeats the same information |
+| `Modifier.semantics { }` overwrites child semantics | It only layers properties on top; to replace them you must use `clearAndSetSemantics { }` |
+| A `clickable` Row automatically merges all child text | It only merges readable text within the clickable scope; complex structures still need explicit `mergeDescendants = true` |
+| `contentDescription` can be set on a container to replace all text | Once provided it replaces child announcements, and incomplete information is harder to understand |
+| `testTag` improves accessibility | Test tags do not participate in screen reading; the two purposes should be configured separately |
+| Using `Assertive` for `liveRegion` is more "timely" | It interrupts the current announcement; use it only for critical events such as errors, and `Polite` for routine changes |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能区分 `contentDescription` 与 `semantics { }` 的职责，并知道装饰性图标该传什么。
-- [ ] 能说出 `mergeDescendants`、`clearAndSetSemantics` 各自解决什么问题。
-- [ ] 会给标题加 `heading()`、给状态加 `stateDescription`、给动态内容加 `liveRegion`。
-- [ ] 能写一个 `CustomAccessibilityAction` 并在处理成功后返回 `true`。
+- [ ] You can distinguish the responsibilities of `contentDescription` and `semantics { }`, and know what to pass for decorative icons.
+- [ ] You can explain what problems `mergeDescendants` and `clearAndSetSemantics` each solve.
+- [ ] You can add `heading()` to titles, `stateDescription` to states, and `liveRegion` to dynamic content.
+- [ ] You can write a `CustomAccessibilityAction` that returns `true` after handling the action successfully.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

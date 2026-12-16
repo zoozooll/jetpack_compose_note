@@ -1,91 +1,91 @@
 ---
-title: "OkHttpClient 单例：复用连接池与线程池，避免每次请求新建客户端"
+title: "OkHttpClient Singleton: Reuse the Connection Pool and Thread Pool, Avoid Creating a Client per Request"
 sidebar_position: 1
-sidebar_label: "OkHttpClient 单例"
-description: "讲清 OkHttpClient 内部持有的连接池、线程池、路由表为何必须全局复用，以及用 newBuilder 派生不同配置客户端的正确姿势。"
+sidebar_label: "OkHttpClient Singleton"
+description: "Explains why the connection pool, thread pool, and route database held by OkHttpClient must be reused globally, and the right way to derive clients with different configs using newBuilder."
 ---
 
-# OkHttpClient 单例
+# OkHttpClient Singleton
 
-> 首页条目：**OkHttpClient 单例 —— 复用连接池与线程池，避免每次请求新建客户端**
+> Home entry: **OkHttpClient Singleton — reuse the connection pool and thread pool, avoid creating a new client per request**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. `OkHttpClient` 本身完全线程安全，官方建议整个进程共享一个实例；它不是一个"配置对象"，而是持有 `ConnectionPool`、`Dispatcher`、`RouteDatabase` 等运行时状态的服务对象。
-2. 需要不同超时或不同拦截器时，用 `client.newBuilder()` 派生：新客户端会共享原客户端的 `Dispatcher`、`ConnectionPool`、`Cache`，只替换你显式修改的字段，因此已建立的连接仍然可以复用。
-3. 每次请求都 `OkHttpClient.Builder().build()` 的代价不只是几毫秒：连接池每次为空，TCP 与 TLS 握手要重做一遍，线程池反复创建销毁，`RouteDatabase` 也永远学不到"哪个 IP 已经失败"。
+1. `OkHttpClient` itself is fully thread-safe, and the official recommendation is to share one instance across the process; it is not merely a "config object", but a service object holding runtime state such as `ConnectionPool`, `Dispatcher`, and `RouteDatabase`.
+2. When you need different timeouts or interceptors, derive with `client.newBuilder()`: the new client shares the original client's `Dispatcher`, `ConnectionPool`, and `Cache`, replacing only the fields you explicitly modify, so already established connections can still be reused.
+3. Calling `OkHttpClient.Builder().build()` for every request costs more than a few milliseconds: the connection pool is empty every time, TCP and TLS handshakes have to be redone, thread pools are created and destroyed repeatedly, and `RouteDatabase` never learns "which IP has already failed".
 
-## 二、原理拆解
+## 2. How It Works
 
-`OkHttpClient` 是一个几乎不可变的配置聚合体，所有字段在 `build()` 时定型。它真正"有状态"的部分集中在三个共享对象上：
+`OkHttpClient` is an almost immutable configuration aggregate; all fields are fixed at `build()` time. The truly "stateful" parts are concentrated in three shared objects:
 
-| 内部字段 | 默认值 | 用 `newBuilder()` 派生时 |
+| Internal field | Default | When derived with `newBuilder()` |
 | --- | --- | --- |
-| `dispatcher` | `Dispatcher()`，`maxRequests = 64`、`maxRequestsPerHost = 5` | 共享同一实例 |
-| `connectionPool` | `ConnectionPool(5, 5, TimeUnit.MINUTES)`，最多 5 个空闲连接、存活 5 分钟 | 共享同一实例 |
-| `cache` | `null`，即不缓存响应 | 共享，除非显式 `cache(null)` 清掉 |
-| `interceptors` / `networkInterceptors` | 空列表 | 复制一份新列表，之后增删互不影响 |
-| `connectTimeout` / `readTimeout` / `writeTimeout` | 均为 `10_000` 毫秒 | 值被复制，可单独覆盖 |
-| `retryOnConnectionFailure` | `true` | 值被复制 |
-| `routeDatabase` | 空的路由失败记录 | 共享同一实例 |
+| `dispatcher` | `Dispatcher()`, `maxRequests = 64`, `maxRequestsPerHost = 5` | Shares the same instance |
+| `connectionPool` | `ConnectionPool(5, 5, TimeUnit.MINUTES)`: at most 5 idle connections, kept alive for 5 minutes | Shares the same instance |
+| `cache` | `null`, i.e. no response caching | Shared unless explicitly cleared with `cache(null)` |
+| `interceptors` / `networkInterceptors` | Empty lists | A new list is copied; subsequent changes don't affect each other |
+| `connectTimeout` / `readTimeout` / `writeTimeout` | All `10_000` milliseconds | Values are copied and can be overridden individually |
+| `retryOnConnectionFailure` | `true` | Value is copied |
+| `routeDatabase` | Empty route failure record | Shares the same instance |
 
-关键点在于 `Builder(OkHttpClient)` 这个构造函数：它把各个字段的**引用**直接指过去，而不是新建。所以派生客户端不会出现"两套连接池互相争抢"的局面，也不会因为超时不同就丢掉已有连接。
+The key is the `Builder(OkHttpClient)` constructor: it points each field to the **same reference** rather than creating new ones. So a derived client never ends up with "two connection pools fighting each other", and existing connections are not lost just because the timeout differs.
 
-反过来，`OkHttpClient.Builder().build()` 每次都创建全新对象：`ConnectionPool` 为空，`Dispatcher` 里没有任何排队限制的记忆，之前建立的 keep-alive 连接还挂在旧客户端上，只能等 5 分钟空闲后被清理线程回收。在移动网络下，一次 TLS 握手通常要多花一到三个 RTT，弱网时几乎是"每个请求都慢半拍"。
+Conversely, `OkHttpClient.Builder().build()` creates brand-new objects every time: the `ConnectionPool` is empty, the `Dispatcher` has no memory of queued requests, and previously established keep-alive connections still hang on the old client, only to be cleaned up by the cleanup thread after 5 minutes of idleness. On mobile networks, a single TLS handshake typically costs one to three extra RTTs; on weak networks this is almost "every request is a beat slower".
 
-生命周期也很重要：单例应放在 `Application` 或顶层 `object` 里。放进 `Activity` 会导致每次旋屏重建连接池，旧连接池里的 socket 继续占着内存和端口，直到空闲超时才被回收。
+Lifecycle also matters: the singleton should live in an `Application` or a top-level `object`. Putting it in an `Activity` rebuilds the connection pool on every rotation, while sockets from the old pool keep occupying memory and ports until the idle timeout reclaims them.
 
-### 为什么"新建一个客户端"看起来没坏
+### Why "creating a new client" seems fine
 
-小项目里每个接口新建客户端往往看不出问题：请求量低、设备在 Wi-Fi 下握手只要几十毫秒。真正暴露问题的场景有三个：
+In small projects, creating a new client per endpoint often looks harmless: low request volume, and on Wi-Fi a handshake takes only tens of milliseconds. There are three scenarios where the problem really shows up:
 
-- 列表页快速滑动触发几十个图片请求，每个请求各建一条连接，`Dispatcher` 各自独立，`maxRequestsPerHost = 5` 的限流完全失效，瞬间打出几十条并发连接。
-- 弱网重连时每次都重新走 TCP 与 TLS，失败率叠加，用户看到的是"一直在转圈"。
-- 后台定时任务每 30 秒拉一次配置，一年下来多出的握手流量与耗电相当可观。
+- Fast scrolling in a list triggers dozens of image requests; each request builds its own connection, each `Dispatcher` is independent, the `maxRequestsPerHost = 5` throttling is completely bypassed, and dozens of concurrent connections burst out instantly.
+- Reconnecting on a weak network goes through TCP and TLS again every time, compounding failure rates; what the user sees is "spinning forever".
+- A background job polling config every 30 seconds accumulates a significant amount of extra handshake traffic and battery drain over a year.
 
-判断是否已经踩坑，最直接的方式是看 `client.connectionPool.idleConnectionCount()`：连续两次请求之后如果空闲连接始终是 0，说明复用根本没有发生。
+The most direct way to tell whether you've already hit this problem is to check `client.connectionPool.idleConnectionCount()`: if the idle connection count is always 0 after two consecutive requests, connection reuse is not happening at all.
 
-### 单例与依赖注入如何共存
+### How the singleton coexists with dependency injection
 
-单例不等于随处调用全局变量。推荐把 `OkHttpClient` 或更窄的 `Call.Factory` 作为构造参数注入 Repository：
+A singleton does not mean calling a global variable everywhere. It is recommended to inject `OkHttpClient`, or a narrower `Call.Factory`, into repositories as a constructor parameter:
 
-- 生产环境注入全局单例，保证连接池共享；
-- 单元测试注入假实现，避免真实网络；
-- 需要 Mock 的场景只换地址，客户端本身不动。
+- In production, inject the global singleton to ensure the connection pool is shared;
+- In unit tests, inject a fake implementation to avoid real network access;
+- In scenarios that need mocking, only swap the base URL; the client itself stays unchanged.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["App 启动"] --> B["创建全局单例 OkHttpClient"]
-    B --> C["Dispatcher 线程池 最大 64 并发"]
-    B --> D["ConnectionPool 最多 5 个空闲连接 存活 5 分钟"]
-    B --> E["RouteDatabase 记录失败路由"]
-    C --> F["发起一次 Call"]
+    A["App starts"] --> B["Create global OkHttpClient singleton"]
+    B --> C["Dispatcher thread pool, max 64 concurrent"]
+    B --> D["ConnectionPool, at most 5 idle connections, 5 min keep-alive"]
+    B --> E["RouteDatabase records failed routes"]
+    C --> F["Issue a Call"]
     D --> F
     E --> F
-    F --> G{"连接池里有可复用连接"}
-    G -->|有| H["复用 keep-alive 连接 直接写报文"]
-    G -->|没有| I["新建 TCP 握手 与 TLS 握手"]
-    I --> J["把请求写入连接"]
+    F --> G{"Is there a reusable connection in the pool"}
+    G -->|Yes| H["Reuse keep-alive connection, write request directly"]
+    G -->|No| I["New TCP handshake and TLS handshake"]
+    I --> J["Write request to connection"]
     H --> J
-    J --> K["读取响应"]
-    K --> L["响应体关闭 连接归还连接池"]
+    J --> K["Read response"]
+    K --> L["Close response body, return connection to pool"]
     L --> D
-    M["某个模块需要更长的超时"] --> N["client.newBuilder 派生新客户端"]
-    N --> O["共享同一个 Dispatcher 与 ConnectionPool"]
+    M["Some module needs a longer timeout"] --> N["client.newBuilder derives a new client"]
+    N --> O["Shares the same Dispatcher and ConnectionPool"]
     O --> F
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From the Problematic Version to the Correct Version
 
-反例：每个接口方法内部新建客户端，用完即丢，连接与线程池都无法复用。
+Anti-pattern: creating a client inside every endpoint method and throwing it away after use, so neither connections nor threads can be reused.
 
 ```kotlin
-// 反例：每次请求都临时创建一个 OkHttpClient
+// Anti-pattern: creating a temporary OkHttpClient for every request
 class UserApi {
     fun loadUser(id: String): String {
-        val client = OkHttpClient.Builder()          // 连接池、Dispatcher 每次都是新的
+        val client = OkHttpClient.Builder()          // Connection pool and Dispatcher are new every time
             .connectTimeout(10, TimeUnit.SECONDS)
             .build()
 
@@ -93,7 +93,7 @@ class UserApi {
             .url("https://api.example.com/users/$id")
             .build()
 
-        // 同步执行，方法结束 client 就被丢弃，刚才建立的连接再也用不上
+        // Synchronous execution; the client is discarded when the method ends, and the connection just established is never reused
         client.newCall(request).execute().use { response ->
             return response.body?.string().orEmpty()
         }
@@ -101,10 +101,10 @@ class UserApi {
 }
 ```
 
-正例一：进程级单例，连接池与线程池只创建一次，对外暴露 `Call.Factory` 便于测试替换。
+Correct version 1: a process-wide singleton so the connection pool and thread pool are created once, exposing `Call.Factory` for easy test substitution.
 
 ```kotlin
-// 正例一：单例集中管理，构造参数即"全局默认配置"
+// Correct version 1: centralized singleton management; constructor config is the "global default config"
 object HttpClient {
 
     val client: OkHttpClient = OkHttpClient.Builder()
@@ -113,7 +113,7 @@ object HttpClient {
         .callTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    // OkHttpClient 实现了 Call.Factory，测试时可以换成假实现
+    // OkHttpClient implements Call.Factory, so tests can swap in a fake implementation
     val factory: Call.Factory get() = client
 }
 
@@ -127,41 +127,41 @@ class UserApi(private val factory: Call.Factory) {
 }
 ```
 
-正例二：在单例基础上派生差异化配置，派生客户端仍共享同一个连接池。
+Correct version 2: derive differentiated configs from the singleton; derived clients still share the same connection pool.
 
 ```kotlin
-// 正例二：只在需要时才派生，其余字段全部继承
+// Correct version 2: derive only when needed; everything else is inherited
 private val baseClient: OkHttpClient = HttpClient.client
 
-// 图片下载：读超时放宽到 60 秒，但连接池仍是同一个，省掉重复握手
+// Image downloads: relax the read timeout to 60 seconds, but still use the same connection pool, avoiding repeated handshakes
 val imageClient: OkHttpClient = baseClient.newBuilder()
     .readTimeout(60, TimeUnit.SECONDS)
     .build()
 
-// 内部接口：加上专用的日志拦截器，同样不会新建连接池
+// Internal endpoints: add a dedicated logging interceptor without creating a new connection pool
 val debugClient: OkHttpClient = baseClient.newBuilder()
     .addInterceptor(HttpLoggingInterceptor().setLevel(HttpLoggingInterceptor.Level.BASIC))
     .build()
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| 每次请求新建客户端只是多花几毫秒 | 连接池与线程池全部重建，首字节时间明显变长，高并发时线程数暴涨 |
-| 单例会造成"状态污染"，多实例更安全 | 客户端本身不可变且线程安全，连接池、拦截器列表都是设计为共享的 |
-| 用 `newBuilder()` 派生会新建连接池 | 派生客户端共享同一个 `ConnectionPool` 与 `Dispatcher`，只有显式设置才会替换 |
-| 把 `OkHttpClient` 放在 `Activity` 字段里更"隔离" | 旋屏即重建连接池，旧 socket 闲置到超时才回收，内存与端口都在浪费 |
-| 客户端用完要 `close()` 释放资源 | `OkHttpClient` 没有 `close()`，需要手动 `connectionPool.evictAll()` 与 `dispatcher.executorService.shutdown()` |
-| 单例不能有不同超时 | 用 `newBuilder()` 派生即可，不同超时与同一个连接池可以共存 |
+| Creating a new client per request just costs a few milliseconds | Both the connection pool and thread pool are rebuilt; time to first byte grows noticeably and thread counts spike under high concurrency |
+| A singleton causes "state pollution"; multiple instances are safer | The client itself is immutable and thread-safe; the connection pool and interceptor lists are designed to be shared |
+| Deriving with `newBuilder()` creates a new connection pool | Derived clients share the same `ConnectionPool` and `Dispatcher`; they are replaced only when explicitly set |
+| Putting `OkHttpClient` in an `Activity` field is "more isolated" | Rotation rebuilds the connection pool; old sockets sit idle until timeout, wasting both memory and ports |
+| The client needs `close()` to release resources when done | `OkHttpClient` has no `close()`; manually call `connectionPool.evictAll()` and `dispatcher.executorService.shutdown()` if needed |
+| A singleton cannot have different timeouts | Derive with `newBuilder()`; different timeouts can coexist with the same connection pool |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能说出 `OkHttpClient` 内部哪三个对象是"有状态"的，以及它们的默认参数。
-- [ ] 能解释 `Builder(OkHttpClient)` 为什么能共享连接池，而重新 `build()` 不能。
-- [ ] 能写出把客户端收敛到进程级单例、并暴露 `Call.Factory` 的代码。
-- [ ] 知道需要差异化配置时用 `newBuilder()`，而不是再 `new` 一个客户端。
+- [ ] Can name the three "stateful" objects inside `OkHttpClient` and their default parameters.
+- [ ] Can explain why `Builder(OkHttpClient)` shares the connection pool while calling `build()` again does not.
+- [ ] Can write code that converges the client into a process-wide singleton and exposes `Call.Factory`.
+- [ ] Know to use `newBuilder()` when differentiated config is needed, rather than creating another client.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

@@ -1,87 +1,87 @@
 ---
-title: "下拉刷新：PullToRefreshBox 与刷新状态的一致性"
+title: "Pull to Refresh: PullToRefreshBox and Keeping Refresh State Consistent"
 sidebar_position: 47
-sidebar_label: "下拉刷新"
-description: "Material3 的 PullToRefreshBox 通过嵌套滚动驱动，isRefreshing 必须由数据层驱动，否则会出现重复请求与指示器卡死。"
+sidebar_label: "Pull to Refresh"
+description: "Material3's PullToRefreshBox is driven by nested scrolling, and isRefreshing must be driven by the data layer, otherwise duplicate requests and a stuck indicator occur."
 ---
 
-# 下拉刷新
+# Pull to Refresh
 
-> 首页条目：**下拉刷新 —— PullToRefreshBox 加 M3 下拉刷新组件，状态必须由数据层驱动**
+> Home entry: **Pull to Refresh — PullToRefreshBox and M3 pull-to-refresh components; state must be driven by the data layer**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. Material3 现役 API 是 `PullToRefreshBox(isRefreshing, onRefresh, state, indicator, content)` 与 `rememberPullToRefreshState()`，均标注 `@ExperimentalMaterial3Api`。旧写法 `Modifier.pullToRefresh(...)` 加独立指示器已在 1.3 起被取代。
-2. 手势不是"监听手指位移"，而是走**嵌套滚动（nested scroll）**：只有内容真的滚到顶部后继续下拉才会触发。因此内容必须可滚动，静态布局要套 `verticalScroll` 才能拉动。
-3. `isRefreshing` 必须是**数据层的真实状态**（来自 ViewModel 的 `isLoading`），不能在本地 `remember` 一个布尔量糊弄。否则会出现"指示器转了但数据没回来"或"刷新期间又被拉一次发出第二个请求"。
+1. The current Material3 API is `PullToRefreshBox(isRefreshing, onRefresh, state, indicator, content)` and `rememberPullToRefreshState()`, both annotated `@ExperimentalMaterial3Api`. The old `Modifier.pullToRefresh(...)` plus a standalone indicator has been superseded since 1.3.
+2. The gesture does not "listen to finger movement"; it uses **nested scrolling**: it only triggers after the content has actually scrolled to the top and is pulled further. Therefore the content must be scrollable; static layouts need `verticalScroll` for the gesture to work.
+3. `isRefreshing` must be **the real state from the data layer** (from the ViewModel's `isLoading`); you cannot fake it with a local `remember` boolean. Otherwise you get "the indicator spins but data never comes back" or "pulling again during a refresh emits a second request".
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 四种实现路线
+### 2.1 Four Implementation Routes
 
-| 方案 | 依赖 | 可控性 | 现状 |
+| Approach | Dependency | Controllability | Status |
 | --- | --- | --- | --- |
-| `PullToRefreshBox` | `material3` 1.3+ | 高，可换指示器 | 推荐 |
-| `Modifier.pullToRefresh` + `PullToRefreshIndicator` | `material3` 1.2 | 中，需自行叠层 | 已被 `PullToRefreshBox` 取代 |
-| `Modifier.pullRefresh` + `rememberPullRefreshState` | `material`（M2） | 中 | 仅 M2 项目使用 |
-| 自行基于 `nestedScroll` 实现 | 无 | 最高 | 需要自己处理回弹与阈值，成本高 |
+| `PullToRefreshBox` | `material3` 1.3+ | High; indicator is replaceable | Recommended |
+| `Modifier.pullToRefresh` + `PullToRefreshIndicator` | `material3` 1.2 | Medium; you layer it yourself | Superseded by `PullToRefreshBox` |
+| `Modifier.pullRefresh` + `rememberPullRefreshState` | `material` (M2) | Medium | Only for M2 projects |
+| Implement it yourself on `nestedScroll` | None | Highest | You must handle rebound and thresholds yourself; high cost |
 
-### 2.2 关键参数与状态字段
+### 2.2 Key Parameters and State Fields
 
-| 名称 | 类型 | 说明 |
+| Name | Type | Description |
 | --- | --- | --- |
-| `isRefreshing` | `Boolean` | 是否显示刷新中，应绑定数据层 |
-| `onRefresh` | `() -> Unit` | 越过阈值后触发一次，内部已做去重 |
-| `state` | `PullToRefreshState` | 由 `rememberPullToRefreshState()` 创建，可读 `distanceFraction` |
-| `indicator` | `@Composable BoxScope.() -> Unit` | 自定义指示器，默认 `PullToRefreshDefaults.Indicator` |
-| `state.progress` | `Float` | 0 到 1 的拉动进度，可用于自定义旋转与缩放 |
-| `state.distanceFraction` | `Float` | 相对阈值的距离比例 |
+| `isRefreshing` | `Boolean` | Whether to show refreshing; should bind to the data layer |
+| `onRefresh` | `() -> Unit` | Fires once after crossing the threshold; deduplication is already handled internally |
+| `state` | `PullToRefreshState` | Created by `rememberPullToRefreshState()`; exposes `distanceFraction` |
+| `indicator` | `@Composable BoxScope.() -> Unit` | Custom indicator; defaults to `PullToRefreshDefaults.Indicator` |
+| `state.progress` | `Float` | Pull progress from 0 to 1, usable for custom rotation and scaling |
+| `state.distanceFraction` | `Float` | Distance fraction relative to the threshold |
 
-### 2.3 嵌套滚动为什么重要
+### 2.3 Why Nested Scrolling Matters
 
-`PullToRefreshBox` 在内部挂了一个 `NestedScrollConnection`：先让子级消费滚动（`onPreScroll`），子级滚不动时把剩余位移交回来（`onPostScroll`），累积到阈值就回调 `onRefresh`。这解释了三个现象：
+`PullToRefreshBox` attaches a `NestedScrollConnection` internally: it lets the child consume scrolling first (`onPreScroll`), and when the child cannot scroll further it hands the remaining delta back (`onPostScroll`); once the accumulated distance reaches the threshold it invokes `onRefresh`. This explains three phenomena:
 
-- 列表不在顶部时下拉只滚动列表，不触发刷新；
-- 内容不可滚动时收不到任何滚动事件，手势无效；
-- 横向滚动组件（`HorizontalPager`）不会误触发，因为轴不同。
+- When the list is not at the top, pulling only scrolls the list and does not trigger refresh;
+- When the content is not scrollable, no scroll events are received, so the gesture does nothing;
+- Horizontal scrolling components (`HorizontalPager`) do not trigger it accidentally, because the axis is different.
 
-### 2.4 为什么状态必须在数据层
+### 2.4 Why State Must Live in the Data Layer
 
-`onRefresh` 只负责"通知"，不负责"等待"。框架无法知道你什么时候刷新完，`isRefreshing` 由你回传。若在 UI 里 `remember { mutableStateOf(false) }` 再用 `LaunchedEffect` 延时复位，就会出现：请求比延时慢 → 指示器提前消失；请求比延时快 → 指示器多转几秒；期间用户再拉 → 两个请求并发。
+`onRefresh` is only responsible for "notifying", not for "waiting". The framework cannot know when your refresh finishes; you report `isRefreshing` back. If you use `remember { mutableStateOf(false) }` in the UI and reset it after a delay with `LaunchedEffect`, you get: request slower than the delay → the indicator disappears early; request faster than the delay → the indicator spins for a few extra seconds; user pulls again in the meantime → two requests run concurrently.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["手指下拉，列表已滚到顶部"] --> B["嵌套滚动把剩余位移交给 PullToRefreshBox"]
-    B --> C["state.distanceFraction 累积增加"]
-    C --> D{"是否越过触发阈值"}
-    D -- "否" --> E["松手回弹到原位，不触发刷新"]
-    D -- "是" --> F["回调 onRefresh 一次"]
-    F --> G["ViewModel 置 isRefreshing 为 true 并发起请求"]
-    G --> H["指示器进入旋转态"]
-    H --> I{"请求是否结束"}
-    I -- "否" --> H
-    I -- "是" --> J["数据层置 isRefreshing 为 false"]
-    J --> K["指示器收起，列表展示新数据"]
+    A["Finger pulls down while the list is at the top"] --> B["Nested scrolling hands the remaining delta to PullToRefreshBox"]
+    B --> C["state.distanceFraction accumulates"]
+    C --> D{"Has the trigger threshold been crossed"}
+    D -- "No" --> E["Release springs back to place; no refresh triggered"]
+    D -- "Yes" --> F["Invoke onRefresh once"]
+    F --> G["ViewModel sets isRefreshing to true and starts the request"]
+    G --> H["The indicator enters the spinning state"]
+    H --> I{"Has the request finished"}
+    I -- "No" --> H
+    I -- "Yes" --> J["The data layer sets isRefreshing to false"]
+    J --> K["The indicator retracts and the list shows new data"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例在 UI 里自己管布尔量与延时复位，刷新期间还能再拉一次，指示器与实际网络状态脱钩。
+The bad example manages the boolean and its delayed reset inside the UI, lets the user pull again during a refresh, and decouples the indicator from the actual network state.
 
 ```kotlin
-// 反例：本地布尔量 + 固定延时，状态与真实请求无关
+// Bad: local boolean + fixed delay; state is unrelated to the real request
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BadFeedScreen(items: List<String>, onReload: () -> Unit) {
-    var refreshing by remember { mutableStateOf(false) }   // 本地状态，无人同步
+    var refreshing by remember { mutableStateOf(false) }   // Local state, nothing syncs it
     PullToRefreshBox(
         isRefreshing = refreshing,
         onRefresh = {
             refreshing = true
-            onReload()                                     // 发起后可重复触发
-            // 用固定延时假装请求结束，快慢都不对
+            onReload()                                     // Can be triggered again after starting
+            // Pretends the request finished with a fixed delay; wrong whether fast or slow
         },
         modifier = Modifier.fillMaxSize(),
     ) {
@@ -90,10 +90,10 @@ fun BadFeedScreen(items: List<String>, onReload: () -> Unit) {
 }
 ```
 
-正例一：`isRefreshing` 来自 ViewModel，界面只做纯渲染。
+Good example 1: `isRefreshing` comes from the ViewModel, and the UI only renders.
 
 ```kotlin
-// 正例 1：刷新状态由 ViewModel 持有，UI 无状态
+// Good 1: refresh state is owned by the ViewModel; the UI is stateless
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FeedScreen(
@@ -103,8 +103,8 @@ fun FeedScreen(
     modifier: Modifier = Modifier,
 ) {
     PullToRefreshBox(
-        isRefreshing = isRefreshing,   // 数据层真实状态，请求结束自动收起
-        onRefresh = onRefresh,         // 只上报意图，不自己改状态
+        isRefreshing = isRefreshing,   // Real data-layer state; retracts automatically when the request ends
+        onRefresh = onRefresh,         // Only reports intent; doesn't change state itself
         modifier = modifier.fillMaxSize(),
     ) {
         LazyColumn(
@@ -119,26 +119,26 @@ fun FeedScreen(
     }
 }
 
-// ViewModel 侧：用防抖保证同一时刻只有一个刷新在跑
+// ViewModel side: guard against duplicate triggers so only one refresh runs at a time
 class FeedViewModel(private val repo: FeedRepository) : ViewModel() {
     private val _isRefreshing = MutableStateFlow(false)
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
 
     fun refresh() {
-        if (_isRefreshing.value) return      // 二次下拉直接忽略
+        if (_isRefreshing.value) return      // Ignore a second pull
         viewModelScope.launch {
             _isRefreshing.value = true
             runCatching { repo.load() }
-            _isRefreshing.value = false      // 无论成功失败都要复位
+            _isRefreshing.value = false      // Must reset whether it succeeds or fails
         }
     }
 }
 ```
 
-正例二：自定义指示器，用 `state.progress` 做缩放与旋转，视觉更贴合品牌。
+Good example 2: a custom indicator that uses `state.progress` for scaling and rotation, for visuals that better fit the brand.
 
 ```kotlin
-// 正例 2：自定义 indicator，读取 progress 做连续反馈
+// Good 2: custom indicator that reads progress for continuous feedback
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BrandPullToRefresh(
@@ -153,7 +153,7 @@ fun BrandPullToRefresh(
         state = state,
         modifier = Modifier.fillMaxSize(),
         indicator = {
-            // progress 为 0 到 1，越接近阈值越大
+            // progress ranges from 0 to 1; the closer to the threshold, the larger it gets
             val scale = 0.6f + 0.4f * state.progress
             Surface(
                 modifier = Modifier
@@ -182,15 +182,15 @@ fun BrandPullToRefresh(
 }
 ```
 
-正例三：内容本身不可滚动时，补一个 `verticalScroll`，否则手势完全收不到。
+Good example 3: when the content itself is not scrollable, add `verticalScroll`, otherwise the gesture is never received.
 
 ```kotlin
-// 正例 3：静态内容也要可滚动，嵌套滚动才有位移可交
+// Good 3: static content must also be scrollable so nested scrolling has a delta to hand over
 PullToRefreshBox(isRefreshing = isRefreshing, onRefresh = onRefresh) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState()),  // 关键：让内容可滚动
+            .verticalScroll(rememberScrollState()),  // Key: make the content scrollable
     ) {
         ProfileHeader()
         SettingsSection()
@@ -198,23 +198,23 @@ PullToRefreshBox(isRefreshing = isRefreshing, onRefresh = onRefresh) {
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Myth | Fact |
 | --- | --- |
-| "在 UI 里 `remember` 一个 `refreshing` 就行" | 指示器会与真实请求脱钩，出现提前收起或永远转圈 |
-| "`onRefresh` 里可以放心连点" | 若 `isRefreshing` 未真实置位，可并发发起多次请求；应在数据层加防抖 |
-| "静态页面也能下拉" | 嵌套滚动需要内容可滚动，静态布局要套 `verticalScroll` |
-| "列表不在顶部也会触发刷新" | 只有子级消费不完的位移才会上交，未到顶部时优先滚动列表 |
-| "自定义 indicator 不用管 state" | 不读 `state.progress` 就没有跟随手感，只能用固定动画 |
+| "Just `remember` a `refreshing` in the UI" | The indicator decouples from the real request, retracting early or spinning forever |
+| "It's safe to tap repeatedly in `onRefresh`" | If `isRefreshing` is not actually set, multiple requests can start concurrently; deduplicate in the data layer |
+| "Static pages can be pulled too" | Nested scrolling requires scrollable content; static layouts need `verticalScroll` |
+| "Refresh triggers even when the list isn't at the top" | Only the delta the child cannot consume is handed over; before reaching the top, the list scrolls first |
+| "A custom indicator doesn't need to care about state" | Without reading `state.progress` there is no following feedback, only a fixed animation |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能说出 `PullToRefreshBox` 的四个主要参数，并说明 `isRefreshing` 应该来自哪里。
-- [ ] 能解释嵌套滚动如何决定"到顶才触发"，并举出一个手势失效的场景。
-- [ ] 能写出带防抖的刷新 ViewModel 片段，包含异常情况下的状态复位。
-- [ ] 能用 `state.progress` 自定义一个指示器的缩放或透明度。
+- [ ] You can list the four main parameters of `PullToRefreshBox` and explain where `isRefreshing` should come from.
+- [ ] You can explain how nested scrolling decides "only trigger at the top", and give a scenario where the gesture fails.
+- [ ] You can write a refresh ViewModel snippet with duplicate protection, including state reset on exceptions.
+- [ ] You can use `state.progress` to customize an indicator's scale or alpha.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

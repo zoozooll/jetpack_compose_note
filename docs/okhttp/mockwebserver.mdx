@@ -1,95 +1,95 @@
 ---
-title: "MockWebServer 测试：本地模拟响应、超时与错误码覆盖网络分支"
+title: "MockWebServer Testing: Simulating Responses, Timeouts, and Error Codes Locally to Cover Network Branches"
 sidebar_position: 32
-sidebar_label: "MockWebServer 测试"
-description: "用 okhttp3 mockwebserver 的 MockResponse 与 SocketPolicy 构造超时、断连、错误码，稳定覆盖 OkHttp 客户端的异常分支。"
+sidebar_label: "MockWebServer Testing"
+description: "Use okhttp3 mockwebserver's MockResponse and SocketPolicy to construct timeouts, disconnects, and error codes, reliably covering exception branches in the OkHttp client."
 ---
 
-# MockWebServer 测试
+# MockWebServer Testing
 
-> 首页条目：**MockWebServer 测试 —— 本地模拟响应、超时、错误码，覆盖网络分支**
+> Home entry: **MockWebServer Testing — locally simulate responses, timeouts, and error codes to cover network branches**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. `MockWebServer` 会在本机随机端口起一个真实的 HTTP 服务，返回 `server.url("/")`，客户端走的是完整真实的 OkHttp 链路——拦截器、序列化、重试都能被测到，比 mock 接口层更接近线上。
-2. 每 `enqueue` 一个 `MockResponse` 只服务一次请求，队列空时 `QueueDispatcher` 会阻塞等待，测试会**卡死而不是报错**；所以断言必须同时校验 `server.requestCount`。
-3. 超时、断连、握手失败这些分支靠 `SocketPolicy` 与 `setBodyDelay` / `setHeadersDelay` 制造，不需要真的断网，执行时间可控在毫秒级。
+1. `MockWebServer` starts a real HTTP server on a random local port and returns `server.url("/")`. The client goes through the complete, real OkHttp pipeline—interceptors, serialization, and retries are all exercised—making it closer to production than mocking at the API layer.
+2. Each `enqueue` of a `MockResponse` serves only a single request. When the queue is empty, `QueueDispatcher` blocks and waits, so the test **hangs instead of failing**; therefore assertions must also check `server.requestCount`.
+3. Branches such as timeouts, disconnects, and handshake failures are produced with `SocketPolicy` and `setBodyDelay` / `setHeadersDelay`. No real network outage is needed, and execution time stays in the millisecond range.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 依赖与两种 API 形态
+### 2.1 Dependency and the Two API Shapes
 
-OkHttp 4.x 用 `com.squareup.okhttp3:mockwebserver`，`MockResponse` 是可变对象（`setResponseCode`、`setBody`）：
+OkHttp 4.x uses `com.squareup.okhttp3:mockwebserver`, where `MockResponse` is a mutable object (`setResponseCode`, `setBody`):
 
 ```kotlin
 testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
 ```
 
-OkHttp 5.x 迁到 `mockwebserver3` 包，`MockResponse` 改成 Builder（`MockResponse.Builder().code(200).body("{}").build()`），JUnit 支持拆成 `mockwebserver3-junit4` / `mockwebserver3-junit5`。两套 API 不兼容，升级时要一起改测试。
+OkHttp 5.x moves to the `mockwebserver3` package, `MockResponse` becomes a Builder (`MockResponse.Builder().code(200).body("{}").build()`), and JUnit support is split into `mockwebserver3-junit4` / `mockwebserver3-junit5`. The two APIs are incompatible, so tests must be updated together when upgrading.
 
-### 2.2 常用能力对照
+### 2.2 Common Capabilities Comparison
 
-| 测试目的 | MockWebServer 配置 | 客户端侧断言 |
+| Test Purpose | MockWebServer Configuration | Client-side Assertion |
 | --- | --- | --- |
-| 正常 JSON 响应 | `MockResponse().setResponseCode(200).setBody("{}")` | 解析后的对象字段 |
-| 业务错误码 | `setResponseCode(422).setBody("{\"code\":1001}")` | 分支逻辑与错误提示 |
-| 读超时 | `.setBodyDelay(2, TimeUnit.SECONDS)` + 客户端 `readTimeout(300ms)` | 抛 `SocketTimeoutException` |
-| 服务端不响应 | `.setSocketPolicy(SocketPolicy.NO_RESPONSE)` | 抛 `SocketTimeoutException` |
-| 建连后立即断开 | `.setSocketPolicy(SocketPolicy.DISCONNECT_AT_START)` | 抛 `IOException` / 触发重试 |
-| 响应体中途断开 | `.setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)` | 读取 body 时抛 `IOException` |
-| 慢速传输 | `.throttleBody(64, 100, TimeUnit.MILLISECONDS)` | 下载进度与超时行为 |
-| 校验请求 | `server.takeRequest()` | `method`、`path`、`headers`、`body` |
+| Normal JSON response | `MockResponse().setResponseCode(200).setBody("{}")` | Fields of the parsed object |
+| Business error code | `setResponseCode(422).setBody("{\"code\":1001}")` | Branch logic and error message |
+| Read timeout | `.setBodyDelay(2, TimeUnit.SECONDS)` + client `readTimeout(300ms)` | Throws `SocketTimeoutException` |
+| Server does not respond | `.setSocketPolicy(SocketPolicy.NO_RESPONSE)` | Throws `SocketTimeoutException` |
+| Disconnect immediately after connecting | `.setSocketPolicy(SocketPolicy.DISCONNECT_AT_START)` | Throws `IOException` / triggers retry |
+| Disconnect in the middle of the response body | `.setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)` | Throws `IOException` while reading the body |
+| Slow transfer | `.throttleBody(64, 100, TimeUnit.MILLISECONDS)` | Download progress and timeout behavior |
+| Verify the request | `server.takeRequest()` | `method`, `path`, `headers`, `body` |
 
-`SocketPolicy` 是枚举，除上表外还有 `KEEP_OPEN`、`DISCONNECT_AT_END`、`UPGRADE_TO_SSL_AT_END`、`FAIL_HANDSHAKE`、`SHUTDOWN_INPUT_AT_END`，分别用于长连接、TLS 升级、握手失败等场景。
+`SocketPolicy` is an enum. Besides the cases above, it also includes `KEEP_OPEN`, `DISCONNECT_AT_END`, `UPGRADE_TO_SSL_AT_END`, `FAIL_HANDSHAKE`, and `SHUTDOWN_INPUT_AT_END`, used for long-lived connections, TLS upgrades, handshake failures, and similar scenarios.
 
-### 2.3 为什么要断言 requestCount
+### 2.3 Why Assert requestCount
 
-默认 `QueueDispatcher` 在队列为空时通过 `dispatchBlock.take()` 阻塞，而不是返回 500。若被测代码发生了重试（例如 503 后重放），第二次请求会永远等在那里，测试超时后报的却是"test timed out"，根因很难定位。断言 `server.requestCount == 2` 能把"重试了几次"变成显式契约。
+By default, `QueueDispatcher` blocks via `dispatchBlock.take()` when the queue is empty, rather than returning 500. If the code under test retries (for example, replaying after a 503), the second request waits there forever, and after the test times out it only reports "test timed out", making the root cause hard to locate. Asserting `server.requestCount == 2` turns "how many times it retried" into an explicit contract.
 
-## 三、执行流程图
+## 3. Execution Flow Diagram
 
 ```mermaid
 sequenceDiagram
-    participant T as 测试方法
+    participant T as Test method
     participant M as MockWebServer
     participant C as OkHttpClient
-    participant S as 被测代码
-    T->>M: enqueue MockResponse 200 与 JSON
+    participant S as Code under test
+    T->>M: enqueue MockResponse 200 and JSON
     T->>M: enqueue MockResponse 503
-    M-->>T: url 即本地随机端口
-    T->>S: 调用仓库方法并传入 baseUrl
-    S->>C: newCall 发起请求
-    C->>M: GET 本地路径
-    M-->>C: 第一次返回 200
-    C-->>S: Response 正常解析
-    S->>C: 重试触发第二次请求
-    C->>M: GET 本地路径
-    M-->>C: 第二次返回 503
-    C-->>S: 抛出 HttpException 或返回错误
-    T->>M: takeRequest 校验 path 与 header
-    T->>M: 断言 requestCount 等于 2
+    M-->>T: url is the local random port
+    T->>S: call repository method with baseUrl
+    S->>C: newCall sends request
+    C->>M: GET local path
+    M-->>C: first call returns 200
+    C-->>S: Response parsed normally
+    S->>C: retry triggers a second request
+    C->>M: GET local path
+    M-->>C: second call returns 503
+    C-->>S: throws HttpException or returns error
+    T->>M: takeRequest verifies path and header
+    T->>M: assert requestCount equals 2
     T->>M: shutdown
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-下面这种写法依赖真实网络和 `Thread.sleep`，既不稳定也测不到异常分支。
+The approach below relies on the real network and `Thread.sleep`; it is unstable and cannot test exception branches.
 
 ```kotlin
-// 反例：打真实域名 + sleep 等待，无法覆盖超时与错误码
+// Bad example: hits a real domain + sleeps to wait; cannot cover timeouts or error codes
 @Test
 fun loadWrong() = runBlocking {
     val repo = UserRepository(OkHttpClient())
     val user = repo.fetch("https://api.example.com/user/1")
-    Thread.sleep(1000)                       // 靠等待猜测异步完成
-    assertNotNull(user)                      // 断网或限流时随机失败
+    Thread.sleep(1000)                       // Guess async completion by waiting
+    assertNotNull(user)                      // Fails randomly when offline or rate-limited
 }
 ```
 
-正确写法一：用 MockWebServer 覆盖"读超时"分支。
+Correct approach 1: use MockWebServer to cover the "read timeout" branch.
 
 ```kotlin
-// 正例：延迟响应体 + 短读超时，稳定复现 SocketTimeoutException
+// Good example: delayed body + short read timeout reliably reproduces SocketTimeoutException
 class TimeoutTest {
     private val server = MockWebServer()
 
@@ -102,12 +102,12 @@ class TimeoutTest {
             MockResponse()
                 .setResponseCode(200)
                 .setBody("""{"id":1}""")
-                .setBodyDelay(2, TimeUnit.SECONDS)     // 响应头先给，body 延迟 2 秒
+                .setBodyDelay(2, TimeUnit.SECONDS)     // response headers sent first, body delayed by 2 seconds
         )
 
         val client = OkHttpClient.Builder()
-            .readTimeout(300, TimeUnit.MILLISECONDS)   // 远小于延迟
-            .retryOnConnectionFailure(false)           // 关掉自动重试，避免多打一次
+            .readTimeout(300, TimeUnit.MILLISECONDS)   // far shorter than the delay
+            .retryOnConnectionFailure(false)           // disable automatic retries to avoid an extra request
             .build()
 
         val request = Request.Builder().url(server.url("/user/1")).build()
@@ -119,10 +119,10 @@ class TimeoutTest {
 }
 ```
 
-正确写法二：用多次 `enqueue` 验证重试次数与请求内容。
+Correct approach 2: use multiple `enqueue` calls to verify the retry count and request contents.
 
 ```kotlin
-// 正例：首次 503、第二次 200，验证退避重试确实发生且只发生一次
+// Good example: first 503, second 200; verify backoff retry actually happens and only once
 @Test
 fun retryOnce_on503() = runBlocking {
     server.enqueue(MockResponse().setResponseCode(503).setBody("busy"))
@@ -131,38 +131,38 @@ fun retryOnce_on503() = runBlocking {
     val client = OkHttpClient.Builder().retryOnConnectionFailure(false).build()
     val repo = UserRepository(client, baseUrl = server.url("/").toString())
 
-    val user = repo.fetchWithRetry(id = 1)          // 内部对 503 重试一次
+    val user = repo.fetchWithRetry(id = 1)          // internally retries once on 503
 
     assertEquals("tom", user.name)
-    assertEquals(2, server.requestCount)            // 关键断言：只重试了一次
+    assertEquals(2, server.requestCount)            // key assertion: only retried once
 
     val first = server.takeRequest()
     val second = server.takeRequest()
     assertEquals("/user/1", first.path)
     assertEquals("application/json", first.getHeader("Accept"))
     assertEquals(second.path, first.path)
-    // 幂等性约定：同一次业务操作的多次重试必须复用同一个请求标识
+    // Idempotency convention: multiple retries of the same business operation must reuse the same request identifier
     assertEquals(first.getHeader("X-Request-Id"), second.getHeader("X-Request-Id"))
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Fact |
 | --- | --- |
-| 把 MockWebServer 当"假接口层"只测成功路径 | 它的价值恰恰在 `SocketPolicy` 与延迟构造出的异常分支，成功路径用假实现更快 |
-| 忘了 `shutdown()` | 端口与线程不会释放，多测试类并行或重复执行时会互相干扰 |
-| `enqueue` 数量少于实际请求数 | 队列空时服务端阻塞等待，测试表现为超时而非明确失败 |
-| 用 `setBodyDelay` 制造"连接超时" | 它延迟的是 body，触发的是 `readTimeout`；建连超时要用 `SocketPolicy.NO_RESPONSE` 或不可达地址 |
-| 在 OkHttp 5 里继续用 `setResponseCode` | 5.x 已迁到 `mockwebserver3` 且改为 `MockResponse.Builder()` 链式 API |
+| Treating MockWebServer as a "fake API layer" and only testing the happy path | Its real value is precisely the exception branches built with `SocketPolicy` and delays; the happy path is faster with a fake implementation |
+| Forgetting `shutdown()` | Ports and threads are not released, interfering with each other when multiple test classes run in parallel or repeatedly |
+| Enqueueing fewer responses than actual requests | When the queue is empty the server blocks and waits, so the test shows up as a timeout rather than a clear failure |
+| Using `setBodyDelay` to produce a "connection timeout" | It delays the body and triggers `readTimeout`; connection timeouts require `SocketPolicy.NO_RESPONSE` or an unreachable address |
+| Continuing to use `setResponseCode` in OkHttp 5 | 5.x has moved to `mockwebserver3` and switched to the `MockResponse.Builder()` chainable API |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能写出 `mockwebserver` 的 Gradle 依赖坐标与 `@Before` / `@After` 生命周期。
-- [ ] 能分别用 `setBodyDelay` 与 `SocketPolicy.NO_RESPONSE` 复现读超时。
-- [ ] 会用 `takeRequest()` 校验 path、header 与 body，并断言 `requestCount`。
-- [ ] 知道队列为空时测试会阻塞，以及 OkHttp 5 中包名与 Builder API 的变化。
+- [ ] Can write the Gradle dependency coordinates for `mockwebserver` and the `@Before` / `@After` lifecycle.
+- [ ] Can reproduce read timeouts using `setBodyDelay` and `SocketPolicy.NO_RESPONSE` respectively.
+- [ ] Can use `takeRequest()` to verify path, header, and body, and assert `requestCount`.
+- [ ] Knows that the test blocks when the queue is empty, and the package name and Builder API changes in OkHttp 5.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

@@ -1,94 +1,94 @@
 ---
-title: "输入与焦点：BasicTextField、KeyboardOptions 与 FocusRequester"
+title: "Input and Focus: BasicTextField, KeyboardOptions, and FocusRequester"
 sidebar_position: 36
-sidebar_label: "输入与焦点"
-description: "讲清 BasicTextField 的两个重载、ImeAction 与 KeyboardActions 的配合，以及 FocusRequester 请求焦点的正确时机。"
+sidebar_label: "Input & Focus"
+description: "Explains the two BasicTextField overloads, how ImeAction and KeyboardActions work together, and the right time to request focus with FocusRequester."
 ---
 
-# 输入与焦点
+# Input and Focus
 
-> 首页条目：**输入与焦点 —— FocusRequester、KeyboardOptions / Actions、ImeAction、BasicTextField**
+> Overview entry: **Input and Focus — FocusRequester, KeyboardOptions / Actions, ImeAction, BasicTextField**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. `BasicTextField` 不带任何装饰：没有边框、没有占位符、没有标签，这些都要通过 `decorationBox` 自己搭。要开箱可用就用 Material3 的 `TextField` / `OutlinedTextField`，但要完全掌控视觉就绕不开 `BasicTextField`。
-2. `KeyboardOptions(imeAction = ImeAction.Next)` 只是把键盘右下角键**改成"下一项"图标**，真正决定"按下去跳到哪个输入框"的是 `KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) })`；只设前者不设后者，按键按了没反应。
-3. `FocusRequester` 必须**先挂到 `Modifier.focusRequester(...)` 上，再在 `LaunchedEffect` 里调用 `requestFocus()`**。在组合函数体里直接调用会抛 `FocusRequester is not initialized`，而挂在 `Modifier` 之后、`LaunchedEffect` 之前则是最小安全写法。
+1. `BasicTextField` comes with no decoration at all: no border, no placeholder, no label. You have to build all of that yourself through `decorationBox`. For something usable out of the box, use Material3's `TextField` / `OutlinedTextField`; but if you want full control over the visuals, you can't avoid `BasicTextField`.
+2. `KeyboardOptions(imeAction = ImeAction.Next)` only **changes the bottom-right key on the keyboard to a "Next" icon**. What actually decides "which input field to jump to when pressed" is `KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) })`. If you set only the former, pressing the key does nothing.
+3. `FocusRequester` must **first be attached via `Modifier.focusRequester(...)`, and only then can `requestFocus()` be called inside a `LaunchedEffect`**. Calling it directly in the composable body throws `FocusRequester is not initialized`. Attaching it to the `Modifier` and calling it after `LaunchedEffect` starts is the minimal safe pattern.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 两个重载
+### The two overloads
 
-| 维度 | `BasicTextField(value, onValueChange, ...)` | `BasicTextField(state: TextFieldState, ...)` |
+| Dimension | `BasicTextField(value, onValueChange, ...)` | `BasicTextField(state: TextFieldState, ...)` |
 | --- | --- | --- |
-| 状态来源 | 外部 `String` + 回调 | `rememberTextFieldState()` 内部持有 |
-| 光标 / 选区 | 由框架隐式管理，跨重组可能丢 | `TextFieldState` 持有，可编程读写 |
-| 同步成本 | 每次输入都要把 `String` 回灌，长文本时有明显开销 | 变更直接写状态，无需回灌 |
-| 适用 | 简单输入框、受控表单 | 复杂编辑、需要读写选区的场景 |
+| State source | External `String` + callback | Held internally by `rememberTextFieldState()` |
+| Cursor / selection | Managed implicitly by the framework, may be lost across recompositions | Held by `TextFieldState`, readable and writable programmatically |
+| Sync cost | Every input must flow the `String` back, with noticeable overhead on long text | Changes write directly to the state, no write-back needed |
+| Best for | Simple input fields, controlled forms | Complex editing, scenarios that need to read and write selection |
 
-状态版还提供 `OutputTransformation`（用于金额格式化）等能力，但它要求 Compose Foundation 1.7 及以上，老项目按版本选择。
+The state-based version also offers capabilities such as `OutputTransformation` (for currency formatting), but it requires Compose Foundation 1.7 or higher; older projects should choose by version.
 
-### 焦点相关的四个修饰符
+### Four focus-related modifiers
 
-| 修饰符 / API | 作用 | 注意事项 |
+| Modifier / API | Purpose | Notes |
 | --- | --- | --- |
-| `Modifier.focusRequester(requester)` | 把 `FocusRequester` 绑定到节点 | 必须挂在目标节点上，否则请求会抛异常 |
-| `Modifier.focusable()` | 让节点可获取焦点 | `clickable` 已隐含，无需重复加 |
-| `Modifier.onFocusChanged { }` | 监听焦点变化，参数是 `FocusState` | 在布局阶段回调，适合切换边框颜色 |
-| `Modifier.focusProperties { }` | 自定义 `next` / `previous` / `canFocus` 等 | 用于打乱默认的焦点顺序 |
-| `Modifier.focusGroup()` | 把一组控件当作一个焦点单元 | `@OptIn(ExperimentalFoundationApi::class)` |
+| `Modifier.focusRequester(requester)` | Binds a `FocusRequester` to the node | Must be attached to the target node, otherwise the request throws |
+| `Modifier.focusable()` | Makes the node focusable | Implied by `clickable`, no need to add it again |
+| `Modifier.onFocusChanged { }` | Observes focus changes, with a `FocusState` parameter | Called during layout, good for switching border colors |
+| `Modifier.focusProperties { }` | Customizes `next` / `previous` / `canFocus`, etc. | Used to reorder the default focus order |
+| `Modifier.focusGroup()` | Treats a group of controls as one focus unit | `@OptIn(ExperimentalFoundationApi::class)` |
 
-`LocalFocusManager` 提供两个反方向的容器也不影响的能力：`moveFocus(FocusDirection)` 与 `clearFocus(force = true)`。`clearFocus(true)` 会同时把焦点从整个子树清掉并收起键盘，表单提交后必须调它。
+`LocalFocusManager` provides two capabilities that container-based focus navigation doesn't affect: `moveFocus(FocusDirection)` and `clearFocus(force = true)`. `clearFocus(true)` also removes focus from the entire subtree and hides the keyboard; you must call it after form submission.
 
-### ImeAction 与 KeyboardActions 的对应
+### ImeAction and KeyboardActions correspondence
 
-| `ImeAction` | 键盘按键文案 | 对应的 `KeyboardActions` 回调 |
+| `ImeAction` | Keyboard key label | Corresponding `KeyboardActions` callback |
 | --- | --- | --- |
-| `Default` | 由系统决定（通常是换行） | 无 |
-| `Next` | "下一项" | `onNext` |
-| `Previous` | "上一项" | `onPrevious` |
-| `Done` | "完成" | `onDone` |
-| `Go` | "前往" | `onGo` |
-| `Search` | "搜索" | `onSearch` |
-| `Send` | "发送" | `onSend` |
+| `Default` | Determined by the system (usually newline) | None |
+| `Next` | "Next" | `onNext` |
+| `Previous` | "Previous" | `onPrevious` |
+| `Done` | "Done" | `onDone` |
+| `Go` | "Go" | `onGo` |
+| `Search` | "Search" | `onSearch` |
+| `Send` | "Send" | `onSend` |
 
-`KeyboardOptions` 的其余参数：`keyboardType`（`Text` / `Number` / `Email` / `Phone` / `Password` / `Decimal` / `Uri`）、`capitalization`（`None` / `Characters` / `Words` / `Sentences`）、`autoCorrectEnabled`（1.7 起替代旧的 `autoCorrect`）。
+The remaining `KeyboardOptions` parameters: `keyboardType` (`Text` / `Number` / `Email` / `Phone` / `Password` / `Decimal` / `Uri`), `capitalization` (`None` / `Characters` / `Words` / `Sentences`), `autoCorrectEnabled` (replaces the old `autoCorrect` since 1.7).
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["页面进入 或 用户点击输入框"] --> B{"焦点由谁发起"}
-    B -- "代码发起" --> C["FocusRequester.requestFocus 在 LaunchedEffect 中调用"]
-    B -- "用户点击" --> D["focusable 节点进入焦点树"]
-    C --> E{"FocusRequester 是否已绑定到节点"}
-    E -- "未绑定" --> F["抛出 FocusRequester is not initialized"]
-    E -- "已绑定" --> G["焦点系统把焦点移交给该节点"]
+    A["Page is shown or user taps an input field"] --> B{"Who initiates focus"}
+    B -- "Code" --> C["FocusRequester.requestFocus called inside LaunchedEffect"]
+    B -- "User tap" --> D["focusable node enters the focus tree"]
+    C --> E{"Is FocusRequester bound to a node"}
+    E -- "Not bound" --> F["Throws FocusRequester is not initialized"]
+    E -- "Bound" --> G["Focus system hands focus to that node"]
     D --> G
-    G --> H["onFocusChanged 回调 isFocused 为 true"]
-    H --> I["系统弹出软键盘 按 keyboardType 决定布局"]
-    I --> J{"用户按下右下角键"}
-    J --> K["按键文案由 imeAction 决定"]
-    K --> L{"KeyboardActions 是否实现了对应回调"}
-    L -- "已实现" --> M["执行 moveFocus 或 clearFocus 或提交逻辑"]
-    L -- "未实现" --> N["按键无反应 键盘保持弹出"]
-    M --> O{"移动到下一个可聚焦节点"}
-    O --> P["onFocusChanged 旧节点为 false 新节点为 true"]
+    G --> H["onFocusChanged reports isFocused as true"]
+    H --> I["System shows the soft keyboard, layout decided by keyboardType"]
+    I --> J{"User presses the bottom-right key"}
+    J --> K["Key label is decided by imeAction"]
+    K --> L{"Has KeyboardActions implemented the matching callback"}
+    L -- "Yes" --> M["Runs moveFocus or clearFocus or submit logic"]
+    L -- "No" --> N["Key does nothing, keyboard stays visible"]
+    M --> O{"Move to the next focusable node"}
+    O --> P["onFocusChanged: old node false, new node true"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From the Problematic Version to the Correct Version
 
-反例在组合函数里直接请求焦点，只设了 `imeAction` 却没有实现 `onNext`，且输入框没有 `singleLine`。
+The counterexample requests focus directly in the composable body, sets only `imeAction` without implementing `onNext`, and lacks `singleLine` on the input fields.
 
 ```kotlin
-// 反例：组合期请求焦点、IME 按键空实现、多行导致回车换行
+// Counterexample: requesting focus during composition, empty IME key handling, multi-line input causes newline on Enter
 @Composable
 fun BadLoginForm() {
     val focusRequester = remember { FocusRequester() }
     var account by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
 
-    focusRequester.requestFocus()   // 组合阶段调用，节点还没挂上，直接抛异常
+    focusRequester.requestFocus()   // Called during composition, node not attached yet, throws immediately
 
     Column {
         BasicTextField(
@@ -96,7 +96,7 @@ fun BadLoginForm() {
             onValueChange = { account = it },
             modifier = Modifier.focusRequester(focusRequester),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next)
-            // 没有 keyboardActions，按"下一项"什么也不会发生
+            // No keyboardActions, pressing "Next" does nothing
         )
         BasicTextField(
             value = password,
@@ -105,16 +105,16 @@ fun BadLoginForm() {
                 keyboardType = KeyboardType.Password,
                 imeAction = ImeAction.Done
             )
-            // 没有 singleLine，"完成"键表现异常
+            // No singleLine, the "Done" key behaves abnormally
         )
     }
 }
 ```
 
-正例一用 `decorationBox` 自绘边框，配合 `onFocusChanged` 切换强调色，并用 `FocusRequester` 串联焦点。
+Correct example 1 draws its own border with `decorationBox`, switches the accent color with `onFocusChanged`, and chains focus with `FocusRequester`.
 
 ```kotlin
-// 正例一：自绘输入框 + 焦点顺序串联 + 首帧自动聚焦
+// Correct example 1: custom-drawn input field + focus chain + auto-focus on first frame
 @Composable
 fun LoginForm(onSubmit: (String, String) -> Unit) {
     var account by rememberSaveable { mutableStateOf("") }
@@ -127,7 +127,7 @@ fun LoginForm(onSubmit: (String, String) -> Unit) {
     val passwordRequester = remember { FocusRequester() }
 
     LaunchedEffect(Unit) {
-        // 首帧之后再请求，此时节点已挂到焦点树上
+        // Request after the first frame, when the node is already in the focus tree
         accountRequester.requestFocus()
     }
 
@@ -141,7 +141,7 @@ fun LoginForm(onSubmit: (String, String) -> Unit) {
                 imeAction = ImeAction.Next,
                 autoCorrectEnabled = false
             ),
-            // imeAction 只是换图标，跳转要自己实现
+            // imeAction only changes the icon, you implement the jump yourself
             keyboardActions = KeyboardActions(
                 onNext = { passwordRequester.requestFocus() }
             ),
@@ -149,7 +149,7 @@ fun LoginForm(onSubmit: (String, String) -> Unit) {
                 .fillMaxWidth()
                 .focusRequester(accountRequester)
                 .onFocusChanged { accountFocused = it.isFocused },
-            decorationBox = { inner -> FieldBox("账号", accountFocused, inner) }
+            decorationBox = { inner -> FieldBox("Account", accountFocused, inner) }
         )
 
         Spacer(Modifier.height(12.dp))
@@ -165,20 +165,20 @@ fun LoginForm(onSubmit: (String, String) -> Unit) {
             ),
             keyboardActions = KeyboardActions(
                 onDone = {
-                    focusManager.clearFocus(force = true)   // 收起键盘并清除焦点
+                    focusManager.clearFocus(force = true)   // Hide the keyboard and clear focus
                     onSubmit(account, password)
                 }
             ),
             modifier = Modifier
                 .fillMaxWidth()
-                .focusRequester(passwordRequester)          // 先绑定
+                .focusRequester(passwordRequester)          // Bind first
                 .onFocusChanged { passwordFocused = it.isFocused },
-            decorationBox = { inner -> FieldBox("密码", passwordFocused, inner) }
+            decorationBox = { inner -> FieldBox("Password", passwordFocused, inner) }
         )
     }
 }
 
-// 装饰盒：负责边框、标签与内边距
+// Decoration box: handles the border, label, and padding
 @Composable
 private fun FieldBox(label: String, focused: Boolean, content: @Composable () -> Unit) {
     val color = if (focused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
@@ -194,24 +194,24 @@ private fun FieldBox(label: String, focused: Boolean, content: @Composable () ->
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| 设置了 `imeAction` 就会自动跳到下一项 | `imeAction` 只换键盘图标，跳转逻辑必须在 `KeyboardActions` 里手写 |
-| `requestFocus()` 可以写在组合函数体里 | 此时节点尚未挂载，会抛 `FocusRequester is not initialized` |
-| `FocusRequester` 不必挂到 `Modifier` 上 | 它必须通过 `Modifier.focusRequester(...)` 绑定，`remember` 之后还要绑 |
-| `BasicTextField` 默认单行 | 默认是多行，不传 `singleLine = true` 时回车会换行，"完成"键行为也会异常 |
-| `clearFocus()` 一定会收键盘 | 需要 `clearFocus(force = true)` 才能把焦点从整个子树移除并收起输入法 |
-| `KeyboardOptions.autoCorrect` 一直可用 | 1.7 起改为 `autoCorrectEnabled`，旧参数已废弃 |
+| Setting `imeAction` automatically jumps to the next field | `imeAction` only changes the keyboard icon; the jump logic must be written manually in `KeyboardActions` |
+| `requestFocus()` can be written in the composable body | The node isn't attached at that point, so it throws `FocusRequester is not initialized` |
+| `FocusRequester` doesn't need to be attached to a `Modifier` | It must be bound via `Modifier.focusRequester(...)`; after `remember` you still have to bind it |
+| `BasicTextField` is single-line by default | It is multi-line by default; without `singleLine = true`, Enter inserts a newline and the "Done" key misbehaves |
+| `clearFocus()` always hides the keyboard | You need `clearFocus(force = true)` to remove focus from the whole subtree and hide the IME |
+| `KeyboardOptions.autoCorrect` is always available | Since 1.7 it is renamed to `autoCorrectEnabled`; the old parameter is deprecated |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能说出 `imeAction` 与 `KeyboardActions` 各自负责什么，缺一个会怎样。
-- [ ] 能用 `FocusRequester` + `LaunchedEffect` 实现进页自动聚焦，并解释为什么不能写在函数体里。
-- [ ] 会用 `decorationBox` 自绘边框与标签，并配合 `onFocusChanged` 切换强调色。
-- [ ] 知道 `singleLine`、`visualTransformation`、`clearFocus(force = true)` 各自的作用。
+- [ ] Can explain what `imeAction` and `KeyboardActions` are each responsible for, and what happens when one is missing.
+- [ ] Can implement auto-focus on page entry using `FocusRequester` + `LaunchedEffect`, and explain why it can't be written in the composable body.
+- [ ] Can draw borders and labels yourself with `decorationBox`, and use `onFocusChanged` to switch accent colors.
+- [ ] Knows the purpose of `singleLine`, `visualTransformation`, and `clearFocus(force = true)`.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

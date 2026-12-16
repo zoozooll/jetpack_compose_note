@@ -1,144 +1,144 @@
 ---
-title: "测试相关：kotlin.test、JUnit5、MockK、runTest 与 Turbine 测 Flow"
+title: "Testing: kotlin.test, JUnit5, MockK, runTest, and Turbine for Flow"
 sidebar_position: 45
-sidebar_label: "测试相关"
-description: "讲清 kotlin.test 的多平台断言层、JUnit5 的扩展模型、MockK 的 every / coEvery 差异，以及 runTest 虚拟时间与 Turbine 收集 Flow 的正确姿势。"
+sidebar_label: "Testing"
+description: "Explains the multiplatform assertion facade of kotlin.test, JUnit5's extension model, the every / coEvery difference in MockK, and the right way to use runTest virtual time and Turbine to collect Flows."
 ---
 
-# 测试相关
+# Testing
 
-> 首页条目：**测试相关 —— kotlin.test、JUnit5、MockK、runTest、Turbine 测 Flow**
+> Home entry: **Testing — kotlin.test, JUnit5, MockK, runTest, and Turbine for testing Flow**
 
-## 一、核心结论
+## 1. Core Takeaways
 
-1. `kotlin.test` 是**断言门面**，本身不带测试引擎；它在 JVM 上通过 `kotlin-test-junit5` 把 `@Test`、`assertEquals` 映射到 JUnit5，因此多平台项目可以写同一套断言。
-2. MockK 区分普通函数与挂起函数：`every { }` 配 `fun`，`coEvery { }` 配 `suspend fun`；`coVerify` 才能验证挂起调用，用错了会抛 `MockKException`。
-3. `runTest` 用 `TestScope` + 虚拟时间跳过 `delay`，但**默认使用 `StandardTestDispatcher`**：协程不会自动开始执行，必须 `advanceUntilIdle()` 或 `runCurrent()` 推进，否则断言时状态还停在初始值。
+1. `kotlin.test` is an **assertion facade** and ships no test engine itself; on the JVM it maps `@Test` and `assertEquals` to JUnit5 through `kotlin-test-junit5`, so multiplatform projects can write the same set of assertions.
+2. MockK distinguishes regular functions from suspending functions: `every { }` pairs with `fun`, while `coEvery { }` pairs with `suspend fun`; only `coVerify` can verify suspending calls, and using the wrong one throws `MockKException`.
+3. `runTest` uses `TestScope` plus virtual time to skip `delay`, but **uses `StandardTestDispatcher` by default**: coroutines do not start executing automatically, so you must advance with `advanceUntilIdle()` or `runCurrent()`, otherwise the state is still at its initial value when you assert.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 1. 三层结构：断言库、测试引擎、Mock
+### 1. Three Layers: Assertion Library, Test Engine, Mocking
 
-| 层 | 代表 | 职责 | 是否必需 |
+| Layer | Representative | Responsibility | Required |
 | --- | --- | --- | --- |
-| 断言门面 | `kotlin.test` 的 `assertEquals`、`assertFailsWith` | 提供统一 API，跨平台 | 可选，但多平台项目需要 |
-| 测试引擎 | JUnit5、JUnit4、Kotest | 发现 `@Test`、生命周期、参数化 | 必需（JVM 上） |
-| Mock 框架 | MockK、Mockito | 构造假对象、验证调用 | 可选 |
+| Assertion facade | `assertEquals` and `assertFailsWith` from `kotlin.test` | Provides a unified API across platforms | Optional, but needed for multiplatform projects |
+| Test engine | JUnit5, JUnit4, Kotest | Discovers `@Test`, manages lifecycle and parameterization | Required (on the JVM) |
+| Mocking framework | MockK, Mockito | Builds fake objects and verifies calls | Optional |
 
-`kotlin-test-junit5` 的作用就是把前两层粘起来：`kotlin.test.Test` 会被 `@ActualTypeAlias` 映射为 `org.junit.jupiter.api.Test`。所以项目里同时存在 `kotlin.test.Test` 与 `org.junit.jupiter.api.Test` 时不会冲突，但一个方法只能标一个，否则会被执行两次。
+The job of `kotlin-test-junit5` is to glue the first two layers together: `kotlin.test.Test` is mapped to `org.junit.jupiter.api.Test` via `@ActualTypeAlias`. So having both `kotlin.test.Test` and `org.junit.jupiter.api.Test` in a project does not conflict, but a method can only be annotated with one of them, otherwise it will be executed twice.
 
-### 2. JUnit5 相比 JUnit4 的关键变化
+### 2. Key Changes from JUnit4 to JUnit5
 
-| 能力 | JUnit4 | JUnit5 |
+| Capability | JUnit4 | JUnit5 |
 | --- | --- | --- |
-| 测试方法注解 | `@Test`（`org.junit.Test`） | `@Test`（`org.junit.jupiter.api.Test`） |
-| 生命周期 | `@Before` / `@After` / `@BeforeClass` | `@BeforeEach` / `@AfterEach` / `@BeforeAll`（需 `@TestInstance(PER_CLASS)` 或静态方法） |
-| 分组 | `@RunWith` + 内部类 | `@Nested` 原生支持嵌套，可共享外层状态 |
-| 参数化 | 需要 `Parameterized` runner | `@ParameterizedTest` + `@ValueSource` / `@MethodSource` |
-| 条件执行 | 需 `Assume` | `@EnabledOnOs`、`@DisabledIf` 等内置注解 |
-| 扩展机制 | `@Rule` / `Runner` | `@ExtendWith(Extension::class)` |
+| Test method annotation | `@Test` (`org.junit.Test`) | `@Test` (`org.junit.jupiter.api.Test`) |
+| Lifecycle | `@Before` / `@After` / `@BeforeClass` | `@BeforeEach` / `@AfterEach` / `@BeforeAll` (requires `@TestInstance(PER_CLASS)` or static methods) |
+| Grouping | `@RunWith` + inner classes | `@Nested` natively supports nesting and can share outer state |
+| Parameterization | Requires the `Parameterized` runner | `@ParameterizedTest` + `@ValueSource` / `@MethodSource` |
+| Conditional execution | Requires `Assume` | Built-in annotations such as `@EnabledOnOs` and `@DisabledIf` |
+| Extension mechanism | `@Rule` / `Runner` | `@ExtendWith(Extension::class)` |
 
-Android 项目里 JUnit5 需要额外的 Gradle 配置（`useJUnitPlatform()`），否则测试方法会被静默跳过——这是"写了测试但报告里 0 个用例"的常见原因。
+On Android projects, JUnit5 needs extra Gradle configuration (`useJUnitPlatform()`), otherwise test methods are silently skipped — a common reason for "I wrote tests but the report shows 0 test cases".
 
-### 3. MockK 的核心 API 对照
+### 3. MockK Core API Comparison
 
-| 意图 | 普通函数 | 挂起函数 |
+| Intent | Regular function | Suspending function |
 | --- | --- | --- |
-| 创建 mock | `mockk<T>()` | 同左 |
-| 打桩 | `every { obj.foo() } returns 1` | `coEvery { obj.foo() } returns 1` |
-| 验证调用 | `verify { obj.foo() }` | `coVerify { obj.foo() }` |
-| 部分假对象 | `spyk(realObj)` | 同左 |
-| 松模拟 | `mockk<T>(relaxed = true)` | 同左，未打桩的挂起函数返回默认值 |
-| 静态方法 | `mockkStatic(Utils::class)` | 同左，用完要 `unmockkStatic` |
+| Create a mock | `mockk<T>()` | Same as left |
+| Stub | `every { obj.foo() } returns 1` | `coEvery { obj.foo() } returns 1` |
+| Verify a call | `verify { obj.foo() }` | `coVerify { obj.foo() }` |
+| Partial fake object | `spyk(realObj)` | Same as left |
+| Relaxed mock | `mockk<T>(relaxed = true)` | Same as left; unstubbed suspending functions return default values |
+| Static methods | `mockkStatic(Utils::class)` | Same as left; must call `unmockkStatic` afterwards |
 
-`relaxed = true` 很方便但危险：它让所有未定义的调用返回默认值，测试会"通过"却没真正验证行为。团队规范里通常只允许在构造深层依赖树时使用。
+`relaxed = true` is convenient but dangerous: it makes every undefined call return a default value, so tests "pass" without actually verifying behavior. Team conventions usually only allow it when constructing deep dependency trees.
 
-### 4. runTest 的虚拟时间模型
+### 4. runTest's Virtual Time Model
 
-`runTest` 创建 `TestScope`，其中 `delay` 不会真的等待，而是把协程挂起到虚拟时间队列。默认调度器是 `StandardTestDispatcher`：
+`runTest` creates a `TestScope` in which `delay` does not really wait; instead it suspends the coroutine onto a virtual time queue. The default scheduler is `StandardTestDispatcher`:
 
-- `launch` / `async` 启动的协程**不会立即执行**，要等调度器被推进；
-- `advanceTimeBy(1000)` 推进虚拟时间 1000ms 并执行到期的任务；
-- `runCurrent()` 执行当前虚拟时间点的所有待执行任务；
-- `advanceUntilIdle()` 一直推进到没有待执行任务（虚拟时间可能跳到很远）。
+- Coroutines started with `launch` / `async` **do not execute immediately**; they wait until the scheduler is advanced;
+- `advanceTimeBy(1000)` advances virtual time by 1000ms and runs tasks that become due;
+- `runCurrent()` runs all pending tasks at the current virtual time point;
+- `advanceUntilIdle()` keeps advancing until there are no pending tasks left (virtual time may jump far ahead).
 
-如果被测代码里有**真实的阻塞调用**（`Thread.sleep`、阻塞 IO），虚拟时间不会帮你跳过，测试仍会真的慢。
+If the code under test contains **real blocking calls** (`Thread.sleep`, blocking IO), virtual time cannot skip them, so the test will still be genuinely slow.
 
-测试 `Dispatchers.Main` 相关代码时还要替换主调度器：
+When testing code that touches `Dispatchers.Main`, you also need to replace the main dispatcher:
 
 ```kotlin
 @BeforeTest fun setUp() = Dispatchers.setMain(StandardTestDispatcher())
 @AfterTest fun tearDown() = Dispatchers.resetMain()
 ```
 
-### 5. Turbine 解决什么问题
+### 5. What Problem Turbine Solves
 
-Flow 的收集是挂起的、可能永不结束的，直接用 `toList()` 会在无限流上永久挂起。Turbine 的 `test { }` 在一个受控作用域里收集，并提供 `awaitItem()`、`awaitComplete()`、`awaitError()` 等语义化断言；测试结束时它会检查是否还有未消费的事件，漏测会被主动报告。
+Collecting a Flow is suspending and may never complete; calling `toList()` directly on an infinite flow will hang forever. Turbine's `test { }` collects inside a controlled scope and provides semantic assertions such as `awaitItem()`, `awaitComplete()`, and `awaitError()`. When the test ends, it checks whether any unconsumed events remain, proactively reporting missed assertions.
 
-## 三、执行流程图
+## 3. Execution Flow Diagram
 
 ```mermaid
 sequenceDiagram
-    participant T as "测试方法 runTest"
-    participant S as "TestScope 虚拟调度器"
-    participant C as "被测协程"
-    participant F as "Turbine 收集器"
-    T->>S: "启动 runTest，虚拟时间归零"
-    S->>C: "协程入队，但不立即执行"
-    T->>S: "advanceUntilIdle 推进虚拟时间"
-    S->>C: "执行到第一个 delay，虚拟时间跳跃"
-    C-->>F: "发射第一个值"
-    T->>F: "awaitItem 断言收到的值"
-    C-->>F: "上游 close，流结束"
-    T->>F: "awaitComplete 确认正常结束"
-    T->>T: "runTest 结束前检查是否有遗留协程"
+    participant T as "Test method runTest"
+    participant S as "TestScope virtual scheduler"
+    participant C as "Coroutine under test"
+    participant F as "Turbine collector"
+    T->>S: "Start runTest, virtual time reset to zero"
+    S->>C: "Coroutine enqueued, not executed immediately"
+    T->>S: "advanceUntilIdle advances virtual time"
+    S->>C: "Runs up to the first delay, virtual time jumps"
+    C-->>F: "Emit the first value"
+    T->>F: "awaitItem asserts the received value"
+    C-->>F: "Upstream closes, flow completes"
+    T->>F: "awaitComplete confirms normal completion"
+    T->>T: "Before runTest ends, check for leftover coroutines"
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-### 反例 1：runTest 里直接断言，协程还没跑
+### Anti-pattern 1: Asserting directly in runTest before the coroutine runs
 
 ```kotlin
-// 反例：StandardTestDispatcher 下协程不会自动开始，断言时 state 仍是初始值
+// Anti-pattern: under StandardTestDispatcher coroutines do not start automatically, so state is still at its initial value when asserting
 @Test
 fun loadState() = runTest {
     val vm = FeedViewModel(repo)
-    vm.load()                       // 内部 viewModelScope.launch 只是入队
-    assertEquals(State.Ready, vm.state.value)  // 失败：仍是 Loading
+    vm.load()                       // viewModelScope.launch inside only enqueues the coroutine
+    assertEquals(State.Ready, vm.state.value)  // Fails: still Loading
 }
 ```
 
-### 反例 2：用 every 给挂起函数打桩
+### Anti-pattern 2: Stubbing a suspending function with every
 
 ```kotlin
-// 反例：挂起函数必须用 coEvery，否则运行时抛 MockKException
+// Anti-pattern: suspending functions must use coEvery, otherwise MockKException is thrown at runtime
 @Test
-fun load() = runTest { every { repo.fetch() } returns Data() }  // fetch 是 suspend
+fun load() = runTest { every { repo.fetch() } returns Data() }  // fetch is suspend
 ```
 
-### 正例 1：kotlin.test 断言 + JUnit5 引擎
+### Good Pattern 1: kotlin.test assertions + JUnit5 engine
 
 ```kotlin
-// kotlin.test 的断言跨平台可用，@Test 由 kotlin-test-junit5 映射到 JUnit5
+// kotlin.test assertions work across platforms; @Test is mapped to JUnit5 by kotlin-test-junit5
 class MoneyTest {
 
     @Test
-    fun `相加应保持币种`() {
+    fun `addition keeps the currency`() {
         val result = Money(100, "CNY") + Money(200, "CNY")
         assertEquals(300, result.cents)
         assertEquals("CNY", result.currency)
     }
 
     @Test
-    fun `币种不同应抛异常`() {
-        // assertFailsWith 返回捕获到的异常，可以进一步断言消息
+    fun `mismatched currencies should throw`() {
+        // assertFailsWith returns the caught exception, so you can further assert on its message
         val e = assertFailsWith<IllegalArgumentException> { Money(1, "CNY") + Money(1, "USD") }
-        assertTrue(e.message!!.contains("币种不一致"))
+        assertTrue(e.message!!.contains("currencies do not match"))
     }
 }
 ```
 
-### 正例 2：MockK 处理普通与挂起函数
+### Good Pattern 2: MockK for regular and suspending functions
 
 ```kotlin
 class FeedViewModelTest {
@@ -146,74 +146,74 @@ class FeedViewModelTest {
     private val repo = mockk<Repo>()
 
     @Test
-    fun `加载成功应更新状态`() = runTest {
-        // 挂起函数用 coEvery
+    fun `successful load should update state`() = runTest {
+        // Use coEvery for suspending functions
         coEvery { repo.fetch() } returns listOf(Item(1))
 
         val vm = FeedViewModel(repo)
         vm.load()
-        advanceUntilIdle()      // 推进虚拟调度器，让 launch 真正执行
+        advanceUntilIdle()      // Advance the virtual scheduler so launch actually executes
 
         assertEquals(listOf(Item(1)), vm.state.value.items)
-        coVerify(exactly = 1) { repo.fetch() }   // 挂起调用用 coVerify
+        coVerify(exactly = 1) { repo.fetch() }   // Use coVerify for suspending calls
     }
 }
 ```
 
-### 正例 3：正确控制虚拟时间
+### Good Pattern 3: Controlling virtual time correctly
 
 ```kotlin
 @Test
-fun `防抖 300ms 后才请求`() = runTest {
+fun `requests only after 300ms debounce`() = runTest {
     coEvery { repo.search(any()) } returns emptyList()
 
     val vm = SearchViewModel(repo)
     vm.onQueryChanged("ko")
 
-    advanceTimeBy(299)          // 还没到 300ms，不应触发
+    advanceTimeBy(299)          // 300ms has not been reached, so nothing should trigger
     coVerify(exactly = 0) { repo.search(any()) }
 
-    advanceTimeBy(2)            // 跨过阈值
+    advanceTimeBy(2)            // Crosses the threshold
     coVerify(exactly = 1) { repo.search("ko") }
 }
 ```
 
-### 正例 4：用 Turbine 测 Flow
+### Good Pattern 4: Testing Flow with Turbine
 
 ```kotlin
 @Test
-fun `状态流应先 Loading 再 Ready`() = runTest {
+fun `state flow should emit Loading then Ready`() = runTest {
     coEvery { repo.fetch() } returns listOf(Item(1))
 
     viewModel.uiState.test {
-        assertEquals(State.Loading, awaitItem())   // 初始值
+        assertEquals(State.Loading, awaitItem())   // Initial value
         viewModel.load()
         assertEquals(State.Ready(listOf(Item(1))), awaitItem())
-        cancelAndIgnoreRemainingEvents()           // StateFlow 不结束，主动取消
+        cancelAndIgnoreRemainingEvents()           // StateFlow never completes, so cancel explicitly
     }
 }
 ```
 
-需要断言异常时用 `awaitError()`：上游 `throw IOException` 之后，`awaitItem()` 拿到正常值，`awaitError()` 返回捕获到的异常，可以继续判断类型。
+When you need to assert an exception, use `awaitError()`: after the upstream does `throw IOException`, `awaitItem()` yields the normal values and `awaitError()` returns the caught exception, which you can then inspect by type.
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| `kotlin.test` 自带测试引擎 | 它只是断言门面，JVM 上依赖 `kotlin-test-junit5` 才会被发现与执行 |
-| `runTest` 里协程会自动执行 | 默认 `StandardTestDispatcher` 需要 `advanceUntilIdle()` / `runCurrent()` 推进 |
-| 用 `every` 给挂起函数打桩也行 | 必须 `coEvery` / `coVerify`，否则运行时抛 `MockKException` |
-| `StateFlow` 可以用 `toList()` 收集 | 它永不完成，测试会挂起到超时；应使用 Turbine 并主动取消 |
-| 虚拟时间能跳过一切耗时 | 只对 `delay` 生效，`Thread.sleep` 与阻塞 IO 仍真实耗时 |
-| JUnit5 注解写上就会执行 | Gradle 需要 `useJUnitPlatform()`，否则用例被静默跳过 |
+| `kotlin.test` ships its own test engine | It is only an assertion facade; on the JVM it relies on `kotlin-test-junit5` to be discovered and executed |
+| Coroutines run automatically inside `runTest` | The default `StandardTestDispatcher` requires advancing with `advanceUntilIdle()` / `runCurrent()` |
+| Using `every` to stub suspending functions works too | You must use `coEvery` / `coVerify`, otherwise `MockKException` is thrown at runtime |
+| `StateFlow` can be collected with `toList()` | It never completes, so the test hangs until timeout; use Turbine and cancel explicitly |
+| Virtual time skips all time-consuming work | It only affects `delay`; `Thread.sleep` and blocking IO still take real time |
+| Adding JUnit5 annotations is enough for tests to run | Gradle needs `useJUnitPlatform()`, otherwise test cases are silently skipped |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能说明 `kotlin.test`、JUnit5、`kotlin-test-junit5` 三者的分工。
-- [ ] 能说出 `StandardTestDispatcher` 与 `UnconfinedTestDispatcher` 在执行时机上的差别。
-- [ ] 能准确区分 `every` / `coEvery`、`verify` / `coVerify` 的使用场景。
-- [ ] 能用 Turbine 写出"依次断言多个事件 + 断言异常"的测试。
+- [ ] Can explain how `kotlin.test`, JUnit5, and `kotlin-test-junit5` divide responsibilities.
+- [ ] Can describe the difference in execution timing between `StandardTestDispatcher` and `UnconfinedTestDispatcher`.
+- [ ] Can accurately distinguish when to use `every` / `coEvery` and `verify` / `coVerify`.
+- [ ] Can write a Turbine test that asserts multiple events in order and asserts an exception.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

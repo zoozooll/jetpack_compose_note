@@ -1,100 +1,100 @@
 ---
-title: "与 View 互操作：AndroidView 与 ComposeView 的桥接要点"
+title: "View Interoperability: Key Points for Bridging AndroidView and ComposeView"
 sidebar_position: 49
-sidebar_label: "与 View 互操作"
-description: "AndroidView 的 factory 只该执行一次、update 每帧都会跑，ComposeView 必须设置正确的 ViewCompositionStrategy，否则会泄漏 Activity。"
+sidebar_label: "View Interoperability"
+description: "AndroidView's factory should run only once while update runs on every recomposition; ComposeView must set the correct ViewCompositionStrategy, or it will leak the Activity."
 ---
 
-# 与 View 互操作
+# View Interoperability
 
-> 首页条目：**与 View 互操作 —— AndroidView 与 ComposeView 双向桥接，注意生命周期与内存泄漏**
+> Overview entry: **View Interoperability — two-way bridging between AndroidView and ComposeView, mind the lifecycle and memory leaks**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. 方向有两个：Compose 里嵌 View 用 `AndroidView(factory, modifier, update, onRelease)`；View 体系里嵌 Compose 用 `ComposeView.setContent { }`。两者的成本都不低，应该作为**过渡手段**而非默认方案。
-2. `factory` 只在首次组合时执行一次，`update` 在**每次重组**时执行。所有"创建对象、注册监听、设置一次性的属性"放 `factory`，所有"跟随状态变化的属性"放 `update`；把创建逻辑写进 `update` 会疯狂重建对象。
-3. `ComposeView` 必须显式设置 `ViewCompositionStrategy`。默认策略是按 `detachedFromWindow` 销毁组合，在 `RecyclerView` 复用池、Fragment 回退栈等场景下会导致组合提前销毁或永不销毁，前者丢状态、后者泄漏 Activity。
+1. There are two directions: embedding a View in Compose uses `AndroidView(factory, modifier, update, onRelease)`; embedding Compose in the View system uses `ComposeView.setContent { }`. Neither is cheap, so they should be treated as a **transitional measure** rather than the default approach.
+2. `factory` runs only once on first composition, while `update` runs on **every recomposition**. Put everything about "creating objects, registering listeners, setting one-time properties" in `factory`, and everything about "properties that follow state changes" in `update`; putting creation logic in `update` will rebuild objects frantically.
+3. `ComposeView` must explicitly set a `ViewCompositionStrategy`. The default strategy disposes the composition on `detachedFromWindow`, which in scenarios like `RecyclerView` recycling pools and Fragment back stacks leads to the composition being disposed too early or never disposed at all — the former loses state, the latter leaks the Activity.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 三个桥接 API 的分工
+### 2.1 Division of labor among the three bridging APIs
 
-| API | 方向 | 适用 | 注意 |
+| API | Direction | Use case | Notes |
 | --- | --- | --- | --- |
-| `AndroidView` | Compose 内嵌 View | 地图、WebView、播放器、第三方 SDK | 需自己管 View 生命周期 |
-| `AndroidViewBinding` | Compose 内嵌 ViewBinding 布局 | 迁移期的 XML 布局 | 需开启 `viewBinding` |
-| `ComposeView` | View 内嵌 Compose | 老项目渐进式改造、`Dialog`/`PopupWindow` 内 | 必须配 `ViewCompositionStrategy` |
+| `AndroidView` | View embedded in Compose | Maps, WebView, players, third-party SDKs | You must manage the View lifecycle yourself |
+| `AndroidViewBinding` | ViewBinding layout embedded in Compose | XML layouts during migration | Requires enabling `viewBinding` |
+| `ComposeView` | Compose embedded in a View | Incremental migration of legacy projects, inside `Dialog`/`PopupWindow` | Must be paired with a `ViewCompositionStrategy` |
 
-### 2.2 AndroidView 的参数语义
+### 2.2 Parameter semantics of AndroidView
 
-| 参数 | 调用时机 | 该做什么 | 不该做什么 |
+| Parameter | When it's called | What to do | What not to do |
 | --- | --- | --- | --- |
-| `factory: (Context) -> T` | 首次组合，仅一次 | `new` 实例、设 `LayoutParams`、注册一次性监听 | 读取会变化的状态、发网络请求 |
-| `update: (T) -> Unit` | 每次重组 | 把最新状态同步给 View | 重新 `new` 对象、反复 `addView` |
-| `onRelease: (T) -> Unit` | 离开组合 | 停止播放、注销监听、`destroy()` | 保存业务数据 |
-| `onReset: ((T) -> Unit)?` | 被列表复用时 | 把 View 恢复到可复用状态 | 在非复用场景使用 |
+| `factory: (Context) -> T` | First composition, only once | `new` the instance, set `LayoutParams`, register one-time listeners | Read changing state, fire network requests |
+| `update: (T) -> Unit` | Every recomposition | Sync the latest state to the View | `new` objects again, repeatedly call `addView` |
+| `onRelease: (T) -> Unit` | Leaving composition | Stop playback, unregister listeners, `destroy()` | Persist business data |
+| `onReset: ((T) -> Unit)?` | When recycled by a list | Restore the View to a reusable state | Use in non-recycling scenarios |
 
-`onReset` 是列表场景的关键：`LazyColumn` 回收 item 时 View 实例可能被复用给另一条数据，不重置滚动位置、播放进度就会出现"串台"。
+`onReset` is key in list scenarios: when `LazyColumn` recycles an item, the View instance may be reused for another piece of data; without resetting scroll position and playback progress, data bleeds across items.
 
-### 2.3 ComposeView 的组合策略
+### 2.3 Composition strategies for ComposeView
 
-| 策略 | 销毁时机 | 适用 |
+| Strategy | Disposal timing | Use case |
 | --- | --- | --- |
-| `DisposeOnDetachedFromWindow` | 从窗口分离即销毁 | 一次性 View |
-| `DisposeOnDetachedFromWindowOrReleasedFromPool` | 分离或回收进池 | 默认值，配合 `RecyclerView` 池 |
-| `DisposeOnLifecycleDestroyed(lifecycle)` | 指定 Lifecycle 销毁 | 已知宿主生命周期 |
-| `DisposeOnViewTreeLifecycleDestroyed` | 所在 `ViewTreeLifecycleOwner` 销毁 | Fragment、Dialog、Navigation 场景首选 |
+| `DisposeOnDetachedFromWindow` | Dispose as soon as detached from the window | One-off Views |
+| `DisposeOnDetachedFromWindowOrReleasedFromPool` | Detached or released back to the pool | Default, works with `RecyclerView` pools |
+| `DisposeOnLifecycleDestroyed(lifecycle)` | Dispose when the given Lifecycle is destroyed | When the host lifecycle is known |
+| `DisposeOnViewTreeLifecycleDestroyed` | Dispose when the enclosing `ViewTreeLifecycleOwner` is destroyed | First choice for Fragment, Dialog, Navigation scenarios |
 
-选错的后果很具体：在 Fragment 的 `onCreateView` 里用默认策略，Fragment 进回退栈时 View 被 `detach`，组合被销毁，返回时滚动位置与输入内容全丢；反过来若引用 Activity 的 `Lifecycle` 又忘了销毁，组合会一直持有 Activity 导致泄漏。
+Choosing wrong has concrete consequences: using the default strategy in a Fragment's `onCreateView`, the View gets `detach`ed when the Fragment enters the back stack, the composition is disposed, and on return the scroll position and input content are all gone; conversely, if you reference the Activity's `Lifecycle` and forget to dispose, the composition keeps holding the Activity and leaks it.
 
-### 2.4 测量与主题的坑
+### 2.4 Pitfalls with measurement and theming
 
-`AndroidView` 的尺寸由 Compose 传入的约束决定，View 自身的 `layoutParams` 只在必要时才生效，因此"View 里写 `match_parent` 但看起来很小"通常是没在 Compose 侧给 `fillMaxWidth()`。另外 `ComposeView` 用在 XML 或 `Dialog` 中时，`MaterialTheme` 不会自动生效，需要在 `setContent` 里手动包一层，或给宿主设置 `Theme.Material3.*`。
+The size of an `AndroidView` is determined by the constraints passed in from Compose, and the View's own `layoutParams` only take effect when necessary, so "I wrote `match_parent` in the View but it looks tiny" usually means you didn't give `fillMaxWidth()` on the Compose side. Also, when `ComposeView` is used in XML or a `Dialog`, `MaterialTheme` doesn't apply automatically; you need to wrap it manually inside `setContent`, or set `Theme.Material3.*` on the host.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["Composable 进入组合"] --> B["AndroidView 调用 factory 创建 View 实例"]
-    B --> C["View 被添加到 Compose 的 ViewGroup 中"]
-    C --> D{"状态是否变化"}
-    D -- "是" --> E["重组执行 update，把新状态同步给 View"]
+    A["Composable enters composition"] --> B["AndroidView calls factory to create the View instance"]
+    B --> C["The View is added to Compose's ViewGroup"]
+    C --> D{"Did state change?"}
+    D -- "Yes" --> E["Recomposition runs update, syncing the new state to the View"]
     E --> D
-    D -- "否" --> F{"是否离开组合"}
-    F -- "是" --> G["调用 onRelease 停止资源与注销监听"]
-    F -- "被列表复用" --> H["调用 onReset 重置 View 状态"]
+    D -- "No" --> F{"Is it leaving composition?"}
+    F -- "Yes" --> G["Call onRelease to release resources and unregister listeners"]
+    F -- "Reused by a list" --> H["Call onReset to reset the View state"]
     H --> E
-    G --> I["View 从容器移除，组合销毁"]
+    G --> I["The View is removed from the container, composition is disposed"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例把 WebView 的创建塞进 `update`，每次重组都新建一个实例并叠加监听，退出时也没释放。
+The counter-example stuffs WebView creation into `update`, creating a new instance and stacking listeners on every recomposition, with no release on exit either.
 
 ```kotlin
-// 反例：update 里 new 对象 + 监听不移除，泄漏与重复加载
+// Counter-example: new objects in update + listeners never removed → leaks and duplicate loads
 @Composable
 fun BadWebView(url: String) {
     AndroidView(
         factory = { context -> FrameLayout(context) },
         update = { container ->
-            val webView = WebView(container.context)   // 每次重组都新建
+            val webView = WebView(container.context)   // Created anew on every recomposition
             webView.webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView, url: String) {
-                    // 匿名对象持有外部引用，无人注销
+                    // The anonymous object holds an outer reference, and nobody unregisters it
                 }
             }
             webView.loadUrl(url)
-            container.addView(webView)                // 旧实例永远留在容器里
+            container.addView(webView)                // Old instances stay in the container forever
         },
     )
 }
 ```
 
-正例一：创建、更新、释放各归其位，并用 `DisposableEffect` 兜住宿主生命周期。
+Correct example 1 puts creation, updates, and release each in its proper place, and uses `DisposableEffect` to cover the host lifecycle.
 
 ```kotlin
-// 正例 1：factory 建一次，update 只同步状态，onRelease 收尾
+// Correct example 1: factory creates once, update only syncs state, onRelease cleans up
 @Composable
 fun ArticleWebView(
     url: String,
@@ -102,7 +102,7 @@ fun ArticleWebView(
 ) {
     AndroidView(
         factory = { context ->
-            // 只在首次组合创建一次，初始化配置都放这里
+            // Created only once on first composition; put all initial configuration here
             WebView(context).apply {
                 settings.javaScriptEnabled = true
                 webViewClient = WebViewClient()
@@ -111,22 +111,22 @@ fun ArticleWebView(
         },
         modifier = modifier.fillMaxWidth(),
         update = { view ->
-            // 只有 url 真的变了才重新加载，避免重复请求
+            // Reload only when the url actually changed, avoiding duplicate requests
             if (view.url != url) view.loadUrl(url)
         },
         onRelease = { view ->
             view.stopLoading()
-            view.loadUrl("about:blank")               // 释放页面资源
-            view.destroy()                            // 销毁原生对象
+            view.loadUrl("about:blank")               // Release page resources
+            view.destroy()                            // Destroy the native object
         },
     )
 }
 ```
 
-正例二：`onReset` 配合 Lazy 列表，避免 View 实例被复用后串数据。
+Correct example 2 pairs `onReset` with a Lazy list to avoid data bleeding when View instances are reused.
 
 ```kotlin
-// 正例 2：列表中的 View 必须支持重置
+// Correct example 2: Views inside a list must support resetting
 @Composable
 fun VideoRow(video: Video, modifier: Modifier = Modifier) {
     AndroidView(
@@ -137,7 +137,7 @@ fun VideoRow(video: Video, modifier: Modifier = Modifier) {
             playerView.useController = video.showControls
         },
         onReset = { playerView ->
-            // 被回收复用前清空，防止上一个视频的画面残留
+            // Clear before being recycled, preventing the previous video's frame from lingering
             playerView.player = null
         },
         onRelease = { playerView ->
@@ -147,17 +147,17 @@ fun VideoRow(video: Video, modifier: Modifier = Modifier) {
 }
 ```
 
-正例三：在 Fragment 或老布局里嵌 Compose，先设组合策略再 `setContent`。
+Correct example 3 embeds Compose in a Fragment or legacy layout: set the composition strategy first, then `setContent`.
 
 ```kotlin
-// 正例 3：ComposeView 必须指定组合策略，否则生命周期错配
+// Correct example 3: ComposeView must specify a composition strategy, or lifecycle mismatches
 class ProfileFragment : Fragment() {
     override fun onCreateView(
         inflater: LayoutInflater,
         container: ViewGroup?,
         savedInstanceState: Bundle?,
     ): View = ComposeView(requireContext()).apply {
-        // 跟随 ViewTreeLifecycleOwner 销毁，Fragment 回退栈也能保住状态
+        // Dispose with ViewTreeLifecycleOwner, preserving state even across Fragment back stack
         setViewCompositionStrategy(
             ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed,
         )
@@ -170,24 +170,24 @@ class ProfileFragment : Fragment() {
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| "创建 View 写在 `update` 里也一样" | `update` 每次重组都执行，会不断新建实例并 `addView`，内存迅速膨胀 |
-| "`onRelease` 可写可不写" | WebView、播放器、传感器不释放会持续占用资源并持有 Activity |
-| "`ComposeView` 默认策略够用" | 默认按 `detachedFromWindow` 销毁，Fragment 与 `RecyclerView` 场景会丢状态或泄漏 |
-| "`AndroidView` 会自动跟随生命周期" | 它不感知 `Lifecycle`，暂停/恢复要自己用 `DisposableEffect` 与 `LocalLifecycleOwner` 处理 |
-| "View 自己设 `match_parent` 就能铺满" | 尺寸由 Compose 传入的约束决定，需在 Compose 侧给 `fillMaxWidth()` 等修饰符 |
-| "列表里不用管 `onReset`" | View 实例会被池复用，不重置会串上一个 item 的画面与播放进度 |
+| "Creating the View in `update` works just the same" | `update` runs on every recomposition, constantly creating new instances and calling `addView`, memory balloons quickly |
+| "`onRelease` is optional" | WebViews, players, and sensors that aren't released keep consuming resources and holding the Activity |
+| "The default `ComposeView` strategy is good enough" | By default it disposes on `detachedFromWindow`, which loses state or leaks in Fragment and `RecyclerView` scenarios |
+| "`AndroidView` follows the lifecycle automatically" | It is not aware of `Lifecycle`; pause/resume must be handled yourself with `DisposableEffect` and `LocalLifecycleOwner` |
+| "Setting `match_parent` on the View makes it fill the space" | Size is determined by the constraints passed in from Compose; give `fillMaxWidth()` or similar modifiers on the Compose side |
+| "No need to worry about `onReset` in lists" | View instances are reused from the pool; without resetting, the previous item's frame and playback progress bleed over |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能说清 `factory`、`update`、`onRelease`、`onReset` 各自的调用时机与职责边界。
-- [ ] 知道 `ComposeView` 四种 `ViewCompositionStrategy` 的差异，并能针对 Fragment 场景选对。
-- [ ] 能写出一段"带监听注销与资源释放"的 `AndroidView` 代码。
-- [ ] 能解释为什么 `AndroidView` 里 View 的尺寸由 Compose 约束决定。
+- [ ] Can explain the call timing and responsibility boundaries of `factory`, `update`, `onRelease`, and `onReset`.
+- [ ] Know the differences among `ComposeView`'s four `ViewCompositionStrategy` options, and can pick the right one for a Fragment scenario.
+- [ ] Can write an `AndroidView` snippet that unregisters listeners and releases resources.
+- [ ] Can explain why the View's size inside `AndroidView` is determined by Compose constraints.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

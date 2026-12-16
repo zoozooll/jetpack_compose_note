@@ -1,0 +1,183 @@
+---
+title: "Flow 冷流：flow 构建器、中间操作符与 collect / collectLatest"
+sidebar_position: 32
+sidebar_label: "Flow 冷流"
+description: "从\"每次收集都重新执行\"这一冷流本质出发，讲清 flow 构建器的上下文约束、map / filter / debounce 的惰性求值、collect 与 collectLatest 的取消语义。"
+---
+
+# Flow 冷流
+
+> 首页条目：**Flow 冷流 —— `flow {}`、map / filter / debounce、collect / collectLatest**
+
+## 一、核心结论
+
+1. Flow 是**冷的**：`flow { }` 里的代码在调用终止操作符（`collect`、`first`、`toList`）之前一行都不会执行；每多一个收集者，上游就多执行一遍。
+2. 中间操作符（`map`、`filter`、`debounce`、`flowOn`）只构建一条**描述链**，不产生任何执行；它们返回的是新的 `Flow`，本身是惰性的。
+3. `collectLatest` 在收到新元素时**取消上一个元素的处理块**，取消的是 `collect` 的 lambda，而不是上游；因此块内必须是可取消的挂起代码，`try/finally` 里要防止资源泄漏。
+
+## 二、原理拆解
+
+### 1. 冷，意味着"没有共享状态"
+
+```kotlin
+val tick = flow {
+    println("开始执行")     // 每次 collect 都会打印
+    emit(1)
+}
+tick.collect { }
+tick.collect { }            // 打印两次
+```
+
+`Flow` 接口只有一个方法 `collect(collector: FlowCollector<T>)`，`flow { }` 返回的是一个 `SafeFlow`，它的 `collect` 里才真正 `block.invoke(this)`。所以"执行时机"完全由终止操作符决定，这也是它天然支持背压（生产与消费在同一协程内串行）的原因。
+
+### 2. 上下文约束：为什么不能在 flow 里 launch
+
+`flow { }` 的实现有一个 `SafeCollector`，它在每次 `emit` 时校验当前协程上下文是否与收集时的上下文一致（`currentCoroutineContext()` 与 `collectContext` 比较）。在 `launch` 里 `emit` 会因为上下文不同而抛：
+
+```
+IllegalStateException: Flow invariant is violated: Emission from another coroutine is detected.
+```
+
+正确做法是用 `channelFlow { }`（支持并发 `send`）或 `callbackFlow { }`（把回调桥接成 Flow，必须 `awaitClose`）。
+
+### 3. 中间操作符分类
+
+| 分类 | 操作符 | 是否触发执行 | 说明 |
+| --- | --- | --- | --- |
+| 变换 | `map`、`transform`、`withIndex` | 否 | 一对一变换 |
+| 过滤 | `filter`、`filterNot`、`distinctUntilChanged`、`take` | 否 | `take(n)` 收满 n 个后取消上游 |
+| 展平 | `flatMapConcat`、`flatMapMerge`、`flatMapLatest` | 否 | `flatMapLatest` 新值到达即取消上一个内层流 |
+| 时间 | `debounce`、`sample`、`delay` | 否 | 需要 `@OptIn(FlowPreview::class)` |
+| 上下文 | `flowOn` | 否 | 只改变**上游**的调度器，不能改变下游 |
+| 异常 | `catch`、`retry`、`retryWhen` | 否 | `catch` 只捕获上游异常，不捕获下游 `collect` 块的异常 |
+| 终止 | `collect`、`first`、`single`、`toList`、`fold`、`count` | 是 | 返回非 Flow 结果，触发整条链执行 |
+
+### 4. collect 与 collectLatest 的语义差异
+
+`collect { value -> ... }` 是**串行**的：上一个元素处理完才会处理下一个，处理慢会反过来阻塞上游 emit（这就是 Flow 的天然背压）。
+
+`collectLatest { value -> ... }` 在每个新元素到达时，对上一个 lambda 所在的子协程调用 `cancel`，然后立刻启动新的处理。它**不会**取消上游的发射，所以上游会继续 `emit`，只是旧的处理被丢掉。代价是：处理块如果不可取消（例如纯 CPU 死循环、或阻塞 IO 不响应中断），`collectLatest` 无法真正中止它。
+
+`debounce(300)` 的典型用途是搜索框：默认 `debounce` 只在**超时后**才发射最后一个值（`debounce(0)` 等价于直通）；`sample(300)` 是固定周期取样，语义不同。
+
+## 三、执行流程图
+
+```mermaid
+sequenceDiagram
+    participant C as "收集者 collect"
+    participant M as "中间操作符链"
+    participant F as "flow 构建器"
+    C->>M: "订阅，请求第一个元素"
+    M->>F: "向下游请求数据"
+    F->>F: "执行 flow 块内代码"
+    F-->>M: "emit 元素"
+    M->>M: "map / filter / debounce 逐个处理"
+    M-->>C: "下发处理后的元素"
+    C->>C: "执行 collect lambda"
+    Note over C,F: "每多一个 collect 调用，上面整条链都会重新走一遍"
+    C->>F: "再次 collect 时重新执行 flow 块"
+```
+
+## 四、代码：从问题写法到正确写法
+
+### 反例 1：在 flow 构建器里 launch 后 emit
+
+```kotlin
+// 反例：在另一个协程里 emit，破坏 Flow 的上下文不变式
+fun badFlow(): Flow<Int> = flow {
+    launch {
+        emit(1) // 运行时报错：Flow invariant is violated
+    }
+}
+```
+
+### 反例 2：把 Flow 当成"只请求一次的缓存"来用
+
+```kotlin
+// 反例：每次访问 getter 都新建 Flow，界面上两个地方 collect 就会发两次请求
+val userFlow: Flow<User>
+    get() = flow { emit(api.loadUser()) }
+```
+
+### 正例 1：用 channelFlow 或 callbackFlow 处理并发发射
+
+```kotlin
+// channelFlow 允许在内部 launch 里 send，适合并发拉取多个数据源
+fun loadMerged(): Flow<Item> = channelFlow {
+    launch { send(localCache()) }
+    launch { send(remoteApi()) }
+    // 所有子协程结束后 channel 自动关闭
+}
+```
+
+```kotlin
+// callbackFlow 把回调 API 桥接成 Flow，awaitClose 必须写，否则收集结束时会抛异常
+fun locationUpdates(client: Client): Flow<Location> = callbackFlow {
+    val listener = object : Client.Listener {
+        override fun onLocation(l: Location) {
+            trySend(l) // 非挂起版本，在回调线程里安全
+        }
+    }
+    client.addListener(listener)
+    awaitClose { client.removeListener(listener) } // 收集者取消时清理
+}
+```
+
+### 正例 2：搜索框防抖 + 只保留最新请求
+
+```kotlin
+@OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
+fun search(queryFlow: Flow<String>): Flow<Result> = queryFlow
+    .debounce(300)                  // 300ms 内的连续输入只发最后一个
+    .map { it.trim() }
+    .filter { it.length >= 2 }      // 太短的输入不请求
+    .distinctUntilChanged()         // 相同关键词不重复请求
+    .flatMapLatest { key ->         // 新关键词到达即取消上一个请求
+        flow { emit(repo.search(key)) }
+            .flowOn(Dispatchers.IO) // 只影响上游，不影响收集者的线程
+    }
+```
+
+### 正例 3：collectLatest 处理"旧结果已过期"
+
+```kotlin
+// 每个新元素到达时，上一轮的渲染被取消，避免慢渲染覆盖新结果
+viewModelScope.launch {
+    stateFlow
+        .map { it.filter }
+        .collectLatest { filter ->
+            // 这里的 subList 是挂起函数，可被取消
+            val list = repo.query(filter)
+            render(list) // 如果期间来了新 filter，本行不会执行
+        }
+}
+```
+
+### 正例 4：终止操作符只取第一个值
+
+```kotlin
+// first 拿到第一个元素后立即取消上游，适合"一次性判断"
+val isReady: Boolean = healthFlow().first() == Status.READY
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| Flow 像 `LiveData` 一样是共享的 | Flow 是冷流，每个 `collect` 都独立执行上游；共享需要 `stateIn` / `shareIn` |
+| `flowOn` 能改变下游的线程 | `flowOn` 只作用于它**上游**的操作符与构建器，下游仍在收集者所在线程 |
+| `catch { }` 能捕获所有异常 | 它只捕获上游异常；下游 `collect` 块内的异常需要用 `try/catch` 或 `onEach { try }` |
+| `collectLatest` 会取消上游请求 | 它只取消上一个处理块，上游仍在继续 `emit`；取消上游要用 `flatMapLatest` |
+| 在 `flow { }` 里 `launch` 后 `emit` 没问题 | 会抛 `IllegalStateException: Flow invariant is violated`，应改用 `channelFlow` |
+| `debounce` 不需要额外配置 | 属于 `FlowPreview` API，必须 `@OptIn(FlowPreview::class)`，且其签名在 1.6 后允许在末尾传 lambda 判断 |
+
+## 六、自测清单
+
+- [ ] 能解释"冷流"在字节码执行时机上的含义，并说出两个 `collect` 会发生什么。
+- [ ] 能说清 `flow { }` 里并发 `emit` 报错的原因，以及 `channelFlow` / `callbackFlow` 的适用场景。
+- [ ] 能区分 `collect`、`collectLatest`、`flatMapLatest` 三者分别取消的是什么。
+- [ ] 能说出 `flowOn` 的作用方向，以及为什么把 `flowOn` 写在下游无效。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

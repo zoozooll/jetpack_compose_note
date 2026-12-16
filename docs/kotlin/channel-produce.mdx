@@ -1,139 +1,139 @@
 ---
-title: "Channel 与 produce：生产者消费者模型、容量策略与和 Flow 的取舍"
+title: "Channel & produce: Producer-Consumer, Capacity Strategies, and Trade-offs with Flow"
 sidebar_position: 35
-sidebar_label: "Channel 与 produce"
-description: "讲清 Channel 的四种容量语义、produce / consumeEach 的协程结构化保证、扇出与扇入模式，以及 Channel 与 Flow 各自该在什么场景使用。"
+sidebar_label: "Channel & produce"
+description: "Explains Channel's four capacity semantics, the structured concurrency guarantees of produce / consumeEach, fan-out and fan-in patterns, and which scenarios Channel and Flow each fit best."
 ---
 
-# Channel 与 produce
+# Channel & produce
 
-> 首页条目：**Channel 与 produce —— 生产者-消费者、容量策略、与 Flow 的取舍**
+> Home entry: **Channel & produce — producer-consumer, capacity strategies, trade-offs with Flow**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. `Channel` 是**协程间的一次性队列**：每个元素只会被**一个**接收者拿到（点对点），这是它与 `SharedFlow`（广播给所有订阅者）最本质的区别。
-2. 容量策略决定 `send` 何时挂起：`RENDEZVOUS`（0，必须双方同时就绪）、`BUFFERED`（64）、`CONFLATED`（1，覆盖旧值）、`UNLIMITED`（无界，可能 OOM）。
-3. `produce { }` 把生产者绑定到父协程的结构化作用域：父协程取消时生产者自动取消，生产者抛异常时父协程跟着失败；用完必须 `close()` 或让作用域自然结束，否则接收方会一直挂起等待。
+1. `Channel` is a **one-shot queue between coroutines**: each element is received by **exactly one** receiver (point-to-point), which is the most fundamental difference from `SharedFlow` (which broadcasts to all subscribers).
+2. The capacity strategy decides when `send` suspends: `RENDEZVOUS` (0, both sides must be ready at the same time), `BUFFERED` (64), `CONFLATED` (1, overwrites old values), `UNLIMITED` (unbounded, may OOM).
+3. `produce { }` binds the producer to the parent coroutine's structured scope: when the parent coroutine is cancelled, the producer is automatically cancelled; when the producer throws, the parent coroutine fails with it. After use, you must either `close()` it or let the scope end naturally, otherwise the receiver will hang forever waiting.
 
-## 二、原理拆解
+## 2. Under the Hood
 
-### 1. Channel 与 Flow 的本质分工
+### 1. The Essential Division of Labor Between Channel and Flow
 
-Flow 是"**数据的描述**"，收集才开始执行，天然支持每个收集者独立一份；Channel 是"**已经存在的队列**"，创建就开始积累元素，与有没有接收者无关。所以：
+Flow is a "**description of data**": execution only begins on collection, and it naturally supports an independent pass for each collector. Channel is an "**already-existing queue**": it starts accumulating elements as soon as it is created, regardless of whether any receiver exists. So:
 
-- 需要"冷启动、每个订阅者独立请求一次" → Flow；
-- 需要"多个消费者竞争同一批任务、任务只被处理一次" → Channel；
-- 需要"热的多播" → `SharedFlow`（`BroadcastChannel` 已在 coroutines 1.5 起废弃）。
+- Need "cold start, one independent request per subscriber" → Flow;
+- Need "multiple consumers competing for the same batch of tasks, each task processed only once" → Channel;
+- Need "hot multicast" → `SharedFlow` (`BroadcastChannel` has been deprecated since coroutines 1.5).
 
-### 2. 容量策略对照
+### 2. Capacity Strategy Comparison
 
-| 容量 | 常量值 | `send` 行为 | 溢出行为 | 适用场景 |
+| Capacity | Constant value | `send` behavior | Overflow behavior | Suitable for |
 | --- | --- | --- | --- | --- |
-| `Channel.RENDEZVOUS` | 0 | 必须等到有接收者调用 `receive` 才继续 | 无缓冲，不会溢出 | 强同步、握手式传递 |
-| `Channel.BUFFERED` | 64（`DEFAULT_BUFFER_SIZE`） | 缓冲未满立即返回 | 满了挂起 | 通用默认值 |
-| `Channel.CONFLATED` | 1 | 立即返回 | 新值覆盖未被取走的旧值 | 只要最新状态 |
-| `Channel.UNLIMITED` | `Int.MAX_VALUE` | 立即返回 | 永不挂起，可能 OOM | 生产远快于消费且数据不可丢、量可预估 |
+| `Channel.RENDEZVOUS` | 0 | Must wait until a receiver calls `receive` before continuing | No buffer, never overflows | Strong synchronization, handshake-style handoff |
+| `Channel.BUFFERED` | 64 (`DEFAULT_BUFFER_SIZE`) | Returns immediately while the buffer is not full | Suspends when full | General-purpose default |
+| `Channel.CONFLATED` | 1 | Returns immediately | A new value overwrites the unconsumed old value | Only care about the latest state |
+| `Channel.UNLIMITED` | `Int.MAX_VALUE` | Returns immediately | Never suspends, may OOM | Production far faster than consumption, where data must not be lost and volume is predictable |
 
-`Channel(capacity, onBufferOverflow)` 还允许显式指定 `BufferOverflow.SUSPEND`、`DROP_OLDEST`、`DROP_LATEST`；`RENDEZVOUS` 不能用丢弃策略（会抛 `IllegalArgumentException`）。
+`Channel(capacity, onBufferOverflow)` also lets you explicitly specify `BufferOverflow.SUSPEND`, `DROP_OLDEST`, or `DROP_LATEST`; `RENDEZVOUS` cannot use a dropping strategy (it throws `IllegalArgumentException`).
 
-### 3. 三种关闭语义
+### 3. Three Kinds of Close Semantics
 
-| 方法 | 作用 | 后续 `send` | 后续 `receive` |
+| Method | Effect | Subsequent `send` | Subsequent `receive` |
 | --- | --- | --- | --- |
-| `close()` | 正常关闭，接收方把缓冲里的元素收完后 `receive` 返回 `ClosedReceiveChannelException` | 抛 `ClosedSendChannelException` | 收完缓冲后抛异常 |
-| `close(cause)` | 带异常关闭 | 同上 | 收完缓冲后抛指定 `cause` |
-| `cancel(cause)` | 立即丢弃缓冲并关闭 | 同上 | 立即抛异常，缓冲元素丢失 |
+| `close()` | Normal close; once the receiver drains the buffered elements, `receive` returns `ClosedReceiveChannelException` | Throws `ClosedSendChannelException` | Throws after draining the buffer |
+| `close(cause)` | Close with an exception | Same as above | Throws the given `cause` after draining the buffer |
+| `cancel(cause)` | Immediately discards the buffer and closes | Same as above | Throws immediately; buffered elements are lost |
 
-`consumeEach` 会**在结束或异常时自动 `cancel` 通道**，所以它不能被调用两次；`for (x in channel)` 不会取消通道，可以多次遍历（但元素已被消费完）。
+`consumeEach` **automatically `cancel`s the channel when it finishes or throws**, so it cannot be called twice; `for (x in channel)` does not cancel the channel and can be traversed multiple times (though the elements have already been consumed).
 
-### 4. 扇出与扇入
+### 4. Fan-Out and Fan-In
 
-- **扇出（fan-out）**：多个消费者 `for (x in channel)` 竞争同一个 Channel，每个元素只被一个消费者拿到，天然实现任务分发。
-- **扇入（fan-in）**：多个生产者向同一个 Channel `send`，接收方按到达顺序处理。
+- **Fan-out**: multiple consumers with `for (x in channel)` compete for the same Channel; each element is received by only one consumer, naturally distributing tasks.
+- **Fan-in**: multiple producers `send` to the same Channel, and the receiver processes them in arrival order.
 
-`produce` 的好处是：`ProducerScope` 继承 `CoroutineScope`，生产者内部的 `launch` 会被 `produce` 作用域管理；`produce` 的返回值是一个 `ReceiveChannel`，取消它就会取消整个生产者协程。
+The benefit of `produce` is that `ProducerScope` extends `CoroutineScope`, so `launch` calls inside the producer are managed by the `produce` scope; the return value of `produce` is a `ReceiveChannel`, and cancelling it cancels the entire producer coroutine.
 
-## 三、执行流程图
+## 3. Sequence Diagram
 
 ```mermaid
 sequenceDiagram
-    participant P as "生产者 produce"
-    participant CH as "Channel 缓冲区"
-    participant C1 as "消费者 A"
-    participant C2 as "消费者 B"
-    P->>CH: "send 元素 1"
-    CH-->>C1: "receive 元素 1，元素被取走"
-    P->>CH: "send 元素 2"
-    CH-->>C2: "receive 元素 2，另一个消费者拿到"
-    P->>CH: "send 元素 3"
-    Note over CH: "缓冲已满时 send 挂起等待空位"
-    P->>CH: "close 关闭通道"
-    CH-->>C1: "缓冲取完后抛出关闭异常"
-    CH-->>C2: "缓冲取完后抛出关闭异常"
+    participant P as "Producer produce"
+    participant CH as "Channel buffer"
+    participant C1 as "Consumer A"
+    participant C2 as "Consumer B"
+    P->>CH: "send element 1"
+    CH-->>C1: "receive element 1, element taken"
+    P->>CH: "send element 2"
+    CH-->>C2: "receive element 2, another consumer gets it"
+    P->>CH: "send element 3"
+    Note over CH: "When the buffer is full, send suspends waiting for space"
+    P->>CH: "close the channel"
+    CH-->>C1: "Throws close exception after buffer is drained"
+    CH-->>C2: "Throws close exception after buffer is drained"
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-### 反例 1：全局 Channel 不关闭，接收方永久挂起
+### Bad Example 1: A global Channel that is never closed, so receivers hang forever
 
 ```kotlin
-// 反例：通道是顶层单例，生产者出错退出后不 close，接收方永远等下去
+// Bad example: the channel is a top-level singleton; when the producer dies on error without close, receivers wait forever
 val eventChannel = Channel<Event>(Channel.BUFFERED)
 
 fun startProducer(scope: CoroutineScope) {
     scope.launch {
         while (true) {
-            eventChannel.send(pollEvent()) // 一旦这里抛异常，通道仍然打开
+            eventChannel.send(pollEvent()) // If this throws, the channel remains open
         }
     }
 }
 ```
 
-### 反例 2：用已废弃的 BroadcastChannel
+### Bad Example 2: Using the deprecated BroadcastChannel
 
 ```kotlin
-// 反例：coroutines 1.5 起 BroadcastChannel 已废弃，多播请改用 SharedFlow
+// Bad example: BroadcastChannel has been deprecated since coroutines 1.5; use SharedFlow for multicast
 @OptIn(DelicateCoroutinesApi::class)
 val bus = GlobalScope.broadcast<Event> { }
 ```
 
-### 正例 1：produce 绑定结构化作用域
+### Good Example 1: produce bound to a structured scope
 
 ```kotlin
 fun CoroutineScope.launchWorker(limit: Int): ReceiveChannel<Task> = produce(
-    capacity = Channel.BUFFERED // 缓冲 64，生产快于消费时不会立刻挂起
+    capacity = Channel.BUFFERED // Buffer of 64, so production faster than consumption doesn't suspend immediately
 ) {
     for (i in 1..limit) {
-        send(Task(i))           // 缓冲满时挂起，形成背压
+        send(Task(i))           // Suspends when the buffer is full, providing backpressure
     }
-    // 块结束自动 close，接收方不会永久挂起
+    // The block closes the channel automatically on exit, so receivers never hang forever
 }
 
-// 使用端：produce 与消费都在同一个父作用域，父协程取消时一起取消
+// Usage: produce and consumption live in the same parent scope, and cancel together when the parent is cancelled
 suspend fun run() = coroutineScope {
     val jobs = launchWorker(100)
-    for (task in jobs) {        // 收完自动退出，不会抛多余异常
+    for (task in jobs) {        // Exits automatically after draining, with no extra exception
         handle(task)
     }
 }
 ```
 
-### 正例 2：扇出，多消费者竞争同一批任务
+### Good Example 2: Fan-out, multiple consumers competing for the same tasks
 
 ```kotlin
 suspend fun dispatch(tasks: List<Task>) = coroutineScope {
     val queue = Channel<Task>(capacity = 32)
 
-    // 生产者：投递完就关闭，让消费者能自然退出
+    // Producer: close after sending everything so consumers can exit naturally
     launch {
         for (t in tasks) queue.send(t)
-        queue.close()          // 必须关闭，否则消费者一直挂起
+        queue.close()          // Must close, otherwise consumers hang forever
     }
 
-    // 三个消费者竞争，每个任务只会被其中一个处理
+    // Three consumers compete; each task is processed by exactly one of them
     repeat(3) {
         launch {
-            for (task in queue) {   // for 循环在 close 后正常结束
+            for (task in queue) {   // The for loop ends normally after close
                 process(task)
             }
         }
@@ -141,55 +141,55 @@ suspend fun dispatch(tasks: List<Task>) = coroutineScope {
 }
 ```
 
-### 正例 3：用 trySend 在非挂起上下文投递
+### Good Example 3: Using trySend from a non-suspending context
 
 ```kotlin
-// 界面回调里不能挂起，用 trySend 并处理失败分支
+// UI callbacks cannot suspend; use trySend and handle the failure branch
 fun onEvent(e: Event) {
     val result = channel.trySend(e)
     if (result.isFailure) {
-        // 通道已关闭或缓冲满，明确记录而不是静默丢弃
-        Log.w("TAG", "事件丢弃: $e", result.exceptionOrNull())
+        // The channel is closed or the buffer is full; log it explicitly instead of silently dropping it
+        Log.w("TAG", "Dropped event: $e", result.exceptionOrNull())
     }
 }
 ```
 
-### 正例 4：需要"每个订阅者都收到"时改用 SharedFlow
+### Good Example 4: Switch to SharedFlow when every subscriber must receive the event
 
 ```kotlin
-// 事件需要广播给所有订阅者，Channel 是错误的工具
+// Events need to be broadcast to all subscribers; Channel is the wrong tool
 private val _bus = MutableSharedFlow<Event>(extraBufferCapacity = 8)
 val bus: SharedFlow<Event> = _bus.asSharedFlow()
 ```
 
-### 正例 5：用 awaitClose 把回调桥接成通道
+### Good Example 5: Bridging callbacks into a channel with awaitClose
 
 ```kotlin
 fun callbacks(): ReceiveChannel<Callback> = GlobalScope.produce {
     val listener = Listener { trySend(it) }
     register(listener)
-    awaitClose { unregister(listener) } // 通道关闭时一定会执行
+    awaitClose { unregister(listener) } // Guaranteed to run when the channel closes
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| Channel 也能广播给多个接收者 | 每个元素只会被一个接收者拿走；广播要用 `SharedFlow` |
-| `produce` 结束不会自动关闭通道 | `produce` 的块执行完会 close，但异常路径下需要确认取消传播，接收方一般收到关闭异常 |
-| `consumeEach` 可以重复调用 | 它在结束时 `cancel` 通道，第二次调用会抛 `IllegalStateException` |
-| `UNLIMITED` 容量最省心 | 无界缓冲在消费跟不上时会持续吃内存，最终 OOM |
-| `trySend` 失败无所谓 | 失败意味着数据丢失，必须显式处理或改用带缓冲/重试的策略 |
-| `Channel` 可以替代 Flow 做数据流 | 缺少操作符体系与生命周期感知，冷数据流应优先用 Flow |
+| A Channel can also broadcast to multiple receivers | Each element is taken by only one receiver; use `SharedFlow` for broadcasting |
+| `produce` won't close the channel automatically when it ends | The `produce` block closes the channel on completion, but on exception paths you should confirm cancellation propagates; receivers generally get a close exception |
+| `consumeEach` can be called repeatedly | It `cancel`s the channel when it finishes, so a second call throws `IllegalStateException` |
+| `UNLIMITED` capacity is the most worry-free | An unbounded buffer keeps consuming memory when consumers can't keep up, eventually resulting in OOM |
+| A failed `trySend` doesn't matter | Failure means data loss; you must handle it explicitly or switch to a buffered/retry strategy |
+| `Channel` can replace Flow for data streams | It lacks the operator ecosystem and lifecycle awareness; cold data streams should prefer Flow |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能说出 Channel 与 SharedFlow 在"一个元素能被几个消费者拿到"上的区别。
-- [ ] 能列出四种容量策略的常量值与 `send` 挂起条件。
-- [ ] 能写出扇出模式，并解释为什么生产者必须 `close()`。
-- [ ] 能判断一个需求该用 `Channel`、`produce` 还是 `Flow`，并说明理由。
+- [ ] I can describe how Channel and SharedFlow differ in "how many consumers can receive one element".
+- [ ] I can list the constant values and `send` suspension conditions for all four capacity strategies.
+- [ ] I can write the fan-out pattern and explain why the producer must call `close()`.
+- [ ] I can decide whether a requirement should use `Channel`, `produce`, or `Flow`, and justify the choice.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

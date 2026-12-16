@@ -10,8 +10,8 @@ import {themes as prismThemes} from 'prism-react-renderer';
 
 /** @type {import('@docusaurus/types').Config} */
 const config = {
-  title: 'Android 开发知识清单',
-  tagline: 'Kotlin · Jetpack Compose · OkHttp 核心知识点速查',
+  title: 'Android Development Knowledge Base',
+  tagline: 'Kotlin · Jetpack Compose · OkHttp quick reference',
   favicon: 'img/favicon.ico',
 
   // Future flags, see https://docusaurus.io/docs/api/docusaurus-config#future
@@ -40,12 +40,21 @@ const config = {
 
   themes: ['@docusaurus/theme-mermaid'],
 
-  // Even if you don't use internationalization, you can use this field to set
-  // useful metadata like html lang. For example, if your site is Chinese, you
-  // may want to replace "en" with "zh-Hans".
+  // Internationalization: English is the default locale served at the site root,
+  // Simplified Chinese is served under /zh-Hans/.
   i18n: {
     defaultLocale: 'en',
-    locales: ['en'],
+    locales: ['en', 'zh-Hans'],
+    localeConfigs: {
+      en: {
+        label: 'English',
+        htmlLang: 'en',
+      },
+      'zh-Hans': {
+        label: '简体中文',
+        htmlLang: 'zh-Hans',
+      },
+    },
   },
 
   presets: [
@@ -103,12 +112,16 @@ const config = {
             type: 'docSidebar',
             sidebarId: 'tutorialSidebar',
             position: 'left',
-            label: '知识清单',
+            label: 'Knowledge Base',
           },
           {to: '/blog', label: 'Blog', position: 'left'},
           {
             href: 'https://github.com/zoozooll/jetpack_compose_note',
             label: 'GitHub',
+            position: 'right',
+          },
+          {
+            type: 'localeDropdown',
             position: 'right',
           },
         ],
@@ -120,8 +133,16 @@ const config = {
             title: 'Docs',
             items: [
               {
-                label: 'Kotlin 语言基础',
+                label: 'Kotlin Basics',
                 to: '/docs/kotlin',
+              },
+              {
+                label: 'Jetpack Compose',
+                to: '/docs/compose',
+              },
+              {
+                label: 'OkHttp Networking',
+                to: '/docs/okhttp',
               },
             ],
           },

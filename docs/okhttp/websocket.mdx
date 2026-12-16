@@ -1,107 +1,107 @@
 ---
-title: "WebSocket：newWebSocket、监听回调与心跳重连"
+title: "WebSocket: newWebSocket, Listener Callbacks, and Heartbeat Reconnection"
 sidebar_position: 26
 sidebar_label: "WebSocket"
-description: "讲清 OkHttp WebSocket 的握手、WebSocketListener 回调语义、pingInterval 心跳与断线重连的工程实现。"
+description: "Explains the OkHttp WebSocket handshake, WebSocketListener callback semantics, pingInterval heartbeats, and a practical implementation of disconnect reconnection."
 ---
 
 # WebSocket
 
-> 首页条目：**WebSocket —— newWebSocket、WebSocketListener、ping/pong 心跳与重连**
+> Home entry: **WebSocket — newWebSocket, WebSocketListener, ping/pong heartbeats, and reconnection**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. 建立连接只需一行：`client.newWebSocket(request, listener)`，请求方法必须是 **GET**，URL 用 `ws://` 或 `wss://`；OkHttp 会完成 `Upgrade: websocket` 握手，服务端返回 **101 Switching Protocols** 后回调 `onOpen`。
-2. 心跳靠 `OkHttpClient.Builder.pingInterval(...)`：设置后 OkHttp 会**自动发送 ping 帧**并等待 pong，超时则判定连接僵死并触发 `onFailure`；业务层不需要手写心跳定时器。
-3. 重连必须自己做，且要区分关闭码：**`1000`（正常关闭）不重连，`1006`（异常断开）与网络异常才重连**，并配合指数退避 + 抖动，避免服务端重启时全体客户端同时冲击。
+1. Establishing a connection takes one line: `client.newWebSocket(request, listener)`. The request method must be **GET** and the URL must use `ws://` or `wss://`; OkHttp performs the `Upgrade: websocket` handshake and calls `onOpen` after the server responds with **101 Switching Protocols**.
+2. Heartbeats rely on `OkHttpClient.Builder.pingInterval(...)`: once set, OkHttp **automatically sends ping frames** and waits for pong; on timeout it declares the connection dead and triggers `onFailure`. The application layer doesn't need to write a heartbeat timer.
+3. Reconnection must be implemented by you, and you must distinguish close codes: **do not reconnect on `1000` (normal closure); reconnect on `1006` (abnormal closure) and network errors**, paired with exponential backoff + jitter to avoid all clients hitting the server at once when it restarts.
 
-## 二、原理拆解
+## 2. How It Works
 
 ```kotlin
 fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket
-fun pingInterval(interval: Duration): Builder   // 必须大于 0，默认 0 表示不发 ping
+fun pingInterval(interval: Duration): Builder   // Must be greater than 0; default 0 means no ping
 ```
 
-`WebSocketListener` 的回调语义：
+`WebSocketListener` callback semantics:
 
-| 回调 | 触发时机 | 注意事项 |
+| Callback | When it fires | Notes |
 | --- | --- | --- |
-| `onOpen(webSocket, response)` | 收到 101 响应，连接可用 | 此时才可安全 `send`，之前的发送会排队 |
-| `onMessage(webSocket, text: String)` | 收到文本帧 | 运行在 OkHttp 的读线程，不要阻塞 |
-| `onMessage(webSocket, bytes: ByteString)` | 收到二进制帧 | 两种重载都要实现，否则二进制消息被忽略 |
-| `onClosing(webSocket, code, reason)` | 收到对端 close 帧 | 应尽快 `webSocket.close(code, null)` 回应 |
-| `onClosed(webSocket, code, reason)` | 关闭完成 | 连接已释放，可在这里触发重连判定 |
-| `onFailure(webSocket, t, response)` | 握手失败或连接异常 | 连接不可再用，必须新建 WebSocket |
+| `onOpen(webSocket, response)` | Received the 101 response; connection is usable | Only now is `send` safe; earlier sends are queued |
+| `onMessage(webSocket, text: String)` | Received a text frame | Runs on OkHttp's reader thread; don't block |
+| `onMessage(webSocket, bytes: ByteString)` | Received a binary frame | Implement both overloads, otherwise binary messages are ignored |
+| `onClosing(webSocket, code, reason)` | Received a close frame from the peer | Respond with `webSocket.close(code, null)` as soon as possible |
+| `onClosed(webSocket, code, reason)` | Closure complete | The connection is released; you can trigger reconnect decisions here |
+| `onFailure(webSocket, t, response)` | Handshake failed or connection errored | The connection is unusable; a new WebSocket must be created |
 
-关闭码的工程含义：
+Engineering meaning of close codes:
 
-| 关闭码 | 含义 | 是否应重连 |
+| Close code | Meaning | Should reconnect? |
 | --- | --- | --- |
-| `1000` | Normal Closure | 否，主动结束 |
-| `1001` | Going Away（服务端重启、页面卸载） | 可以，带退避 |
-| `1002` / `1003` | 协议错误 / 数据类型不支持 | 否，重连也会继续失败 |
-| `1006` | Abnormal Closure（没有收到 close 帧） | **是**，典型网络断开 |
-| `1011` | 服务端内部错误 | 可以，但需要退避 |
-| `4000`–`4999` | 私有语义（如登录态失效） | 按业务约定，通常不重连 |
+| `1000` | Normal Closure | No; intentional close |
+| `1001` | Going Away (server restart, page unload) | Yes, with backoff |
+| `1002` / `1003` | Protocol error / unsupported data type | No; reconnecting will keep failing |
+| `1006` | Abnormal Closure (no close frame received) | **Yes**; typical network drop |
+| `1011` | Server internal error | Yes, but with backoff |
+| `4000`–`4999` | Private meaning (e.g. session expired) | Per business convention; usually no reconnect |
 
-其他约束：
+Other constraints:
 
-- `send()` 返回 `Boolean`，队列超过 `16 MiB` 时返回 `false`（消息被丢弃），不要假设永远成功。
-- WebSocket 是长连接，**同一个 `OkHttpClient` 实例要复用**，否则连接池与线程池会随重连次数增长。
-- 连接建立后读超时不再作为心跳检测手段，`pingInterval` 才是判断僵死的唯一机制。
+- `send()` returns `Boolean` and returns `false` when the queue exceeds `16 MiB` (the message is dropped); don't assume it always succeeds.
+- WebSocket is a long-lived connection, so **reuse the same `OkHttpClient` instance**; otherwise connection pools and thread pools grow with each reconnect.
+- Once connected, read timeouts are no longer a heartbeat mechanism; `pingInterval` is the only way to detect a dead connection.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 sequenceDiagram
-    participant App as 业务层
+    participant App as Application layer
     participant WS as OkHttp WebSocket
-    participant S as 服务端
+    participant S as Server
 
-    App->>WS: newWebSocket 请求 GET 且带 Upgrade 头
-    WS->>S: HTTP 握手
+    App->>WS: newWebSocket with GET request and Upgrade header
+    WS->>S: HTTP handshake
     S-->>WS: 101 Switching Protocols
     WS-->>App: onOpen
-    loop 心跳周期
-        WS->>S: ping 帧
-        S-->>WS: pong 帧
+    loop Heartbeat interval
+        WS->>S: ping frame
+        S-->>WS: pong frame
     end
-    S-->>WS: 文本帧
+    S-->>WS: text frame
     WS-->>App: onMessage text
-    App->>WS: send 消息
-    S-->>WS: close 帧 1006 异常
-    WS-->>App: onFailure 或 onClosed
-    App->>App: 指数退避后重建 WebSocket
+    App->>WS: send message
+    S-->>WS: close frame 1006 abnormal
+    WS-->>App: onFailure or onClosed
+    App->>App: rebuild WebSocket after exponential backoff
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From the Problematic Version to the Correct Version
 
-反例：每次重连都 `new OkHttpClient()`，没有心跳、没有退避，回调里还做阻塞操作。
+Counter-example: calling `new OkHttpClient()` on every reconnect, with no heartbeat, no backoff, and blocking work inside callbacks.
 
 ```kotlin
-// 反例：随手 new client + 无心跳 + 无退避
+// Counter-example: creating a new client each time, no heartbeat, no backoff
 fun connectBad(url: String) {
-    val client = OkHttpClient()                    // 每次新建，线程池与连接池泄漏
+    val client = OkHttpClient()                    // Created every time, leaking thread pools and connection pools
     val request = Request.Builder().url(url).build()
     client.newWebSocket(request, object : WebSocketListener() {
         override fun onFailure(w: WebSocket, t: Throwable, r: Response?) {
-            connectBad(url)                        // 立即重连，服务端故障时形成重连风暴
+            connectBad(url)                        // Reconnects immediately, causing a reconnect storm when the server is down
         }
 
         override fun onMessage(w: WebSocket, text: String) {
-            Thread.sleep(2000)                     // 阻塞读线程，后续消息全部堆积
+            Thread.sleep(2000)                     // Blocks the reader thread, piling up all subsequent messages
             handle(text)
         }
     })
 }
 ```
 
-正例一：复用单个 client、开启 `pingInterval`，并把消息派发到业务线程。
+Good example 1: reuse a single client, enable `pingInterval`, and dispatch messages to a business thread.
 
 ```kotlin
-// 正例一：单一 client + 内置心跳
+// Good example 1: single client + built-in heartbeat
 val wsClient: OkHttpClient = OkHttpClient.Builder()
-    .pingInterval(Duration.ofSeconds(30))    // 30 秒发一次 ping，无 pong 则判定僵死
+    .pingInterval(Duration.ofSeconds(30))    // Send a ping every 30 seconds; no pong means the connection is dead
     .build()
 
 class ChatSocket(
@@ -115,14 +115,14 @@ class ChatSocket(
         private set
 
     fun connect() {
-        val request = Request.Builder().url(url).build()   // ws 或 wss，方法必须是 GET
+        val request = Request.Builder().url(url).build()   // ws or wss; the method must be GET
         socket = wsClient.newWebSocket(request, this)
     }
 
     fun send(text: String): Boolean = socket?.send(text) ?: false
 
     override fun onOpen(webSocket: WebSocket, response: Response) {
-        // 101 握手完成，此时发送才是安全的
+        // The 101 handshake is complete; sending is safe only now
         webSocket.send("{\"type\":\"hello\"}")
     }
 
@@ -133,22 +133,22 @@ class ChatSocket(
     }
 
     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-        webSocket.close(1000, null)      // 回应 close 帧，完成优雅关闭
+        webSocket.close(1000, null)      // Respond to the close frame for a graceful shutdown
     }
 
     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = onClosed(code, reason)
 
     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
         socket = null
-        onClosed(1006, t.message.orEmpty())    // 异常断开统一按 1006 处理
+        onClosed(1006, t.message.orEmpty())    // Treat all abnormal disconnects as 1006
     }
 }
 ```
 
-正例二：按关闭码决定是否重连，并做指数退避 + 抖动。
+Good example 2: decide whether to reconnect based on the close code, with exponential backoff + jitter.
 
 ```kotlin
-// 正例二：可重连的控制器
+// Good example 2: reconnecting controller
 class ReconnectingSocket(private val url: String) {
 
     private var attempt = 0
@@ -160,52 +160,52 @@ class ReconnectingSocket(private val url: String) {
         manuallyClosed = false
         chat = ChatSocket(
             url = url,
-            onText = { /* 切主线程后更新 UI */ },
+            onText = { /* update UI after switching to the main thread */ },
             onClosed = { code, _ -> if (shouldReconnect(code)) scheduleReconnect() },
         ).also { it.connect() }
     }
 
     fun stop() {
-        manuallyClosed = true                 // 主动关闭：不再重连
+        manuallyClosed = true                 // Intentional close: do not reconnect
         handler.removeCallbacksAndMessages(null)
         chat?.socket?.close(1000, "bye")
     }
 
     private fun shouldReconnect(code: Int): Boolean {
         if (manuallyClosed) return false
-        // 1000 正常关闭、1002/1003 协议错误：重连无意义
+        // 1000 normal closure, 1002/1003 protocol errors: reconnecting is pointless
         return code != 1000 && code != 1002 && code != 1003
     }
 
     private fun scheduleReconnect() {
-        val base = minOf(30_000L, 1_000L * (1 shl minOf(attempt, 5)))   // 1s 起，封顶 30s
-        val delay = base + Random.nextLong(0, 1_000)                    // 抖动，避免同时重连
+        val base = minOf(30_000L, 1_000L * (1 shl minOf(attempt, 5)))   // Starts at 1s, capped at 30s
+        val delay = base + Random.nextLong(0, 1_000)                    // Jitter to avoid simultaneous reconnects
         attempt++
         handler.postDelayed({ if (!manuallyClosed) start() }, delay)
     }
 }
 ```
 
-连接成功后记得把 `attempt` 归零，否则退避时间会一直停在最大值。
+Remember to reset `attempt` to zero after a successful connection, otherwise the backoff time stays stuck at its maximum.
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| 每次重连都 `new OkHttpClient()` | 连接池、Dispatcher 线程池都会随之新建，长时间运行必然资源泄漏，应复用单例 |
-| 认为需要自己写定时 ping | `pingInterval` 已内置 ping/pong 与超时判定，手写定时器反而容易与 OkHttp 内部状态冲突 |
-| 在 `onMessage` 里做耗时或阻塞操作 | 回调运行在 OkHttp 读线程，阻塞会导致后续消息（含 pong）无法处理，心跳随即超时 |
-| `close(1006, ...)` 主动断线 | `1006` 是保留码，不允许应用层发送；主动关闭用 `1000` |
-| 只重写 `onMessage(text)` | 二进制帧会走 `onMessage(bytes)` 重载，不实现就等于丢消息 |
-| 收到 `101` 之前就 send | `newWebSocket` 返回时握手尚未完成，消息会排队但状态不可知，稳妥做法是在 `onOpen` 里首发 |
+| Calling `new OkHttpClient()` on every reconnect | The connection pool and Dispatcher thread pool are recreated too; resource leaks are inevitable over time, so reuse a singleton |
+| Thinking you need to write your own periodic ping | `pingInterval` already includes ping/pong and timeout detection; a hand-written timer easily conflicts with OkHttp's internal state |
+| Doing slow or blocking work in `onMessage` | Callbacks run on OkHttp's reader thread; blocking prevents subsequent messages (including pong) from being handled, and the heartbeat times out right after |
+| Calling `close(1006, ...)` to close intentionally | `1006` is a reserved code that applications aren't allowed to send; use `1000` for intentional closes |
+| Only overriding `onMessage(text)` | Binary frames go to the `onMessage(bytes)` overload; not implementing it means silently dropping messages |
+| Sending before receiving `101` | When `newWebSocket` returns, the handshake isn't complete; messages are queued but the state is unknown, so the safe approach is to send first in `onOpen` |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能写出 `newWebSocket(request, listener)` 的调用前提：GET 方法、`ws`/`wss` URL、101 响应。
-- [ ] 能说出 `WebSocketListener` 六个回调的触发时机，尤其是 `onClosing` 与 `onClosed` 的区别。
-- [ ] 知道 `pingInterval` 的作用与默认值 0 的含义。
-- [ ] 能按关闭码区分"应重连"与"不应重连"，并实现带抖动的指数退避。
+- [ ] Be able to write the preconditions for calling `newWebSocket(request, listener)`: GET method, `ws`/`wss` URL, 101 response.
+- [ ] Be able to describe when each of the six `WebSocketListener` callbacks fires, especially the difference between `onClosing` and `onClosed`.
+- [ ] Know what `pingInterval` does and what the default value of 0 means.
+- [ ] Be able to distinguish "should reconnect" from "should not reconnect" by close code, and implement jittered exponential backoff.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

@@ -1,120 +1,120 @@
 ---
-title: "可见性修饰符：private、protected、internal 与 public 的边界"
+title: "Visibility Modifiers: The Boundaries of private, protected, internal, and public"
 sidebar_position: 20
-sidebar_label: "可见性修饰符"
-description: "讲清四种可见性修饰符在类内、子类、模块内、模块外的实际生效范围，以及 internal 的名称改写实现细节。"
+sidebar_label: "Visibility Modifiers"
+description: "Explains the actual scope of the four visibility modifiers within a class, in subclasses, within a module, and outside a module, plus the implementation details of internal name mangling."
 ---
 
-# 可见性修饰符
+# Visibility Modifiers
 
-> 首页条目：**可见性修饰符 —— private、protected、internal（模块内）、public 的适用范围**
+> Home entry: **Visibility Modifiers — the scope of private, protected, internal (within a module), and public**
 
-## 一、核心结论
+## 1. Core Takeaways
 
-1. Kotlin 有四种可见性：`private`、`protected`、`internal`、`public`（默认），**没有 Java 的「包可见」**；`internal` 才是「模块内可见」，模块 = 一个 Gradle module 或一次编译单元。
-2. `protected` 完全不同于 Java：它**只对子类可见，同一个包里的其他类看不到**；并且 `protected` 不能修饰顶层声明，也不能用于 `object` 的成员。
-3. `internal` 在 JVM 上靠**名称改写**实现（`foo` 变成 `foo$module_name`），因此它只是编译期的软约束，反射和 Java 代码都能绕过。
+1. Kotlin has four visibilities: `private`, `protected`, `internal`, and `public` (the default). It **does not have Java's package-private**; `internal` means "visible within a module", where a module is one Gradle module or one compilation unit.
+2. `protected` is completely different from Java: it is **visible only to subclasses, and other classes in the same package cannot see it**; also `protected` cannot modify top-level declarations and cannot be used for `object` members.
+3. `internal` is implemented on the JVM through **name mangling** (`foo` becomes `foo$module_name`), so it is only a compile-time soft constraint that reflection and Java code can bypass.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 可见范围对照
+### Visibility Scope Comparison
 
-| 修饰符 | 同类内 | 子类 | 同模块 | 跨模块 |
+| Modifier | Same class | Subclasses | Same module | Cross-module |
 | --- | --- | --- | --- | --- |
-| `private`（类成员） | 可见 | 不可见 | 不可见 | 不可见 |
-| `private`（顶层） | 仅本文件 | 不可见 | 不可见 | 不可见 |
-| `protected` | 可见 | 可见 | 仅通过子类可见 | 仅通过子类可见 |
-| `internal` | 可见 | 可见 | 可见 | 不可见 |
-| `public` | 可见 | 可见 | 可见 | 可见 |
+| `private` (class member) | Visible | Not visible | Not visible | Not visible |
+| `private` (top-level) | This file only | Not visible | Not visible | Not visible |
+| `protected` | Visible | Visible | Visible only through subclasses | Visible only through subclasses |
+| `internal` | Visible | Visible | Visible | Not visible |
+| `public` | Visible | Visible | Visible | Visible |
 
-注意 `private` 在顶层声明时的语义是**文件级**，不是包级：同一个文件里可以访问，另一个文件即使同包也访问不到。
+Note that `private` on a top-level declaration means **file-level**, not package-level: accessible within the same file, but another file in the same package cannot access it.
 
-### internal 是怎么实现的
+### How internal Is Implemented
 
-JVM 没有模块级可见性，Kotlin 编译器的做法是：
+The JVM has no module-level visibility, so the Kotlin compiler:
 
-- 对 `internal` **函数**做名称改写，`fun load()` 编译为 `load$app_release()` 这样的符号；
-- 对 `internal` **类**同样改写类名；
-- 对 `internal` **属性**，改写其 getter/setter 的名字，字段本身通常仍是 `private`。
+- Mangles the names of `internal` **functions**: `fun load()` compiles to a symbol like `load$app_release()`;
+- Similarly mangles the class names of `internal` **classes**;
+- For `internal` **properties**, mangles the getter/setter names, while the field itself usually remains `private`.
 
-这带来两个后果：一是 Java 调用方必须原样写出被改写的名字（几乎等于不可用）；二是**同一个模块的不同编译单元必须使用同一个模块名**，否则会出现「同事能调、我调不到」的诡异报错。Gradle 里模块名默认取 archivesName，可通过 `-module-name` 编译参数覆盖。
+This has two consequences: first, Java callers must write out the mangled names verbatim (which is nearly unusable); second, **different compilation units of the same module must use the same module name**, otherwise you get the bizarre error "my colleague can call it, but I cannot". In Gradle the module name defaults to `archivesName` and can be overridden with the `-module-name` compiler parameter.
 
-### 为什么没有包可见
+### Why There Is No Package-Private
 
-包可见（Java 的 default）依赖「包的边界稳定」这个假设，但在 Kotlin 多平台与增量编译场景下，包并不是有效的封装单元。Kotlin 用 `internal` 把边界提升到「模块」，粒度更粗但更可控：一个模块内部可以随意重构包结构，而不破坏对外契约。
+Package-private (Java's default) relies on the assumption that "package boundaries are stable", but in Kotlin multiplatform and incremental compilation scenarios, packages are not effective encapsulation units. Kotlin uses `internal` to lift the boundary to the "module": coarser granularity but more controllable — packages can be refactored freely inside a module without breaking the external contract.
 
-### 选择策略
+### Selection Strategy
 
-| 场景 | 推荐 | 理由 |
+| Scenario | Recommended | Reason |
 | --- | --- | --- |
-| 只在类型内部使用的辅助方法 | `private` | 最小暴露面，改动不影响任何调用方 |
-| 需要子类覆写或读取的钩子 | `protected` | 只对继承体系开放 |
-| 多模块工程里模块之间共享的实现类 | `internal` | 对 app 模块不可见，避免被误用 |
-| 对外 SDK 的 API | `public` | 显式标注，配合 `@PublishedApi` 谨慎处理 |
+| Helper methods used only inside a type | `private` | Minimal exposure; changes affect no callers |
+| Hooks that subclasses need to override or read | `protected` | Open only to the inheritance hierarchy |
+| Implementation classes shared between modules in a multi-module project | `internal` | Invisible to the app module, avoiding misuse |
+| APIs of an external SDK | `public` | Explicitly annotated, handled carefully with `@PublishedApi` |
 
-## 三、执行流程图
+## 3. Execution Flow Diagram
 
 ```mermaid
 flowchart TD
-    A["新增一个声明需要选可见性"] --> B{"只在当前文件用吗"}
-    B -- "是" --> C["private"]
-    B -- "否" --> D{"只在当前类内部用吗"}
-    D -- "是" --> E["private 类成员"]
-    D -- "否" --> F{"需要子类覆写吗"}
-    F -- "是" --> G["protected"]
-    F -- "否" --> H{"只需要本模块可见吗"}
-    H -- "是" --> I["internal"]
-    H -- "否" --> J["public 并视为对外契约"]
+    A["Adding a declaration and choosing its visibility"] --> B{"Used only in the current file?"}
+    B -- "Yes" --> C["private"]
+    B -- "No" --> D{"Used only inside the current class?"}
+    D -- "Yes" --> E["private class member"]
+    D -- "No" --> F{"Do subclasses need to override it?"}
+    F -- "Yes" --> G["protected"]
+    F -- "No" --> H{"Only needs to be visible in this module?"}
+    H -- "Yes" --> I["internal"]
+    H -- "No" --> J["public, and treat it as an external contract"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例：所有成员都写成 `public`，把实现细节变成事实上的 API。
+Anti-pattern: every member is written as `public`, turning implementation details into a de facto API.
 
 ```kotlin
-// 反例：内部缓存和同步方法全部暴露，外部就能绕过校验直接改状态
+// Anti-pattern: internal cache and helper methods are fully exposed, so external code can bypass validation and modify state
 class UserStore {
-    val cache = mutableMapOf<String, String>()  // 外部可直接 clear()
-    var loading = false                          // 外部可随意置位
+    val cache = mutableMapOf<String, String>()  // External code can call clear() directly
+    var loading = false                          // External code can set it at will
 
     fun put(key: String, value: String) {
         cache[key] = value
     }
 
-    fun clearInternal() {                       // 跑到外部代码里被误当成 API
+    fun clearInternal() {                       // Leaks into external code and is mistaken for an API
         cache.clear()
         loading = false
     }
 }
 ```
 
-正例一：用 `private` 收敛状态，只开放必要入口。
+Good Pattern 1: confine state with `private` and expose only the necessary entry points.
 
 ```kotlin
 class UserStore {
-    // 内部状态私有化，外部只能通过受控方法读写
+    // Internal state is private; the outside can only read and write through controlled methods
     private val cache = mutableMapOf<String, String>()
     private var loading = false
 
-    // 只暴露只读视图，类型本身就阻止外部修改
+    // Expose only a read-only view; the type itself prevents external modification
     val keys: Set<String> get() = cache.keys
 
     fun put(key: String, value: String) {
-        require(key.isNotBlank()) { "key 不能为空" }
+        require(key.isNotBlank()) { "key must not be blank" }
         cache[key] = value
     }
 
-    // 辅助逻辑私有，重构时无需担心调用方
+    // Helper logic is private, so refactoring needs no concern for callers
     private fun resetLoading() {
         loading = false
     }
 }
 ```
 
-正例二：用 `internal` 把「模块内共享、模块外隐藏」的实现隔离出来。
+Good Pattern 2: use `internal` to isolate implementations that are "shared within the module, hidden outside the module".
 
 ```kotlin
-// 只在 app 模块内部使用，不对外暴露
+// Used only inside the app module, not exposed externally
 internal class ApiEnvelopeParser {
     internal fun parse(raw: String): Map<String, String> =
         raw.split('&').associate {
@@ -123,42 +123,42 @@ internal class ApiEnvelopeParser {
         }
 }
 
-// 对外公开的入口仍保持 public，内部实现细节不外泄
+// The public entry point stays public, keeping internal implementation details from leaking
 class ApiClient internal constructor(
     private val parser: ApiEnvelopeParser,
 ) {
     fun get(path: String): Map<String, String> = parser.parse(path)
 }
 
-// protected 只对子类开放，同包的其他类也访问不到
+// protected is open only to subclasses; other classes in the same package cannot access it either
 abstract class BasePresenter {
     protected abstract fun onBind()
     protected val tag: String = "presenter"
 }
 
 class MainPresenter : BasePresenter() {
-    override fun onBind() = println(tag)  // 子类可以访问
+    override fun onBind() = println(tag)  // Subclasses can access it
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| `protected` 等于 Java 的包内 + 子类可见 | Kotlin 的 `protected` 不含包可见，同包非子类看不到 |
-| `internal` 是运行时强约束 | 只是编译期约束，反射与 Java 代码可通过改写后的名字访问 |
-| 顶层 `private` 是包级可见 | 是**文件级**可见，另一个文件即使同包也访问不到 |
-| `internal` 跨模块一定能互通 | 只在同一个编译模块内有效；不同 Gradle module 就是不同模块 |
-| `private` 可以修饰接口方法 | 不能，接口成员不能声明 `private`（Kotlin 1.4 起仅允许接口内私有实现方法，不能是抽象成员） |
-| 构造器不能设可见性 | 可以，`internal constructor(...)`、`private constructor(...)` 是常见工厂模式写法 |
+| `protected` equals Java's package-private plus subclass visibility | Kotlin's `protected` does not include package visibility; non-subclasses in the same package cannot see it |
+| `internal` is a strong runtime constraint | It is only a compile-time constraint; reflection and Java code can access it via the mangled names |
+| Top-level `private` is package-visible | It is **file-level** visible; another file in the same package cannot access it |
+| `internal` always interoperates across modules | It is only valid within the same compilation module; different Gradle modules are different modules |
+| `private` can modify interface methods | No; interface members cannot be declared `private` (since Kotlin 1.4 only private implementation methods inside an interface are allowed, not abstract members) |
+| Constructors cannot have visibility | They can; `internal constructor(...)` and `private constructor(...)` are common factory-pattern forms |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能画出四种修饰符在「类内 / 子类 / 同模块 / 跨模块」四列的可见性表格。
-- [ ] 能解释 `internal` 在字节码上是怎么实现的，以及它为什么防不住反射。
-- [ ] 能说明 Kotlin 为什么没有 Java 的包可见性，`internal` 的边界如何界定。
-- [ ] 能举出一个把成员误设为 `public` 导致外部绕过校验的具体案例。
+- [ ] Can draw the visibility table of the four modifiers across the four columns "in class / subclasses / same module / cross-module".
+- [ ] Can explain how `internal` is implemented in bytecode and why it cannot stop reflection.
+- [ ] Can explain why Kotlin has no Java package visibility and how the `internal` boundary is defined.
+- [ ] Can give a concrete example where a member mistakenly marked `public` lets external code bypass validation.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

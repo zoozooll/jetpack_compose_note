@@ -1,112 +1,112 @@
 ---
-title: "Material 3 组件：按语义选对控件"
+title: "Material 3 Components: Choosing the Right Control by Semantics"
 sidebar_position: 23
-sidebar_label: "Material 3 组件"
-description: "梳理 Button 家族、Card、Chip、TextField、Switch 与 Dialog / BottomSheet 的语义差别与真实签名。"
+sidebar_label: "Material 3 Components"
+description: "Organizes the semantic differences and real signatures of the Button family, Card, Chip, TextField, Switch, and Dialog / BottomSheet."
 ---
 
-# Material 3 组件
+# Material 3 Components
 
-> 首页条目：**Material 3 组件 —— Button、Card、Chip、TextField、Switch、Dialog、BottomSheet**
+> Overview entry: **Material 3 Components — Button, Card, Chip, TextField, Switch, Dialog, BottomSheet**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. Material 3 的控件差异不在外观，而在**语义层级**：`Button` / `FilledTonalButton` / `OutlinedButton` / `TextButton` 表达从"最高强调"到"最低强调"的递进，选错会让页面上出现两个并列的主按钮。
-2. `TextField` 家族有三个入口：`TextField`（填充式）、`OutlinedTextField`（描边式）、`BasicTextField`（无装饰，需自己画）。前两者自带 `label` / `supportingText` / `isError` 语义槽，`BasicTextField` 什么都没有，适用于自定义富文本输入。
-3. `Dialog` / `AlertDialog` / `ModalBottomSheet` 都是**独立的窗口或浮层**，生命周期与页面分离：不要在浮层里长期持有 `remember` 状态做业务落地，关闭时必须显式清理，否则会出现"关闭后再打开状态还在"的问题。
+1. Material 3 controls differ not in appearance but in **semantic hierarchy**: `Button` / `FilledTonalButton` / `OutlinedButton` / `TextButton` express a progression from "highest emphasis" to "lowest emphasis". Picking the wrong one results in two competing primary buttons on a screen.
+2. The `TextField` family has three entry points: `TextField` (filled), `OutlinedTextField` (outlined), and `BasicTextField` (no decoration, draw it yourself). The first two come with `label` / `supportingText` / `isError` semantic slots; `BasicTextField` has none of that and suits custom rich-text input.
+3. `Dialog` / `AlertDialog` / `ModalBottomSheet` are all **separate windows or overlays** with a lifecycle detached from the page: don't hold `remember` business state inside an overlay long-term, and clean up explicitly on close, otherwise you get the "state is still there after reopening" problem.
 
-## 二、原理拆解
+## 2. How It Works
 
-### Button 家族
+### The Button family
 
-| 组件 | 视觉强调 | 典型用途 |
+| Component | Visual emphasis | Typical use |
 | --- | --- | --- |
-| `Button` | 填充主色，最高 | 页面唯一主操作（提交、确认） |
-| `FilledTonalButton` | 次要色填充 | 与主按钮并列的次要操作 |
-| `ElevatedButton` | 带阴影的填充 | 需要从背景中"浮起"的场景 |
-| `OutlinedButton` | 描边无填充 | 中等强调、与卡片底色接近 |
-| `TextButton` | 纯文字 | 对话框按钮、行内操作 |
-| `IconButton` / `FilledIconButton` | 图标 | 工具栏、列表项尾部 |
+| `Button` | Filled with the primary color, highest | The page's single primary action (submit, confirm) |
+| `FilledTonalButton` | Secondary color fill | Secondary action alongside the primary button |
+| `ElevatedButton` | Filled with shadow | Scenarios that need to "lift" off the background |
+| `OutlinedButton` | Outlined, no fill | Medium emphasis, close to card backgrounds |
+| `TextButton` | Text only | Dialog buttons, inline actions |
+| `IconButton` / `FilledIconButton` | Icon | Toolbars, trailing list items |
 
-所有按钮共享 `onClick: () -> Unit`、`modifier`、`enabled`、`shape`、`colors = ButtonDefaults.buttonColors(...)`、`contentPadding`。`enabled = false` 时必须靠 `colors` 里的 `disabledContainerColor` 保证可辨识度。
+All buttons share `onClick: () -> Unit`, `modifier`, `enabled`, `shape`, `colors = ButtonDefaults.buttonColors(...)`, and `contentPadding`. When `enabled = false`, `disabledContainerColor` in `colors` must be used to keep it distinguishable.
 
-### TextField 家族
+### The TextField family
 
-| 组件 | 装饰 | 关键参数 |
+| Component | Decoration | Key parameters |
 | --- | --- | --- |
-| `OutlinedTextField` | 描边容器 + 浮动 label | `value`、`onValueChange`、`label`、`supportingText`、`isError`、`singleLine`、`keyboardOptions` |
-| `TextField` | 填充容器 | 同上，观感更"实" |
-| `BasicTextField` | 无 | `value`、`onValueChange`、`textStyle`、`decorationBox`、`visualTransformation` |
+| `OutlinedTextField` | Outlined container + floating label | `value`, `onValueChange`, `label`, `supportingText`, `isError`, `singleLine`, `keyboardOptions` |
+| `TextField` | Filled container | Same as above, feels more "solid" |
+| `BasicTextField` | None | `value`, `onValueChange`, `textStyle`, `decorationBox`, `visualTransformation` |
 
-`supportingText` 与 `isError` 是配套的：`isError = true` 会把描边、label、辅助文字一起染成 `error` 色。`keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)` 控制软键盘类型，`KeyboardActions` 控制回车行为。
+`supportingText` and `isError` work as a pair: `isError = true` tints the outline, label, and supporting text with the `error` color. `keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)` controls the soft keyboard type, and `KeyboardActions` controls Enter behavior.
 
-### Chip 家族
+### The Chip family
 
-| 组件 | 语义 | 是否可选中 |
+| Component | Semantics | Selectable |
 | --- | --- | --- |
-| `AssistChip` | 辅助操作，如"添加到日历" | 否 |
-| `FilterChip` | 过滤条件 | 是，`selected: Boolean` |
-| `InputChip` | 已输入的内容（如收件人） | 是，带 `onDismissRequest` |
-| `SuggestionChip` | 动态建议，如"附近的餐厅" | 否 |
+| `AssistChip` | Assistive action, such as "Add to calendar" | No |
+| `FilterChip` | Filter condition | Yes, `selected: Boolean` |
+| `InputChip` | Already-entered content (such as a recipient) | Yes, with `onDismissRequest` |
+| `SuggestionChip` | Dynamic suggestion, such as "Nearby restaurants" | No |
 
-### 浮层三件套
+### The three overlays
 
-| 组件 | 位置 | 关闭方式 | 需要 OptIn |
+| Component | Position | Close method | OptIn required |
 | --- | --- | --- | --- |
-| `AlertDialog` | 屏幕居中 | 按钮点击 / `onDismissRequest` | 否 |
-| `Dialog` | 自定义 | 自己控制 | 否 |
-| `ModalBottomSheet` | 底部升起 | 下滑 / 点击遮罩 / `sheetState.hide()` | `ExperimentalMaterial3Api` |
+| `AlertDialog` | Centered on screen | Button click / `onDismissRequest` | No |
+| `Dialog` | Custom | You control it | No |
+| `ModalBottomSheet` | Rises from the bottom | Swipe down / tap scrim / `sheetState.hide()` | `ExperimentalMaterial3Api` |
 
-`ModalBottomSheet` 的 `rememberModalBottomSheetState(skipPartiallyExpanded = true)` 控制是否跳过半展开态；关闭要走 `sheetState.hide()` 再在 `invokeOnCompletion` 里改状态，否则会出现"刚关闭又弹出"的闪动。
+`ModalBottomSheet`'s `rememberModalBottomSheetState(skipPartiallyExpanded = true)` controls whether the partially expanded state is skipped. Closing should call `sheetState.hide()` and then change state in `invokeOnCompletion`, otherwise you get a "closes then pops back up" flicker.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["需要一个操作入口"] --> B{"是否为页面主操作"}
-    B -- "是" --> C["Button 填充主色"]
-    B -- "否" --> D{"强调程度"}
-    D -- "中等" --> E["FilledTonalButton 或 OutlinedButton"]
-    D -- "最低" --> F["TextButton 或 IconButton"]
-    C --> G["需要用户输入"]
+    A["Need an action entry point"] --> B{"Is it the page's primary action"}
+    B -- "Yes" --> C["Button filled with the primary color"]
+    B -- "No" --> D{"Level of emphasis"}
+    D -- "Medium" --> E["FilledTonalButton or OutlinedButton"]
+    D -- "Lowest" --> F["TextButton or IconButton"]
+    C --> G["Needs user input"]
     E --> G
     F --> G
-    G --> H{"是否需要容器与浮动 label"}
-    H -- "需要" --> I["OutlinedTextField 或 TextField"]
-    H -- "不需要" --> J["BasicTextField 自定义外观"]
-    I --> K["确认操作是否安全可撤销"]
+    G --> H{"Needs a container and floating label"}
+    H -- "Yes" --> I["OutlinedTextField or TextField"]
+    H -- "No" --> J["BasicTextField with custom look"]
+    I --> K["Confirm whether the action is safe or reversible"]
     J --> K
-    K -- "需要打断确认" --> L["AlertDialog 居中确认"]
-    K -- "轻量选项列表" --> M["ModalBottomSheet 从底部升起"]
-    K -- "直接执行" --> N["无需浮层"]
-    L --> O["关闭时清理浮层内临时状态"]
+    K -- "Needs interruptive confirmation" --> L["AlertDialog centered confirmation"]
+    K -- "Lightweight option list" --> M["ModalBottomSheet rises from bottom"]
+    K -- "Execute directly" --> N["No overlay needed"]
+    L --> O["Clean up temporary overlay state on close"]
     M --> O
     O --> N
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From the Problematic Version to the Correct Version
 
-反例把输入框状态放在浮层内部、缺少错误语义、按钮层级混乱。
+The counterexample puts the input state inside the overlay, lacks error semantics, and has a confused button hierarchy.
 
 ```kotlin
-// 反例：状态写在 Dialog 内部，关闭后丢失或残留，且没有错误提示
+// Counterexample: state written inside Dialog, lost or left behind on close, and no error hint
 @Composable
 fun BadRenameDialog(onConfirm: (String) -> Unit, onDismiss: () -> Unit) {
     Dialog(onDismissRequest = onDismiss) {
         Column(modifier = Modifier.background(Color.White, RoundedCornerShape(16.dp)).padding(16.dp)) {
             var text by remember { mutableStateOf("") }
-            TextField(value = text, onValueChange = { text = it })   // 无 label、无错误态
-            Button(onClick = { onConfirm(text) }) { Text("确定") }    // 主操作与取消同为填充按钮
-            Button(onClick = onDismiss) { Text("取消") }
+            TextField(value = text, onValueChange = { text = it })   // No label, no error state
+            Button(onClick = { onConfirm(text) }) { Text("OK") }    // Primary action and cancel are both filled buttons
+            Button(onClick = onDismiss) { Text("Cancel") }
         }
     }
 }
 ```
 
-正例一是一个表单片段，展示 `OutlinedTextField` 的错误语义、`Switch` 的受控用法与 `FilterChip` 的多选。
+Correct example 1 is a form snippet showing `OutlinedTextField` error semantics, controlled `Switch` usage, and multi-select `FilterChip`.
 
 ```kotlin
-// 正例一：错误态、辅助文案、开关与筛选芯片的受控写法
+// Correct example 1: error state, supporting text, controlled switch and filter chips
 @Composable
 fun SearchForm(
     query: String,
@@ -122,9 +122,9 @@ fun SearchForm(
         OutlinedTextField(
             value = query,
             onValueChange = onQueryChange,
-            label = { Text("关键词") },
+            label = { Text("Keyword") },
             supportingText = {
-                Text(if (isError) "最多 30 个字" else "支持模糊匹配")
+                Text(if (isError) "At most 30 characters" else "Fuzzy matching supported")
             },
             isError = isError,
             singleLine = true,
@@ -133,12 +133,12 @@ fun SearchForm(
         )
 
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("只在最近记录中搜索", modifier = Modifier.weight(1f))
-            Switch(checked = useRecent, onCheckedChange = onUseRecentChange)  // 受控：状态在上面
+            Text("Search recent history only", modifier = Modifier.weight(1f))
+            Switch(checked = useRecent, onCheckedChange = onUseRecentChange)  // Controlled: state lives above
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("图片", "视频", "文档").forEach { tag ->
+            listOf("Images", "Videos", "Documents").forEach { tag ->
                 FilterChip(
                     selected = tag in tags,
                     onClick = { onToggleTag(tag) },
@@ -153,10 +153,10 @@ fun SearchForm(
 }
 ```
 
-正例二演示浮层的正确关闭流程：`ModalBottomSheet` 先 `hide()` 再回调，`AlertDialog` 用 `TextButton` 表达取消。
+Correct example 2 demonstrates the proper overlay closing flow: `ModalBottomSheet` calls `hide()` first and then the callback, and `AlertDialog` uses `TextButton` for cancel.
 
 ```kotlin
-// 正例二：底部弹层的安全关闭 + 对话框的按钮层级
+// Correct example 2: safe closing of the bottom sheet + dialog button hierarchy
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConfirmSheet(visible: Boolean, onDismiss: () -> Unit, onDelete: () -> Unit) {
@@ -167,11 +167,11 @@ fun ConfirmSheet(visible: Boolean, onDismiss: () -> Unit, onDelete: () -> Unit) 
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(modifier = Modifier.padding(24.dp)) {
-            Text("删除这条记录？", style = MaterialTheme.typography.titleMedium)
+            Text("Delete this record?", style = MaterialTheme.typography.titleMedium)
             Spacer(modifier = Modifier.height(16.dp))
             Button(
                 onClick = {
-                    // 先收起动画，动画结束再改可见性，避免弹层瞬间消失
+                    // Hide first, change visibility after the animation completes, avoid instant disappearance
                     scope.launch { sheetState.hide() }.invokeOnCompletion {
                         onDelete()
                         onDismiss()
@@ -179,33 +179,33 @@ fun ConfirmSheet(visible: Boolean, onDismiss: () -> Unit, onDelete: () -> Unit) 
                 },
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-            ) { Text("删除") }
+            ) { Text("Delete") }
             TextButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) {
-                Text("取消")
+                Text("Cancel")
             }
         }
     }
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| 一屏放两个 `Button` 就是"两个主操作" | 应一个 `Button` 配 `FilledTonalButton` / `TextButton`，形成清晰层级 |
-| `isError = true` 就够了 | 还需要 `supportingText` 说明原因，否则用户只知道"错了" |
-| `Switch` 可以内部记状态 | 它是受控组件，必须外部持有 `checked` 与 `onCheckedChange` |
-| `ModalBottomSheet` 直接改 `visible` 就能关 | 应走 `sheetState.hide()`，否则丢失下滑动画并可能闪动 |
-| `BasicTextField` 自带 label 与错误提示 | 它只有纯输入能力，装饰要在 `decorationBox` 里自己实现 |
-| `FilterChip` 与 `AssistChip` 可以互换 | `FilterChip` 有 `selected` 语义并被无障碍识别为可选项，`AssistChip` 没有 |
+| Putting two `Button`s on a screen means "two primary actions" | Use one `Button` with `FilledTonalButton` / `TextButton` for a clear hierarchy |
+| `isError = true` is enough | Also provide `supportingText` explaining the reason, otherwise the user only knows "something is wrong" |
+| `Switch` can keep state internally | It's a controlled component; `checked` and `onCheckedChange` must be held externally |
+| `ModalBottomSheet` can be closed by toggling `visible` | Use `sheetState.hide()`, otherwise the swipe-down animation is lost and it may flicker |
+| `BasicTextField` comes with label and error hints | It only offers raw input; decoration must be implemented in `decorationBox` |
+| `FilterChip` and `AssistChip` are interchangeable | `FilterChip` has `selected` semantics and is recognized by accessibility as selectable; `AssistChip` is not |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能按强调层级排列 `Button`、`FilledTonalButton`、`OutlinedButton`、`TextButton`，并各举一个使用场景。
-- [ ] 能写出带 `label`、`supportingText`、`isError`、`singleLine` 的 `OutlinedTextField`。
-- [ ] 知道 `Switch` 是受控组件，能说明它为什么不能自己 `remember` 状态。
-- [ ] 能写出 `ModalBottomSheet` 的安全关闭流程，并说明 `AlertDialog` 与 `Dialog` 的差别。
+- [ ] Can order `Button`, `FilledTonalButton`, `OutlinedButton`, and `TextButton` by emphasis, and give a usage scenario for each.
+- [ ] Can write an `OutlinedTextField` with `label`, `supportingText`, `isError`, and `singleLine`.
+- [ ] Knows `Switch` is a controlled component, and can explain why it can't `remember` state itself.
+- [ ] Can write the safe closing flow for `ModalBottomSheet`, and explain how `AlertDialog` differs from `Dialog`.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

@@ -1,101 +1,101 @@
 ---
-title: "类型检查与转换：is、as、as? 和 unchecked cast 的真实代价"
+title: "Type Checks & Casts: is, as, as?, and the Real Cost of Unchecked Casts"
 sidebar_position: 6
-sidebar_label: "类型检查与转换"
-description: "区分运行时类型检查 is、强制转换 as、安全转换 as? 与泛型擦除下的 unchecked cast，讲清它们各自在字节码里做什么。"
+sidebar_label: "Type Checks & Casts"
+description: "Distinguishes runtime type checks with is, forced casts with as, safe casts with as?, and unchecked casts under generic type erasure, explaining what each one does in bytecode."
 ---
 
-# 类型检查与转换
+# Type Checks & Casts
 
-> 首页条目：**类型检查与转换 —— `is` / `!is` 判断、`as` / `as?` 强制与安全转换、unchecked cast 风险**
+> Home entry: **Type Checks & Casts — `is` / `!is` checks, `as` / `as?` forced and safe casts, and the risks of unchecked casts**
 
-## 一、核心结论
+## 1. Core Takeaways
 
-1. `is` / `!is` 编译成 `INSTANCEOF`，失败只是走另一个分支；它天然搭配智能转换，**90% 的转型需求用 `is` 就够了，不需要写 `as`**。
-2. `as` 失败抛 `ClassCastException`（编译成 `CHECKCAST`），`as?` 失败返回 `null`。`as` 只应该出现在「类型由前置逻辑保证」的地方，处理外部输入一律用 `as?` 或 `is`。
-3. `as` 对泛型是不可靠的：`list as List<String>` 编译后只剩 `CHECKCAST java/util/List`，元素类型根本没被检查（unchecked cast）。真正的错误会延迟到**某个元素被使用时**才在别处抛出，这就是堆污染（heap pollution）。
+1. `is` / `!is` compiles to `INSTANCEOF`, and a failure simply takes the other branch; they pair naturally with smart casts — **`is` is enough for 90% of casting needs, with no need to write `as`**.
+2. `as` throws `ClassCastException` on failure (compiled to `CHECKCAST`), while `as?` returns `null`. `as` should only appear where "the type is guaranteed by preceding logic"; for external input always use `as?` or `is`.
+3. `as` is unreliable for generics: `list as List<String>` compiles down to just `CHECKCAST java/util/List`, and the element type is not checked at all (unchecked cast). The real error is deferred until **some element is used**, where it is thrown somewhere else — this is heap pollution.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 四种写法的行为对照
+### 2.1 Behavior of the Four Forms
 
-| 写法 | 失败时的行为 | 字节码 | 适用场景 |
+| Form | Behavior on failure | Bytecode | Use case |
 | --- | --- | --- | --- |
-| `x is T` | 返回 `false`，不抛异常 | `INSTANCEOF` | 分支判断，配合智能转换 |
-| `x !is T` | 条件为真，不抛异常 | `INSTANCEOF` 取反 | 卫语句提前 return |
-| `x as T` | 抛 `ClassCastException` | `CHECKCAST` | 逻辑上不可能失败，且失败属于编程错误 |
-| `x as? T` | 返回 `null` | `INSTANCEOF` + `CHECKCAST` | 外部输入、可选能力探测 |
+| `x is T` | Returns `false`, no exception | `INSTANCEOF` | Branching, paired with smart casts |
+| `x !is T` | Condition is true, no exception | Negated `INSTANCEOF` | Guard clauses with early return |
+| `x as T` | Throws `ClassCastException` | `CHECKCAST` | Logically impossible to fail, where failure is a programming error |
+| `x as? T` | Returns `null` | `INSTANCEOF` + `CHECKCAST` | External input, probing for optional capabilities |
 
-`as?` 比 `as` 多一次 `INSTANCEOF`，但换来的是可控的 `null` 而不是崩溃。在解析 JSON、处理 `Intent` extra、读 Bundle 这类边界上，`as?` 是默认选择。
+`as?` costs one extra `INSTANCEOF` compared with `as`, but in exchange you get a controllable `null` instead of a crash. At boundaries such as parsing JSON, handling `Intent` extras, and reading a `Bundle`, `as?` is the default choice.
 
-### 2.2 泛型擦除让 `as` 变成谎言
+### 2.2 Generic Erasure Makes `as` a Lie
 
-`List<String>` 与 `List<Int>` 在运行时都是 `java.util.List`。所以：
+`List<String>` and `List<Int>` are both `java.util.List` at runtime. So:
 
-| 写法 | 编译期 | 运行时 | 风险 |
+| Form | At compile time | At runtime | Risk |
 | --- | --- | --- | --- |
-| `x is List<String>` | **编译错误** | — | Cannot check for instance of erased type |
-| `x is List<*>` | 通过 | 检查是否 List | 元素类型仍是 `Any?` |
-| `x as List<String>` | 通过（警告 unchecked cast） | 只检查是不是 List | 元素是 Int 时，在取用处抛 CCE |
-| `x.filterIsInstance<String>()` | 通过 | 逐元素检查 | 安全，但有一次遍历 |
+| `x is List<String>` | **Compile error** | — | Cannot check for instance of erased type |
+| `x is List<*>` | Passes | Checks whether it is a `List` | Element type is still `Any?` |
+| `x as List<String>` | Passes (unchecked cast warning) | Checks only whether it is a `List` | When an element is an `Int`, a CCE is thrown at the use site |
+| `x.filterIsInstance<String>()` | Passes | Checks element by element | Safe, but costs one traversal |
 
-`as List<String>` 的危险在于**抛异常的位置和原因完全脱节**：转换那一行不报错，几层调用之后在 `val s: String = list[0]` 处崩溃，堆栈里看不到真正的犯错点。
+The danger of `as List<String>` is that **the crash location and the cause are completely disconnected**: the cast line reports nothing, and several calls later `val s: String = list[0]` crashes, with the real culprit absent from the stack trace.
 
-### 2.3 reified 才能真正检查类型参数
+### 2.3 Only reified Can Truly Check Type Parameters
 
-在 `inline` 函数里可以把类型参数声明为 `reified`，此时 `is T`、`T::class.java`、`as T` 都能工作，因为编译器会把调用点的真实类型代入函数体。标准库的 `filterIsInstance<T>()` 与 `Iterable<T>.toList()` 之外，Gson 的 `fromJson<T>()`、`startActivity<T>()` 都是靠这个机制实现的。
+Inside an `inline` function you can declare a type parameter as `reified`; then `is T`, `T::class.java`, and `as T` all work, because the compiler substitutes the real type at the call site into the function body. Besides the standard library's `filterIsInstance<T>()` and `Iterable<T>.toList()`, Gson's `fromJson<T>()` and `startActivity<T>()` are implemented through this mechanism.
 
-### 2.4 `is` 与 `when` 的组合
+### 2.4 Combining `is` with `when`
 
-`when (x) { is A -> ...; is B -> ... }` 会对每个分支做 `INSTANCEOF`，顺序即优先级。如果两个分支有父子关系，**必须先写子类**，否则子类实例永远进不了后面的分支——这不会报错，只会静默走错分支。
+`when (x) { is A -> ...; is B -> ... }` performs `INSTANCEOF` for each branch, and the order is the priority. If two branches have a parent-child relationship, **you must write the child first**, otherwise child instances can never reach the later branch — no error is reported; it just silently takes the wrong branch.
 
-## 三、执行流程图
+## 3. Execution Flow Diagram
 
 ```mermaid
 flowchart TD
-    A["拿到一个需要转型的值"] --> B{"能否直接改设计避免转型"}
-    B -- "能" --> C["用接口或 sealed 类型表达 分支交给多态"]
-    B -- "不能" --> D{"类型是否由前置逻辑保证"}
-    D -- "保证" --> E["用 is 判断后依赖智能转换"]
-    D -- "不保证" --> F{"失败时希望怎样"}
-    F -- "返回 null 由上层处理" --> G["用 as 加问号 安全转换"]
-    F -- "按类型分流" --> H["用 when 配合 is 分支"]
-    E --> I{"涉及泛型元素类型吗"}
+    A["Given a value that needs a cast"] --> B{"Can the design be changed to avoid casting?"}
+    B -- "Yes" --> C["Express it with an interface or sealed type, leave branching to polymorphism"]
+    B -- "No" --> D{"Is the type guaranteed by preceding logic?"}
+    D -- "Yes" --> E["Check with is and rely on smart cast"]
+    D -- "No" --> F{"What should happen on failure?"}
+    F -- "Return null for the caller to handle" --> G["Use as? for a safe cast"]
+    F -- "Dispatch by type" --> H["Use when with is branches"]
+    E --> I{"Does it involve generic element types?"}
     H --> I
     G --> I
-    I -- "是" --> J["改用 reified 函数或 filterIsInstance 逐个检查"]
-    I -- "否" --> K["检查完成 直接使用"]
+    I -- "Yes" --> J["Switch to a reified function or filterIsInstance to check element by element"]
+    I -- "No" --> K["Check complete, use directly"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例一：用 `as` 处理外部数据，失败点与报错点完全脱节；反例二：对泛型做强转，制造 unchecked cast。
+Anti-pattern 1: using `as` on external data, where the failure point and the crash point are completely disconnected; Anti-pattern 2: forcing a cast on a generic type, creating an unchecked cast.
 
 ```kotlin
 fun parseExtras(bundle: Bundle): UiPayload {
-    // 反例 1：外部数据用 as，类型不符直接崩，且崩溃点离真正原因很远
+    // Anti-pattern 1: external data with as; a type mismatch crashes directly, and the crash site is far from the real cause
     val name = bundle.getSerializable("name") as String
     val age = bundle.getSerializable("age") as Int
 
-    // 反例 2：强转成 List<String> 只检查到 List 这一层，元素是 Int 也不会报错
+    // Anti-pattern 2: casting to List<String> checks only as far as List; an Int element is not reported here
     @Suppress("UNCHECKED_CAST")
     val tags = bundle.getSerializable("tags") as List<String>
 
-    val first = tags[0]          // 如果元素实际是 Int，异常在这里抛，堆栈指向这一行
+    val first = tags[0]          // If the element is actually an Int, the exception is thrown here and the stack points to this line
     return UiPayload(name, age, first)
 }
 
-fun merge(a: Any, b: Any): Any = a as Map<String, Any>   // 同样是 unchecked，且毫无意义
+fun merge(a: Any, b: Any): Any = a as Map<String, Any>   // Also unchecked, and pointless
 ```
 
-正例一：用 `as?` 把失败收敛成 `null`，用 `is` 配合智能转换做分流。
+Good Pattern 1: using `as?` to turn failures into `null`, and `is` paired with smart casts for branching.
 
 ```kotlin
 fun parseExtras(bundle: Bundle): UiPayload? {
     val name = bundle.getSerializable("name") as? String ?: return null
     val age = bundle.getSerializable("age") as? Int ?: return null
 
-    // 先检查到 List 这一层，再逐元素过滤，避免 unchecked cast
+    // First check down to List, then filter element by element to avoid an unchecked cast
     val tags = (bundle.getSerializable("tags") as? List<*>)
         ?.filterIsInstance<String>()
         .orEmpty()
@@ -104,7 +104,7 @@ fun parseExtras(bundle: Bundle): UiPayload? {
 }
 ```
 
-正例二：用 `when` 加 `is` 做多类型分流，子类型分支必须写在父类型之前。
+Good Pattern 2: using `when` with `is` for multi-type dispatch; the subtype branch must come before the parent type.
 
 ```kotlin
 sealed interface UiPayload {
@@ -113,7 +113,7 @@ sealed interface UiPayload {
 }
 
 fun toUiPayload(raw: Any?): UiPayload = when (raw) {
-    // 灵活类型要把具体实现写在前，否则会被更宽的分支吃掉
+    // For flexible types, put concrete implementations first, otherwise they are swallowed by a broader branch
     is Int -> UiPayload.Number(raw)
     is String -> UiPayload.Text(raw)
     is CharSequence -> UiPayload.Text(raw.toString())
@@ -121,35 +121,35 @@ fun toUiPayload(raw: Any?): UiPayload = when (raw) {
 }
 ```
 
-正例三：需要真正检查泛型参数时，用 `reified` 把类型带进运行时。
+Good Pattern 3: when you really need to check a generic parameter, use `reified` to bring the type into runtime.
 
 ```kotlin
-// inline 加 reified 后，T 在函数体内是可检查的真实类型
+// With inline plus reified, T is a checkable real type inside the function body
 inline fun <reified T> Any.castOrNull(): T? = this as? T
 
 fun demo(value: Any): String? = value.castOrNull<String>()
-// 内部等价于 if (value is String) value else null，不会产生 unchecked 警告
+// Internally equivalent to if (value is String) value else null, with no unchecked warning
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| `as` 只是告诉编译器类型，不会有运行时成本 | `CHECKCAST` 是真实指令，类型不符就抛 `ClassCastException` |
-| `as?` 和 `as` 只是风格差异 | 前者失败返回 `null`，后者直接崩溃，边界代码必须用前者 |
-| `as List<String>` 会检查元素类型 | 泛型被擦除，只检查到 `List`，元素错误会延迟到取用处才爆 |
-| `is List<String>` 可以写 | 编译报错「Cannot check for instance of erased type」，只能用星号投影再逐元素判断 |
-| `when` 里父类型写前面没关系 | 分支顺序即优先级，父类型在前会让子类型分支永远不可达，且不会有任何警告 |
-| 加 `@Suppress("UNCHECKED_CAST")` 就安全了 | 那只是让警告消失，错误的元素类型仍然会在别处抛异常 |
+| `as` just tells the compiler the type and has no runtime cost | `CHECKCAST` is a real instruction; a type mismatch throws `ClassCastException` |
+| `as?` and `as` are merely a stylistic difference | The former returns `null` on failure, the latter crashes; boundary code must use the former |
+| `as List<String>` checks the element type | Generics are erased, so it only checks as far as `List`; element errors surface later at the use site |
+| `is List<String>` can be written | It fails to compile with "Cannot check for instance of erased type"; you can only use a star projection and check element by element |
+| Writing the parent type first in `when` is harmless | Branch order is the priority; putting the parent first makes the subtype branch unreachable, with no warning at all |
+| Adding `@Suppress("UNCHECKED_CAST")` makes it safe | That only silences the warning; wrong element types will still throw elsewhere |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能说出 `is`、`as`、`as?` 三者失败时的行为与对应的字节码指令。
-- [ ] 能解释为什么 `as List<String>` 是 unchecked cast，以及错误会在哪里暴露。
-- [ ] 知道 `reified` 为什么能让 `is T` 生效，以及它对函数修饰符的要求。
-- [ ] 能指出 `when` 分支顺序导致子类型分支不可达的例子，并给出修正。
+- [ ] Can state the failure behavior and corresponding bytecode instruction for `is`, `as`, and `as?`.
+- [ ] Can explain why `as List<String>` is an unchecked cast and where the error eventually surfaces.
+- [ ] Knows why `reified` makes `is T` work and what it requires of the function modifiers.
+- [ ] Can point out an example where `when` branch order makes a subtype branch unreachable, and provide the fix.
 
-## 延伸阅读
+## Further Reading
 
-- 返回分区索引 [Kotlin 语言基础](/docs/kotlin)
-- 返回首页总览 [知识清单](/)
+- Back to section index [Kotlin Language Basics](/docs/kotlin)
+- Back to home overview [Knowledge Base](/)

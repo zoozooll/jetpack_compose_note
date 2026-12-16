@@ -1,90 +1,90 @@
 ---
-title: "Navigation Compose：NavHost、参数传递与类型安全路由"
+title: "Navigation Compose: NavHost, Argument Passing, and Type-Safe Routes"
 sidebar_position: 39
 sidebar_label: "Navigation Compose"
-description: "讲清 NavHost 与 NavBackStackEntry 的关系、字符串路由与类型安全路由的取舍，以及深层链接与回栈控制。"
+description: "Explains the relationship between NavHost and NavBackStackEntry, the trade-offs between string routes and type-safe routes, and deep links and back stack control."
 ---
 
 # Navigation Compose
 
-> 首页条目：**Navigation Compose —— NavHost、navController、参数传递、深层链接、类型安全路由**
+> Home entry: **Navigation Compose — NavHost, navController, argument passing, deep links, type-safe routes**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. `NavHost` 是"当前回栈顶部的目的地渲染器"，`navController.navigate()` 只是往回栈压一个目的地，**页面切换的本质是回栈变化引起的重新解析与重组**，所以不该在导航后手动维护"哪个页面显示"的布尔状态。
-2. 参数传递有两代写法：字符串路由 `"detail/{id}"` + `navArgument("id") { type = NavType.IntType }`，以及 2.8 起的类型安全路由 `@Serializable data class Detail(val id: Int)` + `composable<Detail>`。新项目直接上类型安全，**编译期就能发现参数拼错、类型写错**。
-3. 回栈行为全靠 `navigate` 的配置块：`popUpTo(route)` 决定压栈前先弹到哪，`launchSingleTop` 防重复压同一个目的地，`restoreState` 配合 `saveState` 恢复列表滚动位置。登录后跳首页不配 `popUpTo` 会导致返回键回到登录页。
+1. `NavHost` is the "renderer for the destination at the top of the current back stack". `navController.navigate()` only pushes a destination onto the back stack. **The essence of page switching is re-resolution and recomposition caused by back stack changes**, so you should not manually maintain boolean state for "which page is shown" after navigating.
+2. Argument passing has two generations: string routes `"detail/{id}"` + `navArgument("id") { type = NavType.IntType }`, and type-safe routes since 2.8: `@Serializable data class Detail(val id: Int)` + `composable<Detail>`. New projects should go straight to type-safe routes, **catching misspelled arguments and wrong types at compile time**.
+3. Back stack behavior is entirely controlled by the `navigate` configuration block: `popUpTo(route)` decides where to pop to before pushing, `launchSingleTop` prevents pushing the same destination twice, and `restoreState` works with `saveState` to restore list scroll positions. Navigating home after login without `popUpTo` leaves the login page in the back stack, so the back button returns to it.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 两代路由写法对比
+### Comparing the Two Generations of Routes
 
-| 维度 | 字符串路由 | 类型安全路由（2.8+） |
+| Aspect | String routes | Type-safe routes (2.8+) |
 | --- | --- | --- |
-| 目的地声明 | `composable("detail/{id}")` | `composable<Detail> { }` |
-| 参数声明 | `arguments = listOf(navArgument("id") { type = NavType.IntType })` | 直接由 `@Serializable` 数据类字段推导 |
-| 传参 | `navigate("detail/$id")` | `navigate(Detail(id))` |
-| 取参 | `entry.arguments?.getInt("id")` | `entry.toRoute<Detail>()` |
-| 深层链接 | `navDeepLink { uriPattern = "app://detail/{id}" }` | `navDeepLink<Detail>(basePath = "app://detail")` |
-| 出错时机 | 运行时（拼错就找不到目的地） | 编译期（类型与字段都受检查） |
-| 额外依赖 | 无 | `kotlinx-serialization` 插件 + `navigation-compose 2.8.0+` |
+| Destination declaration | `composable("detail/{id}")` | `composable<Detail> { }` |
+| Argument declaration | `arguments = listOf(navArgument("id") { type = NavType.IntType })` | Inferred directly from the `@Serializable` data class fields |
+| Passing arguments | `navigate("detail/$id")` | `navigate(Detail(id))` |
+| Reading arguments | `entry.arguments?.getInt("id")` | `entry.toRoute<Detail>()` |
+| Deep links | `navDeepLink { uriPattern = "app://detail/{id}" }` | `navDeepLink<Detail>(basePath = "app://detail")` |
+| Error timing | Runtime (a typo means the destination isn't found) | Compile time (both type and fields are checked) |
+| Extra dependencies | None | `kotlinx-serialization` plugin + `navigation-compose 2.8.0+` |
 
-老版本没有 `toRoute` 时，取参只能靠 `arguments` Bundle，这时**参数类型必须与 `NavType` 完全一致**，声明 `IntType` 却传字符串会直接抛 `IllegalArgumentException`。
+On older versions without `toRoute`, you can only read arguments from the `arguments` Bundle. In that case **the argument type must exactly match the `NavType`**; declaring `IntType` but passing a string throws `IllegalArgumentException` immediately.
 
-### navigate 的关键配置
+### Key navigate Configuration
 
-| 配置 | 作用 | 典型用法 |
+| Configuration | Effect | Typical use |
 | --- | --- | --- |
-| `popUpTo(route)` | 压栈前先弹到指定目的地 | 登录成功回首页：`popUpTo("login") { inclusive = true }` |
-| `inclusive = true` | 连目标目的地一起弹出 | 清空登录页，防止返回键回去 |
-| `launchSingleTop = true` | 回栈顶部已是该目的地时复用 | 底部导航反复点击同一 Tab |
-| `saveState` / `restoreState` | 保存 / 恢复目的地的状态 | 底部导航切换 Tab 保留滚动位置 |
-| `navOptions { }` | 旧式配置入口 | 已被上面的 DSL 取代 |
+| `popUpTo(route)` | Pops to the specified destination before pushing | Returning home after login: `popUpTo("login") { inclusive = true }` |
+| `inclusive = true` | Pops the target destination too | Clear the login page so the back button can't return to it |
+| `launchSingleTop = true` | Reuses the destination if it is already on top | Repeated taps on the same tab in bottom navigation |
+| `saveState` / `restoreState` | Saves / restores destination state | Preserve scroll positions when switching bottom navigation tabs |
+| `navOptions { }` | Legacy configuration entry point | Superseded by the DSL above |
 
-### 状态与作用域
+### State and Scope
 
-| 对象 | 来源 | 生命周期 |
+| Object | Source | Lifecycle |
 | --- | --- | --- |
-| `NavController` | `rememberNavController()` | 跟随宿主 Activity / Fragment |
-| `NavBackStackEntry` | `currentBackStackEntryAsState()` | 目的地入栈到出栈 |
-| 目的地级 `ViewModel` | `viewModel()` 在 `composable` 内调用 | 与 `NavBackStackEntry` 同生命周期 |
-| 图级 `ViewModel` | `viewModel(navController.getBackStackEntry("root"))` | 与整张导航图同生命周期 |
+| `NavController` | `rememberNavController()` | Tied to the host Activity / Fragment |
+| `NavBackStackEntry` | `currentBackStackEntryAsState()` | From when the destination is pushed until it is popped |
+| Destination-scoped `ViewModel` | `viewModel()` called inside `composable` | Same lifecycle as the `NavBackStackEntry` |
+| Graph-scoped `ViewModel` | `viewModel(navController.getBackStackEntry("root"))` | Same lifecycle as the whole navigation graph |
 
-"页面 A 与页面 B 共享同一个 `ViewModel`"的正确做法是把作用域提升到共同的父图节点，而不是把 `ViewModel` 提到 Activity——后者会在整个应用生命周期里存活，泄露风险高。
+The correct way for "page A and page B to share the same `ViewModel`" is to hoist the scope to their common parent graph node, not to hoist the `ViewModel` to the Activity—the latter survives for the entire app lifecycle and carries a high leak risk.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["调用 navController.navigate 传入目的地"] --> B["按路由或序列化类型解析目的地"]
-    B --> C{"路由是否匹配已声明的目的地"}
-    C -- "不匹配" --> D["抛出 IllegalArgumentException 目的地未找到"]
-    C -- "匹配" --> E["应用 popUpTo 与 launchSingleTop 调整回栈"]
-    E --> F["创建新的 NavBackStackEntry 并入栈"]
-    F --> G["NavHost 观察 currentBackStackEntryAsState"]
-    G --> H["重组并渲染新目的地的 composable"]
-    H --> I{"新目的地声明了 deepLinks 吗"}
-    I -- "是" --> J["外部 URI 也可命中同一目的地并注入参数"]
-    I -- "否" --> K["仅支持应用内导航"]
-    J --> L["在目的地内通过 toRoute 或 arguments 取参"]
+    A["Call navController.navigate with a destination"] --> B["Resolve the destination by route or serialized type"]
+    B --> C{"Does the route match a declared destination"}
+    C -- "No match" --> D["Throw IllegalArgumentException: destination not found"]
+    C -- "Match" --> E["Apply popUpTo and launchSingleTop to adjust the back stack"]
+    E --> F["Create a new NavBackStackEntry and push it onto the back stack"]
+    F --> G["NavHost observes currentBackStackEntryAsState"]
+    G --> H["Recompose and render the new destination's composable"]
+    H --> I{"Does the new destination declare deepLinks"}
+    I -- "Yes" --> J["External URIs can hit the same destination and inject arguments"]
+    I -- "No" --> K["Only in-app navigation is supported"]
+    J --> L["Read arguments inside the destination via toRoute or arguments"]
     K --> L
-    L --> M["返回键触发弹出回栈顶"]
-    M --> N{"回栈已空"}
-    N -- "是" --> O["宿主 Activity 结束"]
-    N -- "否" --> P["回到上一目的地 触发重组"]
+    L --> M["Back key triggers pop back to the top of the stack"]
+    M --> N{"Is the back stack empty"}
+    N -- "Yes" --> O["Host Activity finishes"]
+    N -- "No" --> P["Return to the previous destination and recompose"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例用字符串拼参数、缺 `popUpTo`，并从错误的入口读参数。
+The bad example concatenates arguments into a string, lacks `popUpTo`, and reads arguments from the wrong entry.
 
 ```kotlin
-// 反例：手拼路由、声明类型不匹配、返回键会回到登录页
+// Bad: manually concatenated route, mismatched declared type, back key returns to login
 @Composable
 fun BadNavHost(navController: NavHostController) {
     NavHost(navController = navController, startDestination = "home") {
-        composable("profile/{userId}") {  // 没有声明 arguments，类型无从校验
-            val id = it.arguments?.getInt("userId")   // 传进来的是字符串，取 Int 得 null
+        composable("profile/{userId}") {  // No arguments declared, so the type cannot be validated
+            val id = it.arguments?.getInt("userId")   // A string was passed in, so reading an Int returns null
             ProfileScreen(userId = id ?: 0)
         }
     }
@@ -93,16 +93,16 @@ fun BadNavHost(navController: NavHostController) {
 @Composable
 fun BadLogin(navController: NavHostController) {
     Button(onClick = {
-        // 字符串拼接易错，且没有 popUpTo，登录页留在回栈里
+        // String concatenation is error-prone, and without popUpTo the login page stays in the back stack
         navController.navigate("profile/" + currentUserId)
-    }) { Text("登录") }
+    }) { Text("Log in") }
 }
 ```
 
-正例一用类型安全路由完成声明、导航与取参。
+Good example 1 uses type-safe routes for declaration, navigation, and argument reading.
 
 ```kotlin
-// 正例一：序列化数据类即路由契约，参数在编译期受检
+// Good 1: the serializable data class is the route contract, and arguments are checked at compile time
 @Serializable
 data class Profile(val userId: Long, val fromPush: Boolean = false)
 
@@ -114,12 +114,12 @@ fun AppNavHost(navController: NavHostController = rememberNavController()) {
     NavHost(navController = navController, startDestination = Home) {
         composable<Home> {
             HomeScreen(onOpenProfile = { id ->
-                navController.navigate(Profile(userId = id))   // 无字符串拼接
+                navController.navigate(Profile(userId = id))   // No string concatenation
             })
         }
 
         composable<Profile> { entry ->
-            val route: Profile = entry.toRoute()               // 类型安全取参
+            val route: Profile = entry.toRoute()               // Type-safe argument reading
             ProfileScreen(
                 userId = route.userId,
                 onBack = { navController.popBackStack() }
@@ -129,18 +129,18 @@ fun AppNavHost(navController: NavHostController = rememberNavController()) {
 }
 ```
 
-正例二覆盖登录清栈、底部导航保留状态、深层链接与跨页面共享 `ViewModel`。
+Good example 2 covers clearing the stack after login, preserving state in bottom navigation, deep links, and sharing a `ViewModel` across pages.
 
 ```kotlin
-// 正例二之一：登录成功清空回栈，返回键不会回到登录页
+// Good 2a: clear the back stack after a successful login so the back key cannot return to login
 fun NavHostController.navigateToHomeAfterLogin() {
     navigate(Home) {
-        popUpTo(route = Login) { inclusive = true }   // 连登录页一起弹出
+        popUpTo(route = Login) { inclusive = true }   // Pop the login page too
         launchSingleTop = true
     }
 }
 
-// 正例二之二：底部导航切换保留各 Tab 的滚动位置
+// Good 2b: preserve each tab's scroll position when switching bottom navigation tabs
 fun NavHostController.switchTab(tab: Any) {
     navigate(tab) {
         popUpTo(graph.findStartDestination().id) { saveState = true }
@@ -149,8 +149,8 @@ fun NavHostController.switchTab(tab: Any) {
     }
 }
 
-// 正例二之三：声明深层链接，外部 URI 命中同一目的地
-// 2.8.0 之前的预览版需加 @OptIn(ExperimentalSafeArgsApi::class)
+// Good 2c: declare a deep link so an external URI hits the same destination
+// Preview versions before 2.8.0 need @OptIn(ExperimentalSafeArgsApi::class)
 composable<Profile>(
     deepLinks = listOf(
         navDeepLink<Profile>(basePath = "https://example.com/profile")
@@ -159,32 +159,32 @@ composable<Profile>(
     ProfileScreen(userId = entry.toRoute<Profile>().userId, onBack = {})
 }
 
-// 正例二之四：两个目的地共享 ViewModel，作用域挂到父图节点
+// Good 2d: two destinations share a ViewModel, with the scope attached to the parent graph node
 composable<Profile> { entry ->
     val parentEntry = remember(entry) { navController.getBackStackEntry(ProfileGraph) }
-    val sharedViewModel: ProfileViewModel = viewModel(parentEntry)  // 与父图同生命周期
+    val sharedViewModel: ProfileViewModel = viewModel(parentEntry)  // Same lifecycle as the parent graph
     ProfileScreen(viewModel = sharedViewModel)
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Myth | Fact |
 | --- | --- |
-| `navigate` 会替换当前页面 | 默认是压栈，需要 `popUpTo` 才清理旧页面，否则回栈无限增长 |
-| 字符串路由方便，类型安全只是"更优雅" | 字符串路由的错误全部在运行时暴露，参数类型不匹配会直接崩溃 |
-| 在 `composable` 里 `viewModel()` 是全局单例 | 它作用域是当前的 `NavBackStackEntry`，出栈即销毁 |
-| 深层链接必须单独写一套页面 | 声明 `deepLinks` 后，它与应用内导航复用同一 `composable` |
-| 底部导航不需要 `saveState` | 不加时切换 Tab 会丢失滚动位置与输入内容 |
-| `popBackStack()` 可以无条件调用 | 回栈已空时它返回 `false` 而不做任何事，需要处理这一分支 |
+| `navigate` replaces the current page | By default it pushes onto the stack; you need `popUpTo` to clean up old pages, otherwise the back stack grows without bound |
+| String routes are convenient and type safety is just "more elegant" | All string route errors surface at runtime, and a type mismatch crashes immediately |
+| Calling `viewModel()` inside `composable` gives a global singleton | Its scope is the current `NavBackStackEntry` and it is destroyed when popped |
+| Deep links require a separate set of pages | Once `deepLinks` is declared, it reuses the same `composable` as in-app navigation |
+| Bottom navigation doesn't need `saveState` | Without it, switching tabs loses scroll positions and input content |
+| `popBackStack()` can be called unconditionally | When the back stack is empty it returns `false` and does nothing, so handle that branch |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能说出 `NavHost` 与 `NavController` 的分工，以及导航为什么等价于回栈变化。
-- [ ] 能写出类型安全路由的完整三件套：`@Serializable` 目的地、`composable<T>`、`toRoute<T>()`。
-- [ ] 能正确配置 `popUpTo` + `inclusive` + `launchSingleTop` 实现登录后清栈。
-- [ ] 知道目的地级 `ViewModel` 的作用域边界，以及如何让两个页面共享同一个 `ViewModel`。
+- [ ] You can explain the division of labor between `NavHost` and `NavController`, and why navigation is equivalent to a back stack change.
+- [ ] You can write the complete type-safe route trio: a `@Serializable` destination, `composable<T>`, and `toRoute<T>()`.
+- [ ] You can correctly configure `popUpTo` + `inclusive` + `launchSingleTop` to clear the stack after login.
+- [ ] You know the scope boundary of a destination-scoped `ViewModel` and how to share one `ViewModel` between two pages.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

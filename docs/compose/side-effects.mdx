@@ -1,110 +1,110 @@
 ---
-title: "副作用 API：LaunchedEffect、SideEffect、DisposableEffect 的触发时机"
+title: "Side-Effect APIs: When LaunchedEffect, SideEffect, and DisposableEffect Fire"
 sidebar_position: 9
-sidebar_label: "副作用 API"
-description: "composable 会被反复执行，任何\"必须只发生一次\"或\"需要成对出现\"的逻辑，都要靠副作用 API 显式表达。"
+sidebar_label: "Side-Effect APIs"
+description: "Composables can execute repeatedly, so any logic that must happen exactly once or in matched pairs needs to be expressed explicitly through side-effect APIs."
 ---
 
-# 副作用 API
+# Side-Effect APIs
 
-> 首页条目：**副作用 API —— LaunchedEffect / SideEffect / DisposableEffect 的触发时机**
+> Home entry: **Side-Effect APIs — when LaunchedEffect / SideEffect / DisposableEffect fire**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. 副作用 API 解决的是同一个矛盾：**composable 会被执行任意次，而有些逻辑只能执行一次、或必须成对执行**。三个 API 的区别只在"什么时候执行"与"什么时候清理"。
-2. 触发时机可以一句话记住：`LaunchedEffect` 在**进入组合或 key 变化**时启动协程、离开组合时取消；`SideEffect` 在**每次成功重组之后**同步执行、没有清理；`DisposableEffect` 与 `LaunchedEffect` 同样靠 key 重启，但清理动作由你写的 `onDispose` 负责。
-3. key 决定重启：`LaunchedEffect(Unit)` 等价于"只在第一次进入组合时执行"。**只要 effect 里读了外部变量，那个变量就应该出现在 key 里**，否则协程会一直握着一个过期闭包。
+1. Side-effect APIs solve the same tension: **a composable can execute any number of times, while some logic must execute only once or in matched pairs**. The difference among the three APIs lies only in "when it executes" and "when it cleans up".
+2. The timing can be memorized in one sentence: `LaunchedEffect` launches a coroutine when **entering composition or when a key changes**, and cancels it when leaving composition; `SideEffect` runs synchronously **after every successful recomposition**, with no cleanup; `DisposableEffect` restarts on keys just like `LaunchedEffect`, but the cleanup action is handled by the `onDispose` you write.
+3. Keys determine restarts: `LaunchedEffect(Unit)` is equivalent to "run only on the first entry into composition". **Whenever an effect reads an external variable, that variable should appear in the keys**, otherwise the coroutine keeps holding a stale closure.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 三者的对照表
+### 2.1 Comparison Table of the Three
 
-| API | 执行时机 | 是否有清理 | 是否挂起 | 典型场景 |
+| API | Execution Timing | Has Cleanup | Suspends | Typical Scenarios |
 | --- | --- | --- | --- | --- |
-| `LaunchedEffect(key1, block)` | 进入组合时、任一 key 变化时 | 自动取消协程 | 是 | 加载数据、动画、`snapshotFlow` 收集 |
-| `SideEffect { }` | 每次**成功**重组后，同步执行 | 无 | 否 | 把状态同步给非 Compose 对象、埋点上报 |
-| `DisposableEffect(key1)` | 进入组合时、key 变化时 | `onDispose` 必需 | 否 | 注册/注销监听、绑定生命周期观察者 |
-| `rememberCoroutineScope()` | 返回作用域，随组合取消 | 自动 | — | 在回调中启动协程 |
-| `rememberUpdatedState(v)` | 返回最新值容器 | 无 | 否 | 长生命周期 effect 读取最新 lambda |
-| `produceState(init, key)` | 进入组合时启动 | 自动取消 | 是 | 把非 Compose 数据源转成 `State` |
+| `LaunchedEffect(key1, block)` | On entering composition, and when any key changes | Automatically cancels the coroutine | Yes | Loading data, animation, `snapshotFlow` collection |
+| `SideEffect { }` | Synchronously after every **successful** recomposition | None | No | Syncing state to non-Compose objects, analytics reporting |
+| `DisposableEffect(key1)` | On entering composition, and when keys change | `onDispose` is required | No | Registering/unregistering listeners, binding lifecycle observers |
+| `rememberCoroutineScope()` | Returns a scope cancelled with the composition | Automatic | — | Launching coroutines from callbacks |
+| `rememberUpdatedState(v)` | Returns a container of the latest value | None | No | Long-lived effects reading the latest lambda |
+| `produceState(init, key)` | Starts on entering composition | Automatically cancels | Yes | Turning non-Compose data sources into `State` |
 
-### 2.2 为什么必须是"effect"而不是函数体
+### 2.2 Why It Must Be an "Effect" Rather Than the Function Body
 
-Compose 把组合分成两个阶段：**组合（compose）** 与 **应用（apply）**。effect 并不在函数体执行时立即运行，而是被排进一张待执行表，等整棵子树都组合完成、变更正式生效后，再统一按顺序执行：
+Compose splits composition into two phases: **compose** and **apply**. An effect does not run immediately while the function body executes; instead it is queued in a pending table, and once the whole subtree has finished composing and changes have actually taken effect, they run in order:
 
 ```text
-组合阶段：执行 composable，遇到 LaunchedEffect 只是"登记"
-应用阶段：变更生效，逐个执行 SideEffect / 启动 LaunchedEffect 的协程 / 执行 onDispose
+Compose phase: executes composables; encountering LaunchedEffect merely "registers" it
+Apply phase: changes take effect; SideEffect runs one by one / LaunchedEffect coroutines start / onDispose runs
 ```
 
-这带来一个关键保证：`LaunchedEffect` 里的代码看到的状态，是**这一帧最终生效的状态**，而不是半途中间态。
+This gives a key guarantee: the state seen by code inside `LaunchedEffect` is **the state that finally takes effect for this frame**, not an intermediate state.
 
-### 2.3 key 的语义
+### 2.3 Semantics of Keys
 
-| 写法 | 语义 | 适用 |
+| Code | Semantics | Use Case |
 | --- | --- | --- |
-| `LaunchedEffect(Unit)` | 整个组合生命周期只跑一次 | 页面初始化，且不依赖任何参数 |
-| `LaunchedEffect(userId)` | `userId` 变了就取消重跑 | 依赖参数拉数据，最常用 |
-| `LaunchedEffect(true)` | 与 `Unit` 等价，但语义更模糊 | 不推荐 |
-| `DisposableEffect(owner)` | `owner` 变了先 `onDispose` 再重新注册 | 绑定生命周期、注册回调 |
+| `LaunchedEffect(Unit)` | Runs only once for the entire composition lifetime | Page initialization that does not depend on any parameter |
+| `LaunchedEffect(userId)` | Cancels and reruns when `userId` changes | Loading data based on a parameter—the most common case |
+| `LaunchedEffect(true)` | Equivalent to `Unit`, but with fuzzier semantics | Not recommended |
+| `DisposableEffect(owner)` | When `owner` changes, runs `onDispose` first, then re-registers | Binding lifecycle, registering callbacks |
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["Composable 执行到 LaunchedEffect"] --> B["登记到 effect 表，函数体不立即执行"]
-    B --> C["子树组合完成，进入 apply 阶段"]
-    C --> D{"这是首次进入组合吗"}
-    D -- "是" --> E["启动协程或执行 block，onDispose 存入表"]
-    D -- "否" --> F{"任一 key 与上次相同吗"}
-    F -- "相同" --> G["不重启，协程继续运行"]
-    F -- "不同" --> H["先执行旧 onDispose 并取消旧协程"]
+    A["Composable reaches LaunchedEffect"] --> B["Registers in the effect table; the body does not execute immediately"]
+    B --> C["Subtree finishes composing, enters the apply phase"]
+    C --> D{"Is this the first entry into composition?"}
+    D -- "Yes" --> E["Start the coroutine or run block; store onDispose in the table"]
+    D -- "No" --> F{"Is every key equal to last time?"}
+    F -- "Yes" --> G["Do not restart; the coroutine keeps running"]
+    F -- "No" --> H["Run the previous onDispose and cancel the old coroutine first"]
     H --> E
-    E --> I["界面稳定，等待下一次失效"]
-    I --> J{"节点离开组合"}
-    J -- "是" --> K["取消协程并执行 onDispose"]
-    J -- "否" --> I
+    E --> I["UI is stable, waiting for the next invalidation"]
+    I --> J{"Does the node leave composition?"}
+    J -- "Yes" --> K["Cancel the coroutine and run onDispose"]
+    J -- "No" --> I
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Bad to Good
 
-反例把副作用直接写在函数体里，并让 `DisposableEffect` 缺少配对清理。
+The bad examples put side effects directly in the function body and leave `DisposableEffect` without paired cleanup.
 
 ```kotlin
-// 反例 1：函数体里直接发请求、注册监听 —— 每次重组都执行一次
+// Bad example 1: sending requests and registering listeners directly in the function body — runs on every recomposition
 @Composable
 fun BadProfile(userId: String, analytics: Analytics) {
-    analytics.logScreenView("profile")            // 重组 10 次就上报 10 次
+    analytics.logScreenView("profile")            // 10 recompositions → 10 reports
 
-    // 这是普通函数调用，不是协程，会阻塞组合
+    // This is an ordinary function call, not a coroutine, and blocks composition
     val user = runBlocking { repository.load(userId) }
 
-    // 反例 2：注册了监听但从不注销
+    // Bad example 2: a listener is registered but never unregistered
     DisposableEffect(Unit) {
         sensorManager.registerListener(listener)
-        // 缺少 onDispose，离开界面后回调研判仍在跑
+        // Missing onDispose; the callback check keeps running after leaving the screen
     }
 
     Text(text = user.name)
 }
 
-// 反例 3：SideEffect 里改状态，形成无限重组
+// Bad example 3: modifying state inside SideEffect creates infinite recomposition
 @Composable
 fun BadCounter() {
     var count by remember { mutableStateOf(0) }
-    SideEffect { count++ }        // 每次重组都改状态，又触发重组，死循环
+    SideEffect { count++ }        // changes state on every recomposition, triggering another — infinite loop
 }
 ```
 
-正例一：用 `LaunchedEffect` 承载挂起加载，依赖参数作为 key。
+Good example 1 uses `LaunchedEffect` to host the suspending load, with the dependency parameter as the key.
 
 ```kotlin
-// 正例 1：参数变化才重新加载，离开组合自动取消
+// Good example 1: reload only when the parameter changes; automatically cancelled when leaving composition
 @Composable
 fun Profile(userId: String, viewModel: ProfileViewModel = viewModel()) {
-    // userId 变化 → 取消上一次请求 → 用新参数重启
+    // userId changes → cancel the previous request → restart with the new parameter
     LaunchedEffect(userId) {
-        viewModel.load(userId)      // 挂起函数，直接在协程里调用
+        viewModel.load(userId)      // suspend function, called directly in the coroutine
     }
 
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -112,13 +112,13 @@ fun Profile(userId: String, viewModel: ProfileViewModel = viewModel()) {
 }
 ```
 
-正例二演示"注册—注销"如何成对执行，以及 `SideEffect` 怎样只做同步、不写回状态。
+Good example 2 shows how "register—unregister" runs in pairs, and how `SideEffect` only synchronizes without writing back to state.
 
 ```kotlin
-// 正例 2：进入时注册，key 变化或离开组合时先注销
+// Good example 2: register on entry; unregister first when the key changes or when leaving composition
 @Composable
 fun SensorBanner(sensorManager: SensorManager, onShake: () -> Unit) {
-    // 用 rememberUpdatedState 让监听器始终调用最新回调，而不必重启注册
+    // Use rememberUpdatedState so the listener always calls the latest callback without re-registering
     val currentOnShake by rememberUpdatedState(onShake)
 
     DisposableEffect(sensorManager) {
@@ -128,46 +128,46 @@ fun SensorBanner(sensorManager: SensorManager, onShake: () -> Unit) {
         }
         sensorManager.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_UI)
         onDispose {
-            sensorManager.unregisterListener(listener)   // 一定会执行
+            sensorManager.unregisterListener(listener)   // guaranteed to run
         }
     }
 
-    Text("摇一摇试试")
+    Text("Try shaking")
 }
 
-// 延伸：SideEffect 用于每次成功重组后同步给外部，不产生新状态，不会造成回环
+// Extension: SideEffect syncs to the outside after every successful recomposition, creates no new state, and cannot loop
 @Composable
 fun ScreenReporter(screenName: String, analytics: Analytics, screenVisible: Boolean) {
-    // 仅在成功重组后执行，且不写回状态，不会触发下一次重组
+    // Runs only after a successful recomposition, and does not write back to state, so it does not trigger another recomposition
     SideEffect {
         analytics.setCurrentScreen(screenName, visible = screenVisible)
     }
 
-    // 需要"只在参数变化时上报一次"时，改用 LaunchedEffect
+    // When you need "report once only when the parameter changes", use LaunchedEffect instead
     LaunchedEffect(screenName) {
         analytics.logScreenView(screenName)
     }
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| "写在 composable 函数体里也会只执行一次" | 函数体每次重组都执行；一次性逻辑必须包进 effect |
-| "`LaunchedEffect(Unit)` 里能读到最新参数" | 协程捕获的是启动那一刻的闭包，参数变了也不会重启，应把参数写进 key 或用 `rememberUpdatedState` |
-| "`DisposableEffect` 可以只写注册不写清理" | 缺少 `onDispose` 编译通不过；即使能写，资源也会泄漏 |
-| "`SideEffect` 里可以放心改状态" | 它在每次重组后执行，改状态会引发下一次重组，容易形成死循环 |
-| "effect 的 key 用 `true` 或列表更灵活" | 用可变对象当 key 会因 `equals` 判定失效或反复重启，优先用稳定标量 |
-| "`rememberCoroutineScope` 能替代 `LaunchedEffect` 做初始加载" | 它只在回调里可用；组合期间启动副作用属于错误用法，初始加载应交给 `LaunchedEffect` |
+| "Code in the composable function body also runs only once" | The function body runs on every recomposition; one-off logic must be wrapped in an effect |
+| "`LaunchedEffect(Unit)` can read the latest parameters" | The coroutine captures the closure from the moment it starts; a parameter change will not restart it, so put parameters in the keys or use `rememberUpdatedState` |
+| "`DisposableEffect` can register without cleanup" | Missing `onDispose` fails to compile; even if it could compile, resources would leak |
+| "It is safe to change state inside `SideEffect`" | It runs after every recomposition, and changing state triggers the next recomposition, easily creating an infinite loop |
+| "Using `true` or a list as effect keys is more flexible" | Mutable objects used as keys can fail `equals` checks or cause repeated restarts; prefer stable scalars |
+| "`rememberCoroutineScope` can replace `LaunchedEffect` for initial loading" | It is only usable in callbacks; launching side effects during composition is misuse, and initial loading belongs to `LaunchedEffect` |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能用一个表格说清 `LaunchedEffect`、`SideEffect`、`DisposableEffect` 各自的执行时机与清理方式。
-- [ ] 能解释 effect 为什么在"应用阶段"而不是"组合阶段"执行，以及这带来的保证。
-- [ ] 拿到一段 `LaunchedEffect(Unit)` 的代码，能判断它是否漏掉了必要的 key。
-- [ ] 能识别 `SideEffect` 或函数体导致重复执行/无限重组的问题，并给出正确改法。
+- [ ] Can explain in one table the execution timing and cleanup method of `LaunchedEffect`, `SideEffect`, and `DisposableEffect`.
+- [ ] Can explain why effects run in the "apply phase" rather than the "compose phase", and what guarantee that provides.
+- [ ] Given a piece of `LaunchedEffect(Unit)` code, can tell whether it is missing a necessary key.
+- [ ] Can identify duplicate execution or infinite recomposition caused by `SideEffect` or the function body, and give the right fix.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

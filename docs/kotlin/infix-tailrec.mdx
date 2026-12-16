@@ -1,203 +1,203 @@
 ---
-title: "infix 与 tailrec：中缀调用提升可读性，尾递归避免栈溢出"
+title: "infix and tailrec: Infix Calls for Readability, Tail Recursion to Avoid Stack Overflow"
 sidebar_position: 38
-sidebar_label: "infix 与 tailrec"
-description: "讲清 infix 函数的四条硬性约束与运算符优先级陷阱，以及 tailrec 的优化条件、限制场景与误用风险。"
+sidebar_label: "infix & tailrec"
+description: "This guide explains the four hard constraints of infix functions and the operator precedence pitfalls, along with the optimization conditions, limitations, and misuse risks of tailrec."
 ---
 
-# infix 与 tailrec
+# infix and tailrec
 
-> 首页条目：**infix 与 tailrec —— 中缀调用提升可读性；尾递归优化避免栈溢出**
+> Home entry: **infix and tailrec — infix calls improve readability; tail recursion optimization avoids stack overflow**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. `infix` 让单参数函数可以写成 `a f b`，但要求**成员函数或扩展函数、恰好一个参数、无默认值、非可变参数**，四条缺一编译报错。
-2. `tailrec` 要求递归调用处于**尾位置**（函数的最后一个动作），编译器会把它改写成 `while (true)` 循环，从而把栈深度从 O(n) 降到 O(1)。
-3. `tailrec` 只优化**直接递归**：互相递归、`try/catch` 内的递归、`open` / `override` 成员、以及带默认参数的函数都不会被优化，编译器只会给出警告而不是报错——这是最容易"以为优化了其实没有"的地方。
+1. `infix` lets a single-parameter function be written as `a f b`, but it requires **a member function or extension function, exactly one parameter, no default value, and no vararg** — missing any of the four is a compile error.
+2. `tailrec` requires the recursive call to be in **tail position** (the last action of the function); the compiler rewrites it into a `while (true)` loop, reducing stack depth from O(n) to O(1).
+3. `tailrec` only optimizes **direct recursion**: mutual recursion, recursion inside `try/catch`, `open` / `override` members, and functions with default parameters are not optimized, and the compiler only emits a warning instead of an error — this is the easiest place to "think it is optimized when it is not".
 
-## 二、原理拆解
+## 2. How It Works
 
-### 1. infix 的四条硬性约束
+### 1. The Four Hard Constraints of infix
 
-| 约束 | 说明 | 违反时的报错 |
+| Constraint | Explanation | Error when violated |
 | --- | --- | --- |
-| 必须是成员函数或扩展函数 | 顶层函数不能声明为 `infix` | `'infix' modifier is not allowed on top-level functions` |
-| 恰好一个参数 | 参数个数必须为 1 | `'infix' modifier is inapplicable on this function: must have a single parameter` |
-| 参数不能有默认值 | 默认值会让"单参数"语义失效 | 同上，修饰符不适用 |
-| 参数不能是 `vararg` | 可变参数本质是数组 | 同上，修饰符不适用 |
+| Must be a member or extension function | Top-level functions cannot be declared `infix` | `'infix' modifier is not allowed on top-level functions` |
+| Exactly one parameter | The parameter count must be 1 | `'infix' modifier is inapplicable on this function: must have a single parameter` |
+| Parameter cannot have a default value | A default value breaks the "single parameter" semantics | Same as above; the modifier is inapplicable |
+| Parameter cannot be `vararg` | Varargs are essentially an array | Same as above; the modifier is inapplicable |
 
-标准库里的经典例子：`to`（构造 `Pair`）、`and`、`or`、`shl`、`shr`、`until`、`step`、`downTo`、`in`（语言级）。可以看出它们的共同点：**语义是"关系"而不是"动作"**，写成中缀最贴近自然语言。
+Classic standard library examples: `to` (builds a `Pair`), `and`, `or`, `shl`, `shr`, `until`, `step`, `downTo`, `in` (language-level). Their common trait: **their semantics express a "relationship" rather than an "action"**, so infix notation reads closest to natural language.
 
-### 2. 运算符优先级陷阱
+### 2. Operator Precedence Pitfalls
 
-`infix` 调用的优先级介于算术运算符与布尔运算符之间，具体是：
+The precedence of infix calls sits between arithmetic operators and boolean operators, specifically:
 
 ```
-高 →  一元 / 乘除 / 加减 / 区间 rangeTo / infix 函数 / 类型转换 as / 比较 in is / && / ||  → 低
+High → unary / multiplicative / additive / range rangeTo / infix functions / type casts as / comparisons in is / && / || → Low
 ```
 
-所以：
+Therefore:
 
-| 表达式 | 实际解析 | 是否需要括号 |
+| Expression | Actual parse | Parentheses needed? |
 | --- | --- | --- |
-| `1 shl 2 + 3` | `1 shl (2 + 3)` = 32 | 不需要，符合直觉 |
-| `1..10 step 2` | `(1..10) step 2` | 不需要，`rangeTo` 优先级高于 infix |
-| `a to b + c` | `a to (b + c)` | 不需要 |
-| `foo(x) and bar(y) == 1` | `foo(x) and (bar(y) == 1)` | 混用比较时建议加括号 |
-| `a to b to c` | `(a to b) to c` | 左结合，能编译但语义常被误解 |
+| `1 shl 2 + 3` | `1 shl (2 + 3)` = 32 | No, matches intuition |
+| `1..10 step 2` | `(1..10) step 2` | No, `rangeTo` has higher precedence than infix |
+| `a to b + c` | `a to (b + c)` | No |
+| `foo(x) and bar(y) == 1` | `foo(x) and (bar(y) == 1)` | Recommended when mixing comparisons |
+| `a to b to c` | `(a to b) to c` | Left-associative; it compiles, but the semantics are often misunderstood |
 
-### 3. tailrec 的优化条件
+### 3. Optimization Conditions for tailrec
 
-编译器做的是"**把递归改写成跳回函数开头并重新赋值参数**"。要做到这一点，递归调用必须是最后一步——调用返回后不能再有任何计算、`try/catch` 包裹或 `finally` 处理。
+What the compiler does is "**rewrite the recursion as jumping back to the start of the function and reassigning the parameters**". For this to be possible, the recursive call must be the last step — no further computation, `try/catch` wrapper, or `finally` handling after the call returns.
 
-| 场景 | 能否优化 | 原因 |
+| Scenario | Optimized? | Reason |
 | --- | --- | --- |
-| `fun f(n: Int): Int = if (n == 0) 0 else f(n - 1) + 1` | 不能 | 返回值后还有 `+ 1`，不是尾位置 |
-| `fun f(n: Int, acc: Int = 0): Int = if (n == 0) acc else f(n - 1, acc + n)` | 不能 | 带默认值，递归调用会被路由到合成方法 |
-| `fun f(n: Int, acc: Int): Int { return if (n == 0) acc else f(n - 1, acc + n) }` | 能 | 纯尾位置，无默认参数 |
-| `try { return f(n - 1) } catch (e: Exception) { ... }` | 不能 | 递归被 `try` 包裹 |
-| `open fun f(n: Int)` 上标注 `tailrec` | 不能 | 虚函数可能被重写，编译器无法内联为循环 |
-| `a()` 与 `b()` 互相递归 | 不能 | 只处理直接自递归 |
+| `fun f(n: Int): Int = if (n == 0) 0 else f(n - 1) + 1` | No | There is still `+ 1` after the return value, so it is not in tail position |
+| `fun f(n: Int, acc: Int = 0): Int = if (n == 0) acc else f(n - 1, acc + n)` | No | Has default parameters, so the recursive call is routed to a synthetic method |
+| `fun f(n: Int, acc: Int): Int { return if (n == 0) acc else f(n - 1, acc + n) }` | Yes | Pure tail position, no default parameters |
+| `try { return f(n - 1) } catch (e: Exception) { ... }` | No | The recursion is wrapped in `try` |
+| `open fun f(n: Int)` marked `tailrec` | No | Virtual functions may be overridden; the compiler cannot inline it as a loop |
+| `a()` and `b()` mutually recursive | No | Only direct self-recursion is handled |
 
-**尾递归的正确姿势是把中间结果放进累加器参数**，这也叫"尾递归 + 累加器展开"。阶乘、斐波那契、链表求和、目录遍历都是典型受益场景。
+**The right way to write tail recursion is to put intermediate results into an accumulator parameter**; this is also called "tail recursion with an accumulator". Factorials, Fibonacci, linked-list sums, and directory traversal are all typical beneficiaries.
 
-## 三、执行流程图
+## 3. Execution Flow Diagram
 
 ```mermaid
 flowchart TD
-    A["调用 tailrec 函数 f 传入 n"] --> B{"递归调用是否在尾位置"}
-    B -- "否" --> C["编译器发出警告，不优化"]
-    C --> D["按普通递归处理，每次调用压栈"]
-    D --> E["n 大时抛 StackOverflowError"]
-    B -- "是" --> F["编译为 while true 循环"]
-    F --> G["把新参数赋值给局部变量"]
-    G --> H{"满足终止条件吗"}
-    H -- "否" --> I["跳回循环开头，栈深度不增长"]
+    A["Call the tailrec function f with n"] --> B{"Is the recursive call in tail position?"}
+    B -- "No" --> C["Compiler emits a warning and does not optimize"]
+    C --> D["Treated as ordinary recursion; each call pushes a stack frame"]
+    D --> E["Throws StackOverflowError when n is large"]
+    B -- "Yes" --> F["Compiled into a while true loop"]
+    F --> G["Assign new arguments to local variables"]
+    G --> H{"Termination condition satisfied?"}
+    H -- "No" --> I["Jump back to the start of the loop; stack depth does not grow"]
     I --> H
-    H -- "是" --> J["返回累加器结果，栈深度始终为 1"]
+    H -- "Yes" --> J["Return the accumulator result; stack depth stays 1"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-### 反例 1：顶层函数滥用 infix
+### Bad Example 1: Misusing infix on a Top-Level Function
 
 ```kotlin
-// 反例：顶层函数不能是 infix，编译直接失败
+// Bad: top-level functions cannot be infix; compilation fails outright
 infix fun String.append(suffix: String): String = this + suffix
 ```
 
-### 反例 2：三重嵌套调用，读者要数括号
+### Bad Example 2: Triple-Nested Calls That Force Readers to Count Parentheses
 
 ```kotlin
-// 反例：纯嵌套调用，逻辑顺序要从里往外读
+// Bad: pure nested calls; the logic order has to be read from the inside out
 val result = format(trim(toUpper(prefix(rawInput))))
 ```
 
-### 反例 3：非尾递归计算阶乘，n 大就崩
+### Bad Example 3: Non-Tail Recursive Factorial That Crashes for Large n
 
 ```kotlin
-// 反例：f(n - 1) 返回后还要乘 n，属于非尾递归
+// Bad: f(n - 1) still has to be multiplied by n after returning, so this is not tail recursion
 fun factorial(n: Int): Long =
     if (n <= 1) 1L else n * factorial(n - 1)
 
-// n = 100000 时抛 java.lang.StackOverflowError
+// Throws java.lang.StackOverflowError when n = 100000
 ```
 
-### 正例 1：用 infix 表达"关系"语义
+### Good Example 1: Use infix to Express "Relationship" Semantics
 
 ```kotlin
 data class User(val id: Long, val name: String)
 
-// 扩展函数 + 单个参数，适合写成中缀
+// Extension function + single parameter, suitable for infix notation
 infix fun User.hasSameNameAs(other: User): Boolean = name == other.name
 
-// 成员函数也可以
+// Member functions work too
 class Router {
     infix fun route(path: String): String = "https://api.example.com$path"
 }
 
-val same = userA hasSameNameAs userB      // 读起来接近自然语言
+val same = userA hasSameNameAs userB      // reads close to natural language
 val url = Router() route "/users"
 ```
 
-判断标准：**符号式表达比调用式表达更短、更贴近业务术语时才用它**。`userA.hasSameNameAs(userB)` 本身已经足够清晰，此时 infix 的收益只是少两个字符，属于风格偏好而非必要。
+Judgment rule: **use it only when the symbolic form is shorter than the call form and closer to the business terminology**. `userA.hasSameNameAs(userB)` is already clear enough; in that case infix only saves two characters, which is a style preference rather than a necessity.
 
-### 正例 2：尾递归 + 累加器
+### Good Example 2: Tail Recursion + Accumulator
 
 ```kotlin
-// 累加器 acc 承载中间结果，使递归调用成为最后一个动作
+// The accumulator acc carries the intermediate result, making the recursive call the last action
 tailrec fun factorial(n: Int, acc: Long = 1L): Long {
-    // 注意：带默认参数会阻止优化，见下方说明
+    // Note: default parameters prevent optimization; see the explanation below
     return if (n <= 1) acc else factorial(n - 1, acc * n)
 }
 ```
 
-上面的写法**带默认参数，实际不会被优化**（编译器给出 `A function is marked as tail-recursive but has default parameters` 警告）。去掉默认值是正确写法：
+The code above **has default parameters and will not actually be optimized** (the compiler emits the warning `A function is marked as tail-recursive but has default parameters`). Removing the default value is the correct approach:
 
 ```kotlin
-// 无默认参数，纯尾位置，编译器会改写成循环
+// No default parameters, pure tail position; the compiler rewrites it into a loop
 tailrec fun factorial(n: Int, acc: Long): Long =
     if (n <= 1) acc else factorial(n - 1, acc * n)
 
-// 对外暴露一个不带累加器参数的入口，保持调用方 API 简洁
+// Expose an entry point without the accumulator parameter to keep the caller API clean
 fun factorial(n: Int): Long = factorial(n, 1L)
 ```
 
-### 正例 3：尾递归处理集合
+### Good Example 3: Tail Recursion over Collections
 
 ```kotlin
-// 链式求和：常规递归在 10 万节点时会栈溢出，尾递归不会
+// Linked-list sum: ordinary recursion overflows the stack at 100,000 nodes; tail recursion does not
 tailrec fun sum(node: ListNode?, acc: Long = 0L): Long =
     if (node == null) acc else sum(node.next, acc + node.value)
 ```
 
-同样地，这里为了 API 简洁保留默认值会牺牲优化。生产代码的做法是：
+Similarly, keeping the default value here for API convenience sacrifices the optimization. In production code, do this:
 
 ```kotlin
 tailrec fun sumNode(node: ListNode?, acc: Long): Long =
     if (node == null) acc else sumNode(node.next, acc + node.value)
 
-fun sum(node: ListNode?): Long = sumNode(node, 0L)  // 默认值放在普通函数上
+fun sum(node: ListNode?): Long = sumNode(node, 0L)  // put the default value on the ordinary function
 ```
 
-### 正例 4：递归必须留在 `try` 外面
+### Good Example 4: Recursion Must Stay Outside try
 
 ```kotlin
-// 错误示范：递归被 try 包裹，无法优化
+// Wrong: the recursion is wrapped in try and cannot be optimized
 tailrec fun walkBad(n: Int): Int {
     return try {
-        if (n == 0) 0 else walkBad(n - 1)   // 编译警告，不优化
+        if (n == 0) 0 else walkBad(n - 1)   // compiler warning; not optimized
     } catch (e: Exception) {
         -1
     }
 }
 
-// 正确示范：把 try 移到递归内部的最小范围
+// Right: move try to the smallest scope inside the recursion
 tailrec fun walk(n: Int): Int {
     if (n == 0) return 0
     val safe = try { n - 1 } catch (e: Exception) { return -1 }
-    return walk(safe)                        // 尾位置，可优化
+    return walk(safe)                        // tail position, optimizable
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| 顶层函数也能加 `infix` | 只有成员函数与扩展函数可以，顶层函数加 `infix` 直接编译失败 |
-| `infix` 函数可以有默认参数 | 参数必须恰好一个且不能有默认值，也不能是 `vararg` |
-| 加了 `tailrec` 就一定优化 | 只加修饰符不改变结构时，编译器只给警告，栈照样溢出；必须确认递归在尾位置 |
-| 带默认参数的尾递归没问题 | 默认值会引入合成桥接方法，递归调用无法被改写成循环 |
-| `tailrec` 能优化互相递归 | 只处理函数对自身的直接递归，`a()` 调 `b()` 再调 `a()` 无效 |
-| 中缀调用不需要考虑优先级 | 与比较运算符、布尔运算符混用时结合顺序可能反直觉，建议加括号 |
+| Top-level functions can also be marked `infix` | Only member and extension functions can; marking a top-level function `infix` fails compilation |
+| `infix` functions can have default parameters | They must have exactly one parameter, no default value, and cannot be `vararg` |
+| Adding `tailrec` guarantees optimization | With just the modifier and no structural change, the compiler only warns and the stack still overflows; verify the call is in tail position |
+| Tail recursion with default parameters is fine | Default values introduce a synthetic bridge method, so the recursive call cannot be rewritten into a loop |
+| `tailrec` optimizes mutual recursion | It only handles direct self-recursion; `a()` calling `b()` calling `a()` does not work |
+| Infix calls need no thought about precedence | When mixed with comparison or boolean operators, grouping can be counterintuitive; add parentheses |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能背出 `infix` 的四条约束，并说明为什么顶层函数不行。
-- [ ] 能判断 `1 shl 2 + 3` 与 `a to b + c` 的解析顺序。
-- [ ] 能写出一个真正的尾递归阶乘，并指出哪些写法会让优化失效。
-- [ ] 知道 `tailrec` 在 `try/catch`、虚函数、互相递归三种情况下不生效。
+- [ ] Can recite the four constraints of `infix` and explain why top-level functions are not allowed.
+- [ ] Can determine the parse order of `1 shl 2 + 3` and `a to b + c`.
+- [ ] Can write a genuine tail-recursive factorial and point out which forms disable optimization.
+- [ ] Know that `tailrec` does not take effect in `try/catch`, virtual functions, or mutual recursion.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

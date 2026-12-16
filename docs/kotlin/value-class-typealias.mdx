@@ -1,58 +1,58 @@
 ---
-title: "内联类与类型别名：value class 零开销包装、typealias 提升语义清晰度"
+title: "Value Classes & Type Aliases: Zero-Overhead Wrapping with value class, Semantic Clarity with typealias"
 sidebar_position: 39
-sidebar_label: "内联类与类型别名"
-description: "讲清 value class 的单属性约束、装箱逃逸场景与方法名改写的代价，并对比 typealias 只是编译期别名、不产生任何类型安全的差异。"
+sidebar_label: "Value Classes & Type Aliases"
+description: "Explains the single-property constraint of value classes, the scenarios where boxing escapes and the cost of method name mangling, and compares that typealias is only a compile-time alias and introduces no type-safety difference."
 ---
 
-# 内联类与类型别名
+# Value Classes & Type Aliases
 
-> 首页条目：**内联类与类型别名 —— value class 零开销包装、typealias 提升语义清晰度**
+> Home entry: **Value Classes & Type Aliases — value class zero-overhead wrapping, typealias for semantic clarity**
 
-## 一、核心结论
+## 1. Core Takeaways
 
-1. `@JvmInline value class` 在**大多数使用点**被拆包成底层类型（如 `Long`），编译后不产生额外的对象分配，同时获得了编译期的类型隔离——这正是 `typealias` 做不到的。
-2. `typealias` 只是**编译期的替代名**，展开后与原类型完全相同：既能互相赋值，也不能用来区分重载，它解决的是"读起来太长"而不是"类型混淆"。
-3. value class 一旦进入**可空、泛型、`Any`、接口引用、集合元素**这五类位置就会装箱，零开销承诺立即失效；需要慎用的是这些场景，而不是 value class 本身。
+1. `@JvmInline value class` is unboxed to the underlying type (such as `Long`) at **most use sites**, producing no extra object allocation after compilation while gaining compile-time type isolation — something `typealias` cannot do.
+2. `typealias` is only a **compile-time substitute name**, fully identical to the original type once expanded: the two can be assigned to each other, and it cannot be used to distinguish overloads. It solves "too verbose to read", not "type confusion".
+3. Once a value class enters the five positions of **nullable, generic, `Any`, interface reference, and collection element**, it is boxed and the zero-overhead promise immediately fails. These are the scenarios to be careful with, not the value class itself.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 1. value class 的编译产物
+### 1. What the Compiler Produces for a value class
 
 ```kotlin
 @JvmInline
 value class UserId(val raw: Long)
 ```
 
-编译器生成一个普通类 `UserId`（含 `raw` 字段与 `box-impl` / `unbox-impl` 静态方法），但在**形参、返回值、局部变量**这些位置直接传 `long`。所以 `fun load(id: UserId)` 编译后的签名接近 `fun load(id: long)`，没有对象分配。
+The compiler generates an ordinary class `UserId` (with a `raw` field and `box-impl` / `unbox-impl` static methods), but passes `long` directly at **parameters, return values, and local variables**. So `fun load(id: UserId)` compiles to a signature close to `fun load(id: long)`, with no object allocation.
 
-代价是方法名被"改写"（mangling）：因为 `load(long)` 可能与已有的 `load(userId: Long)` 冲突，编译器会给签名加后缀，变成 `load-<hash>`。这导致 **Java 调用方无法直接调用**，需要 `@JvmName("load")`；反射与 AIDL / JNI 也会受影响。
+The cost is that method names are "mangled": because `load(long)` might conflict with an existing `load(userId: Long)`, the compiler adds a suffix to the signature, turning it into `load-<hash>`. As a result, **Java callers cannot call it directly** and need `@JvmName("load")`; reflection and AIDL / JNI are also affected.
 
-### 2. 装箱逃逸的五个场景
+### 2. The Five Boxing Escape Scenarios
 
-| 使用位置 | 是否装箱 | 原因 |
+| Use position | Boxed? | Reason |
 | --- | --- | --- |
-| 函数参数 / 返回值 / 局部变量 | 否 | 编译器直接使用底层类型 |
-| 可空类型 `UserId?` | 是 | `null` 无法用一个基本类型表示，需要包装对象 |
-| 泛型类型参数 `List<UserId>` | 是 | 泛型擦除后是 `Object`，必须装箱为对象 |
-| 赋值给 `Any` 或实现的接口 | 是 | 需要真实的类实例才能满足多态 |
-| 作为另一个 value class 的属性 | 是 | 嵌套时内层无法直接展平 |
+| Function parameter / return value / local variable | No | The compiler uses the underlying type directly |
+| Nullable type `UserId?` | Yes | `null` cannot be represented by a primitive type; a wrapper object is needed |
+| Generic type parameter `List<UserId>` | Yes | After generic erasure it is `Object`, so it must be boxed into an object |
+| Assigned to `Any` or an implemented interface | Yes | A real class instance is needed to satisfy polymorphism |
+| As a property of another value class | Yes | When nested, the inner one cannot be flattened directly |
 
-所以"用它替代 `String` 做 ID"的投资回报取决于调用点：如果 ID 一路都在泛型集合里流转，装箱成本可能抵消收益。
+So the return on investment of "use it instead of `String` for IDs" depends on the call sites: if IDs flow through generic collections all the way, the boxing cost may offset the benefit.
 
-### 3. 约束清单
+### 3. Constraint Checklist
 
-| 约束 | 说明 |
+| Constraint | Notes |
 | --- | --- |
-| 主构造器只能有一个 `val` 属性 | 且不能是 `var`；这是它唯一的存储字段 |
-| 其它属性不能有 backing field | 只能写成 `get() = ...` 的计算属性 |
-| 可以有 `init` 块 | 常用于参数校验，如 `require(raw.isNotBlank())` |
-| 可以实现接口 | 但以接口类型引用时会装箱 |
-| 不能继承类 | 只能实现接口，不能被继承（隐式 final） |
-| 不能是 `inner` | 也不允许作为内部类持有外部引用 |
-| `equals` / `hashCode` / `toString` 自动生成 | 基于唯一属性，语义与 `data class` 一致 |
+| Primary constructor can have only one `val` property | And it cannot be `var`; this is its only stored field |
+| Other properties cannot have a backing field | They can only be computed properties written as `get() = ...` |
+| Can have an `init` block | Commonly used for parameter validation, e.g. `require(raw.isNotBlank())` |
+| Can implement interfaces | But referencing it by interface type causes boxing |
+| Cannot inherit classes | It can only implement interfaces and cannot be inherited from (implicitly final) |
+| Cannot be `inner` | Nor can an inner class hold an outer reference |
+| `equals` / `hashCode` / `toString` are generated automatically | Based on the single property, with semantics consistent with `data class` |
 
-### 4. typealias 的真实定位
+### 4. Where typealias Really Stands
 
 ```kotlin
 typealias UserId = Long
@@ -60,61 +60,61 @@ typealias Callback = (Result) -> Unit
 typealias UserMap = Map<UserId, MutableList<String>>
 ```
 
-`typealias` 只影响**源码可读性**，不产生新类型文件、不改变字节码、不能用于区分重载。而且它对 Java 不可见——Java 侧看到的是展开后的原始类型。
+`typealias` only affects **source readability**; it produces no new type file, does not change bytecode, and cannot distinguish overloads. It is also invisible to Java — the Java side sees the expanded original type.
 
-两者的定位完全不同：
+The two serve completely different purposes:
 
-| 维度 | `@JvmInline value class` | `typealias` |
+| Dimension | `@JvmInline value class` | `typealias` |
 | --- | --- | --- |
-| 是否产生新类型 | 是，编译器层面强隔离 | 否，完全等价于原类型 |
-| 能否防止参数传错 | 能，`UserId` 与 `Long` 编译期不兼容 | 不能，可以互相赋值 |
-| 运行时开销 | 拆包位置零开销，装箱场景有分配 | 零开销（无任何产物） |
-| 能否加方法与校验 | 能，可写方法与 `init` 校验 | 不能，只能别名 |
-| 能否用于重载 | 能 | 不能（展开后签名冲突） |
-| Java 可见性 | 需 `@JvmName` 处理方法名改写 | 完全不可见 |
+| Does it produce a new type? | Yes, strongly isolated at the compiler level | No, fully equivalent to the original type |
+| Can it prevent passing the wrong argument? | Yes, `UserId` and `Long` are compile-time incompatible | No, they can be assigned to each other |
+| Runtime overhead | Zero overhead where unboxed; allocation in boxing scenarios | Zero overhead (no artifact at all) |
+| Can it add methods and validation? | Yes, methods and `init` validation are allowed | No, it can only alias |
+| Can it be used for overloads? | Yes | No (signatures conflict after expansion) |
+| Java visibility | Needs `@JvmName` to handle method name mangling | Completely invisible |
 
-## 三、执行流程图
+## 3. Execution Flow Diagram
 
 ```mermaid
 flowchart TD
-    A["声明 @JvmInline value class UserId"] --> B["编译器生成包装类与拆包静态方法"]
-    B --> C{"使用位置在哪里"}
-    C -- "参数 返回值 局部变量" --> D["直接使用底层类型 long，零分配"]
-    C -- "可空类型" --> E["装箱为包装对象，因为 null 需要引用"]
-    C -- "泛型集合元素" --> F["装箱为 Object，泛型擦除要求对象"]
-    C -- "赋给 Any 或接口" --> G["装箱以满足多态"]
-    D --> H["编译产物方法签名被改写加后缀"]
+    A["Declare @JvmInline value class UserId"] --> B["Compiler generates a wrapper class and unboxing static methods"]
+    B --> C{"Where is it used?"}
+    C -- "Parameters, return values, local variables" --> D["Use underlying type long directly, zero allocation"]
+    C -- "Nullable type" --> E["Box into a wrapper object, because null needs a reference"]
+    C -- "Generic collection element" --> F["Box into Object, generic erasure requires objects"]
+    C -- "Assigned to Any or an interface" --> G["Box to satisfy polymorphism"]
+    D --> H["Compiled method signatures are mangled with a suffix"]
     E --> H
     F --> H
     G --> H
-    H --> I["Java 调用需 @JvmName 指定原名"]
+    H --> I["Java callers need @JvmName to specify the original name"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-### 反例 1：用 typealias 冒充类型安全
+### Anti-pattern 1: Pretending typealias Gives Type Safety
 
 ```kotlin
-// 反例：以为加了别名就能防止传错，实际完全等价，编译期毫无保护
+// Anti-pattern: thinking an alias prevents mix-ups; it is fully equivalent, with zero compile-time protection
 typealias UserId = Long
 typealias OrderId = Long
 
 fun cancel(userId: UserId) { /* ... */ }
 
-cancel(orderId)   // 编译通过，类型别名不提供任何隔离
+cancel(orderId)   // Compiles; a type alias provides no isolation at all
 ```
 
-### 反例 2：把 value class 放进泛型集合，白付装箱成本
+### Anti-pattern 2: Putting a value class into a generic collection, paying boxing costs for nothing
 
 ```kotlin
 @JvmInline
 value class UserId(val raw: Long)
 
-// 反例：每个元素都装箱，既没省下分配，又增加了拆装箱开销
+// Anti-pattern: every element is boxed; it saves no allocation and adds boxing/unboxing overhead
 val ids: List<UserId> = users.map { UserId(it.id) }
 ```
 
-### 正例 1：value class 做真正的领域类型
+### Good Pattern 1: value class as a real domain type
 
 ```kotlin
 @JvmInline
@@ -123,12 +123,12 @@ value class UserId(val raw: Long)
 @JvmInline
 value class Email private constructor(val raw: String) {
 
-    // 校验放在 init 与伴生对象工厂里，构造即合法
+    // Validation lives in init and the companion factory, so any instance is valid by construction
     init {
-        require(raw.contains("@")) { "邮箱格式非法: $raw" }
+        require(raw.contains("@")) { "Invalid email format: $raw" }
     }
 
-    // 计算属性不能有 backing field，只能写成 get()
+    // Computed properties cannot have a backing field and must be written as get()
     val domain: String get() = raw.substringAfter("@")
 
     companion object {
@@ -136,29 +136,29 @@ value class Email private constructor(val raw: String) {
     }
 }
 
-fun loadUser(id: UserId) { /* 参数是 long，无对象分配 */ }
+fun loadUser(id: UserId) { /* parameter is long, no object allocation */ }
 
-// loadUser(userId = email) 会直接编译报错，这是 typealias 给不了的保护
+// loadUser(userId = email) is a compile error; this is protection typealias cannot give
 loadUser(UserId(1L))
 ```
 
-### 正例 2：用 @JvmName 修复 Java 互操作
+### Good Pattern 2: Fixing Java interop with @JvmName
 
 ```kotlin
 @JvmInline
 value class Token(val value: String)
 
 class AuthClient {
-    // 不加 @JvmName 时方法名会被改写为带 hash 后缀，Java 无法按原名调用
+    // Without @JvmName the method name is mangled with a hash suffix, and Java cannot call it by the original name
     @JvmName("sendWithToken")
     fun send(token: Token) { /* ... */ }
 }
 ```
 
-### 正例 3：typealias 简化长泛型
+### Good Pattern 3: typealias simplifies long generic types
 
 ```kotlin
-// 长泛型嵌套，别名让签名直接可读
+// Deeply nested generics; an alias makes the signature readable at a glance
 typealias FileTree = Map<String, MutableMap<String, MutableList<Path>>>
 typealias ResultCallback<T> = (Result<T>) -> Unit
 
@@ -167,46 +167,46 @@ fun scan(root: Path): FileTree = buildMap { /* ... */ }
 fun load(onDone: ResultCallback<List<File>>) { /* ... */ }
 ```
 
-### 正例 4：typealias 给函数类型起名，提升语义
+### Good Pattern 4: typealias names function types for better semantics
 
 ```kotlin
-// 比原始签名更有表达力，且不影响任何运行时行为
+// More expressive than the raw signature, with no effect on runtime behavior
 typealias Reducer<S> = (S, Action) -> S
 
 fun createStore(initial: State, reducer: Reducer<State>): Store = Store(initial, reducer)
 ```
 
-### 正例 5：避免装箱的写法
+### Good Pattern 5: Patterns that avoid boxing
 
 ```kotlin
 @JvmInline
 value class Level(val value: Int)
 
-// 需要集合时，用底层类型批量存储，边界处再包装
+// When a collection is needed, store the underlying type in bulk and wrap at the boundary
 val rawLevels: IntArray = levels.map { it.value }.toIntArray()
 
-// 需要可空语义时，用哨兵值或显式布尔标记代替可空 value class
-fun findLevel(): Level? = null    // 这里会装箱，若在热路径应改为返回 Int 的 -1 表示缺失
+// When nullability semantics are needed, use a sentinel value or an explicit boolean flag instead of a nullable value class
+fun findLevel(): Level? = null    // This boxes; on a hot path return Int with -1 meaning missing
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| `typealias` 能提供类型安全 | 它是纯编译期别名，展开后与原类型完全等价，能互相赋值，也无法用于重载区分 |
-| value class 永远零开销 | 可空、泛型、`Any`、接口引用、作为其它 value class 属性时都会装箱 |
-| value class 可以声明多个属性 | 主构造器只能有一个 `val` 属性，其余属性必须是计算属性 |
-| value class 能被 Java 直接调用 | 方法名会被改写加后缀，需 `@JvmName` 才能保持原名 |
-| `typealias` 对 Java 也生效 | 别名只存在于 Kotlin 源码，Java 侧看到的始终是展开后的类型 |
-| `inline class` 与 `value class` 只是改名 | Kotlin 1.5 起 `inline class` 已废弃，必须写 `@JvmInline value class` |
+| `typealias` provides type safety | It is a purely compile-time alias; once expanded it is fully equivalent to the original type, mutually assignable, and cannot distinguish overloads |
+| value classes are always zero-overhead | They box when nullable, generic, assigned to `Any`, referenced by an interface, or used as another value class property |
+| A value class can declare multiple properties | The primary constructor can have only one `val` property; all other properties must be computed properties |
+| A value class can be called directly from Java | Method names are mangled with a suffix; `@JvmName` is required to keep the original name |
+| `typealias` also works for Java | Aliases exist only in Kotlin source; Java always sees the expanded type |
+| `inline class` and `value class` are just a rename | `inline class` has been deprecated since Kotlin 1.5; you must write `@JvmInline value class` |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能说出 value class 编译后的产物形态，以及"拆包"发生在哪些位置。
-- [ ] 能列出至少四种会触发装箱的场景，并说明原因。
-- [ ] 能对比 value class 与 `typealias` 在类型安全、重载、Java 可见性上的差异。
-- [ ] 知道 value class 方法名被改写的问题，以及 `@JvmName` 的用法。
+- [ ] Can describe what a compiled value class looks like and where "unboxing" happens.
+- [ ] Can list at least four scenarios that trigger boxing and explain why.
+- [ ] Can compare value class and `typealias` in terms of type safety, overloads, and Java visibility.
+- [ ] Knows about the value class method name mangling problem and how to use `@JvmName`.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

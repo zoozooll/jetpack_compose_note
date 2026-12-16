@@ -1,0 +1,215 @@
+---
+title: "运算符重载：plus、get、invoke、contains、compareTo 与 componentN"
+sidebar_position: 36
+sidebar_label: "运算符重载"
+description: "把 Kotlin 的操作符映射回约定方法名，讲清 operator 关键字的约束、各操作符的返回类型要求，以及重载后如何不破坏可读性。"
+---
+
+# 运算符重载
+
+> 首页条目：**运算符重载 —— plus、get、invoke、contains、compareTo、componentN**
+
+## 一、核心结论
+
+1. Kotlin 的运算符不是魔法，每个符号都**固定映射**到一个约定方法名（`+` → `plus`、`[]` → `get`、`in` → `contains`），函数必须用 `operator` 修饰符标记才能被编译器识别。
+2. 每个约定方法的**参数个数与返回类型是强约束**的：`compareTo` 必须返回 `Int`，`contains` 必须返回 `Boolean`，`componentN` 必须返回对应位置的值，否则编译报错。
+3. 重载 `invoke` 能让对象像函数一样被调用，这是 DSL 与 `KFunction` 调用的基础；重载 `componentN` 让任意类支持解构，而不只是 `data class`。
+
+## 二、原理拆解
+
+### 1. 符号到方法的固定映射
+
+| 运算符 | 语法示例 | 约定方法 | 返回类型要求 |
+| --- | --- | --- | --- |
+| `+` | `a + b` | `plus(b)` | 任意（通常是自身类型） |
+| `-` | `a - b` | `minus(b)` | 任意 |
+| `*` `/` `%` | `a * b` | `times` / `div` / `rem` | 任意 |
+| `-a` | 一元负号 | `unaryMinus()` | 任意 |
+| `a[i]` | 索引读取 | `get(i)` | 任意 |
+| `a[i] = v` | 索引写入 | `set(i, v)` | `Unit` |
+| `a()` | 调用 | `invoke(...)` | 任意 |
+| `x in a` | 包含判断 | `contains(x)` | `Boolean` |
+| `a < b` | 比较 | `compareTo(b)` | `Int` |
+| `a..b` | 区间 | `rangeTo(b)` | 通常是 `ClosedRange` |
+| `for (x in a)` | 迭代 | `iterator()` | `Iterator<T>` |
+| `val (x, y) = a` | 解构 | `component1()`、`component2()` | 任意 |
+| `a += b` | 复合赋值 | `plusAssign`（无返回值时优先） | `Unit` 或 `plus` 的回退 |
+
+重载 `+` 时要注意一个选择：定义 `plus` 返回新对象（不可变风格），或定义 `plusAssign` 返回 `Unit`（就地修改）。**两者同时存在会编译报错**（`Assignment operators ambiguity`），这是 Kotlin 特意防止的歧义。
+
+### 2. operator 关键字的真实作用
+
+`operator` 不是"允许重载"的许可，而是"**声明这是一个约定实现**"的标记。编译器在解析 `a + b` 时只查带 `operator` 修饰的 `plus`，没有标记的同名函数不会被当作运算符。扩展函数同样可以加 `operator`，这就是给第三方类型补运算符的唯一途径。
+
+```kotlin
+// 给不可修改的第三方类型补运算符，只能通过扩展函数
+operator fun Point.plus(other: Point) = Point(x + other.x, y + other.y)
+```
+
+扩展函数的运算符重载有优先级限制：**成员函数优先于扩展函数**，所以无法用扩展覆盖已有成员运算符。
+
+### 3. 什么时候不该重载
+
+运算符重载的收益是"读起来像数学/集合"，代价是"读者需要猜测语义"。判断标准：
+
+- 语义与符号的通用直觉一致（向量相加、矩阵相乘、集合合并）→ 可以重载；
+- 语义属于领域特有（`order + product` 到底表示加商品还是合并订单）→ 用具名函数更安全；
+- 涉及副作用或 IO → 绝不能藏在运算符背后。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["源码写了 a + b"] --> B{"a 的类型有 operator plus 吗"}
+    B -- "成员函数有" --> C["编译为 a.plus 调用"]
+    B -- "只有扩展函数有" --> D["编译为静态方法调用，传 a 与 b"]
+    B -- "都没有" --> E["编译错误: Unresolved reference plus"]
+    C --> F{"同时定义了 plusAssign 吗"}
+    D --> F
+    F -- "同时存在且用于复合赋值" --> G["编译错误: 赋值运算符歧义"]
+    F -- "只定义 plus" --> H["a = a.plus 生成新对象"]
+    F -- "只定义 plusAssign" --> I["就地修改，不产生新对象"]
+    H --> J["调用方拿到结果"]
+    I --> J
+```
+
+## 四、代码：从问题写法到正确写法
+
+### 反例 1：加了一堆 `addXxx` 方法，调用端可读性差
+
+```kotlin
+// 反例：语义其实很清晰，但调用端全是长方法名
+class Money(val cents: Long, val currency: String) {
+    fun addMoney(other: Money) = Money(cents + other.cents, currency)
+    fun multiplyMoney(factor: Int) = Money(cents * factor, currency)
+    fun isGreaterThan(other: Money) = cents > other.cents
+}
+
+val total = a.addMoney(b).multiplyMoney(3)
+```
+
+### 反例 2：重载了 operator 但语义反直觉
+
+```kotlin
+// 反例：+ 的作用是"发请求"，读者完全无法从符号推断出副作用
+class ApiClient {
+    operator fun plus(path: String): Response {
+        return request(path) // 运算符里藏 IO，违反最小惊讶原则
+    }
+}
+```
+
+### 正例 1：值对象重载算术与比较
+
+```kotlin
+data class Money(val cents: Long, val currency: String) {
+
+    // 相加：同币种相加减，返回新对象，保持不可变
+    operator fun plus(other: Money): Money {
+        require(currency == other.currency) { "币种不一致: $currency vs ${other.currency}" }
+        return copy(cents = cents + other.cents)
+    }
+
+    operator fun times(factor: Int) = copy(cents = cents * factor)
+
+    // compareTo 返回 Int，实现后 < > <= >= 全部可用
+    operator fun compareTo(other: Money): Int {
+        require(currency == other.currency)
+        return cents.compareTo(other.cents)
+    }
+}
+
+val total = (a + b) * 3        // 读起来就是算术表达式
+val isBigger = a > b
+```
+
+### 正例 2：容器类重载 get / set / contains / iterator
+
+```kotlin
+class Matrix(private val rows: Int, private val cols: Int) {
+    private val data = DoubleArray(rows * cols)
+
+    // a[1, 2] 读取
+    operator fun get(r: Int, c: Int): Double = data[r * cols + c]
+
+    // a[1, 2] = 3.0 写入，必须返回 Unit
+    operator fun set(r: Int, c: Int, v: Double) {
+        data[r * cols + c] = v
+    }
+
+    // 让 in 可用：if (5.0 in matrix)
+    operator fun contains(value: Double): Boolean = data.any { it == value }
+
+    // 让 for 循环可用
+    operator fun iterator(): Iterator<Double> = data.iterator()
+}
+
+val m = Matrix(2, 2)
+m[0, 1] = 1.5
+println(m[0, 1])
+for (v in m) println(v)
+```
+
+### 正例 3：invoke 让对象可调用，构成 DSL 基础
+
+```kotlin
+class Router {
+    private val routes = mutableMapOf<String, () -> Unit>()
+
+    // 让 router("home") { } 这种调用形式成立
+    operator fun invoke(path: String, block: () -> Unit) {
+        routes[path] = block
+    }
+
+    fun dispatch(path: String) = routes[path]?.invoke()
+}
+
+val router = Router()
+router("/home") { println("首页") }   // 直接调用实例
+router.dispatch("/home")
+```
+
+### 正例 4：自定义 componentN 支持解构
+
+```kotlin
+class Version(val raw: String) {
+    private val parts = raw.split(".")
+
+    // 手写 componentN 即可解构，不要求是 data class
+    operator fun component1(): Int = parts.getOrNull(0)?.toIntOrNull() ?: 0
+    operator fun component2(): Int = parts.getOrNull(1)?.toIntOrNull() ?: 0
+}
+
+val (major, minor) = Version("2.6.1")   // major = 2, minor = 6
+```
+
+### 正例 5：扩展函数给第三方类型补运算符
+
+```kotlin
+// java.time.Duration 无法修改，用扩展函数补上 * 与 +
+operator fun Duration.times(n: Int): Duration = multipliedBy(n.toLong())
+
+val timeout = Duration.ofSeconds(1) * 3   // 3 秒
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 函数名是 `plus` 就能用 `+` | 必须加 `operator` 修饰符，否则只是普通函数，`a + b` 仍然编译不过 |
+| `compareTo` 可以返回任意类型 | 必须返回 `Int`；返回 `Boolean` 会编译报错 |
+| `plus` 与 `plusAssign` 可以共存 | 复合赋值 `+=` 时会产生歧义错误，二者只能选一个 |
+| 扩展函数能覆盖成员的运算符 | 成员函数优先级更高，扩展只在没有成员实现时生效 |
+| `get` 可以定义成多返回值 | `get` 的参数列表任意，但必须有返回值；`set` 必须返回 `Unit`，且最后一个参数是所赋的值 |
+| `in` 的包含判断可返回 `Boolean?` | 必须返回 `Boolean`，可空会导致编译错误 |
+
+## 六、自测清单
+
+- [ ] 能默写出 `+`、`[]`、`()`、`in`、`<`、解构六种语法对应的约定方法名。
+- [ ] 能解释 `operator` 关键字的实际作用，以及为什么扩展函数重载不会覆盖成员实现。
+- [ ] 能说出 `plus` 与 `plusAssign` 的语义差异和共存时的编译错误。
+- [ ] 能判断一个领域场景是否适合重载运算符，并举出一个"不该重载"的例子。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

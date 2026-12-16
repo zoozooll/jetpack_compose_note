@@ -1,40 +1,40 @@
 ---
-title: "object 与伴生对象：单例、companion object 与对象表达式"
+title: "Objects and Companion Objects: Singletons, companion object, and Object Expressions"
 sidebar_position: 17
-sidebar_label: "object 与伴生对象"
-description: "讲清单例对象 object、伴生对象 companion object 与对象表达式三者各自的 JVM 实现、初始化时机和使用边界。"
+sidebar_label: "Objects & Companion Objects"
+description: "Explains the JVM implementation, initialization timing, and usage boundaries of singleton objects, companion objects, and object expressions."
 ---
 
-# object 与伴生对象
+# Objects and Companion Objects
 
-> 首页条目：**object 与伴生对象 —— 单例对象、companion object、对象表达式（匿名对象）**
+> Home entry: **Objects and Companion Objects — singleton objects, companion object, object expressions (anonymous objects)**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. `object X {}` 编译成一个类 + 一个 `public static final X INSTANCE` 字段 + 私有构造器，**类初始化即懒加载**：第一次访问 `X` 时才触发 `<clinit>`。
-2. `companion object` 是挂在外部类里的一个普通单例对象（JVM 字段名 `Companion`），成员默认不是静态的；加 `@JvmStatic` 才会额外生成外部类的静态桥接方法。
-3. 对象表达式 `object : Listener { ... }` 在需要「一次性实现某个接口」时使用，它捕获外部变量后会变成普通内部类，**每次创建都是新实例**，与单例的语义完全不同。
+1. `object X {}` compiles to a class + a `public static final X INSTANCE` field + a private constructor; **initialization is lazy via class initialization**: `<clinit>` runs only on the first access to `X`.
+2. A `companion object` is an ordinary singleton object attached to the outer class (JVM field name `Companion`); its members are not static by default. Adding `@JvmStatic` generates extra static bridge methods on the outer class.
+3. Object expressions `object : Listener { ... }` are used when you need a "one-off implementation of an interface"; when they capture outer variables they become ordinary inner classes, and **each creation is a new instance**, completely different from a singleton's semantics.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 三种 object 的编译差异
+### Compilation Differences of the Three Kinds of object
 
-| 写法 | JVM 产物 | 实例个数 | 能否带构造参数 |
+| Form | JVM output | Number of instances | Can have constructor parameters |
 | --- | --- | --- | --- |
-| `object Singleton` | 类 + `INSTANCE` 静态字段 | 全局唯一 | 不能 |
-| `companion object` | 外部类的静态嵌套类 + `Companion` 字段 | 每个外部类一个 | 不能 |
-| `object : Api {}` 对象表达式 | 匿名类，捕获变量时持有外部引用 | 每次表达式执行创建一个 | 不能 |
-| `class` + 私有构造 + `getInstance()` | 普通类 | 取决于实现 | 能 |
+| `object Singleton` | Class + `INSTANCE` static field | Globally unique | No |
+| `companion object` | Static nested class of the outer class + `Companion` field | One per outer class | No |
+| `object : Api {}` object expression | Anonymous class; holds outer references when capturing variables | One per evaluation of the expression | No |
+| `class` + private constructor + `getInstance()` | Ordinary class | Depends on implementation | Yes |
 
-### 初始化时机
+### Initialization Timing
 
-`object` 的单例性是靠 JVM 类初始化保证的：`<clinit>` 由 JVM 加锁执行，天然线程安全，**不需要手写双重检查锁**。代价是：
+The singleton nature of `object` is guaranteed by JVM class initialization: `<clinit>` is executed under a JVM lock and is inherently thread-safe, so **no hand-written double-checked locking is needed**. The costs:
 
-- 第一次访问任何成员（包括只是读一个 `val`）都会触发整个对象的初始化；
-- 初始化过程中抛异常，会导致该类后续访问报 `NoClassDefFoundError`，且无法重试；
-- 因此 `object` 里不要写重初始化逻辑（如阻塞的网络请求、读取磁盘配置）。
+- The first access to any member (even just reading a `val`) triggers initialization of the whole object;
+- If initialization throws, subsequent accesses to that class throw `NoClassDefFoundError` and cannot be retried;
+- Therefore, do not put heavy initialization logic in an `object` (such as blocking network requests or reading disk configuration).
 
-### companion object 的真实身份
+### The Real Identity of companion object
 
 ```kotlin
 class Repo {
@@ -45,47 +45,47 @@ class Repo {
 }
 ```
 
-`BASE_URL` 因为是 `const val`，会被**内联**成调用方的常量，连 `Companion` 都不访问；而 `create()` 的真实签名是 `Repo$Companion.create()`，Kotlin 侧写 `Repo.create()` 只是语法糖。这带来两个后果：
+Because `BASE_URL` is a `const val`, it is **inlined** as a constant at the call site without even accessing `Companion`; the real signature of `create()` is `Repo$Companion.create()`, and `Repo.create()` on the Kotlin side is just syntactic sugar. This has two consequences:
 
-| 关注点 | 不加注解 | 加 `@JvmStatic` |
+| Concern | Without annotation | With `@JvmStatic` |
 | --- | --- | --- |
-| Kotlin 调用 | `Repo.create()` 可用 | 同样可用 |
-| Java 调用 | 必须 `Repo.Companion.create()` | 可以 `Repo.create()` |
-| 反射查找 | 需找 `Companion` 嵌套类 | 外部类上有静态方法 |
-| 是否生成桥接方法 | 否 | 是，多一个静态转发 |
+| Kotlin calls | `Repo.create()` works | Also works |
+| Java calls | Must use `Repo.Companion.create()` | Can use `Repo.create()` |
+| Reflection lookup | Must find the `Companion` nested class | Static method on the outer class |
+| Generates a bridge method? | No | Yes, an extra static forwarder |
 
-### 什么时候不该用 object
+### When Not to Use object
 
-`object` 是**全局可变状态的温床**。带 `var` 字段的 `object` 等价于全局变量，在测试里无法替换、在并发下无法保证，典型反例是「object 里缓存了用户信息」。需要依赖注入或可替换性时，用普通类 + 构造注入。
+`object` is **a breeding ground for global mutable state**. An `object` with `var` fields is equivalent to a global variable: it cannot be replaced in tests and cannot be made safe under concurrency; a typical anti-pattern is "caching user info in an object". When you need dependency injection or replaceability, use an ordinary class with constructor injection.
 
-## 三、执行流程图
+## 3. Execution Flowchart
 
 ```mermaid
 flowchart TD
-    A["首次访问 object 成员"] --> B["JVM 触发类初始化"]
-    B --> C["执行 clinit：构造单例实例并赋值给 INSTANCE"]
-    C --> D{"初始化过程中抛异常了吗"}
-    D -- "否" --> E["成员可用，后续访问直接读 INSTANCE"]
-    D -- "是" --> F["抛 ExceptionInInitializerError"]
-    F --> G["该类被标记为初始化失败，再次访问抛 NoClassDefFoundError"]
-    E --> H["并发访问由 JVM 类初始化锁保证只执行一次"]
+    A["First access to an object member"] --> B["JVM triggers class initialization"]
+    B --> C["Runs clinit: constructs the singleton instance and assigns it to INSTANCE"]
+    C --> D{"Did initialization throw?"}
+    D -- "No" --> E["Members are usable; later accesses read INSTANCE directly"]
+    D -- "Yes" --> F["Throws ExceptionInInitializerError"]
+    F --> G["Class is marked as failed; further access throws NoClassDefFoundError"]
+    E --> H["Concurrent access runs only once under the JVM class initialization lock"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例：手写双重检查锁单例，容易漏 `volatile` 导致指令重排后拿到半初始化对象。
+Anti-pattern: a hand-written double-checked locking singleton easily forgets `volatile`, so instruction reordering can expose a partially initialized object.
 
 ```kotlin
-// 反例：手写懒加载单例，漏掉 volatile 就可能发布未构造完成的对象
+// Anti-pattern: hand-written lazy singleton; missing volatile may publish an unconstructed object
 class Config private constructor() {
     companion object {
-        private var instance: Config? = null  // 少了 @Volatile
+        private var instance: Config? = null  // missing @Volatile
 
         fun get(): Config {
             if (instance == null) {
                 synchronized(this) {
                     if (instance == null) {
-                        instance = Config()  // 可能先赋值再执行构造体
+                        instance = Config()  // may assign before the constructor body runs
                     }
                 }
             }
@@ -95,65 +95,65 @@ class Config private constructor() {
 }
 ```
 
-正例一：用 `object` 直接表达单例，线程安全由 JVM 类初始化机制免费提供。
+Pattern 1: use `object` to express a singleton directly; thread safety is provided for free by JVM class initialization.
 
 ```kotlin
-// 正例：JVM 保证 <clinit> 只执行一次且有锁，无需任何同步代码
+// Pattern: the JVM guarantees <clinit> runs once under a lock; no synchronization code needed
 object AppConfig {
-    // 不可变字段，初始化即完成，天然安全
+    // Immutable fields, fully initialized together, inherently safe
     val baseUrl: String = "https://api.example.com"
     val timeoutMs: Long = 10_000L
 
-    // 可以访问外部私有构造器（如果声明在同一文件内）
+    // Can access an outer private constructor (if declared in the same file)
     fun isDebug(): Boolean = baseUrl.contains("test")
 }
 
-// 使用处：像调用静态成员一样，但本质是 INSTANCE.baseUrl
+// Usage: looks like a static member call, but is actually INSTANCE.baseUrl
 fun buildClient() = HttpClient(AppConfig.baseUrl, AppConfig.timeoutMs)
 ```
 
-正例二：工厂方法放在 `companion object`，同时对 Java 暴露静态入口。
+Pattern 2: put the factory method in a `companion object` and also expose a static entry to Java.
 
 ```kotlin
 class UserRepository private constructor(
     private val api: UserApi,
 ) {
-    // const val 会被内联到调用方，不产生 Companion 访问开销
+    // const val is inlined into callers, with no Companion access overhead
     companion object Factory {
         const val PAGE_SIZE = 20
 
-        // @JvmStatic 让 Java 侧可以直接 UserRepository.create(api)
+        // @JvmStatic lets Java call UserRepository.create(api) directly
         @JvmStatic
         fun create(api: UserApi): UserRepository = UserRepository(api)
     }
 }
 
-// 对象表达式：需要一个「就地实现」的回调，每次执行都创建新实例
+// Object expression: needs an "inline implementation" callback; creates a new instance each time
 fun observe(view: View) {
     view.setOnClickListener(object : View.OnClickListener {
-        override fun onClick(v: View) = Unit  // 匿名对象，可以访问外部局部变量
+        override fun onClick(v: View) = Unit  // anonymous object; can access outer local variables
     })
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Fact |
 | --- | --- |
-| `object` 是懒加载的，用之前不会有开销 | 懒加载成立，但首次访问任何成员都会初始化**整个对象**，包括所有 `val` |
-| `companion object` 的成员就是静态成员 | 默认生成在 `Companion` 嵌套类里；不加 `@JvmStatic` 时 Java 侧必须写 `X.Companion.foo()` |
-| `object` 里的 `var` 只是普通字段 | 它是进程级全局可变状态，测试无法重置、并发无保护，能改 `val` 就改 `val` |
-| 对象表达式也是单例 | 每次执行到该表达式都创建新实例，与 `object` 声明完全不同 |
-| `companion object` 可以声明构造参数 | 不允许；需要参数就用工厂方法或 `operator fun invoke` |
-| 在 `object` 初始化里抛异常可以下次重试 | 初始化失败会被永久标记，后续访问抛 `NoClassDefFoundError`，只能重启进程 |
+| `object` is lazy, so there is no cost before use | Lazy loading is true, but the first access to any member initializes **the whole object**, including all `val`s |
+| Members of `companion object` are static members | They are generated in the `Companion` nested class by default; without `@JvmStatic`, Java must write `X.Companion.foo()` |
+| A `var` inside an `object` is just a normal field | It is process-level global mutable state: tests cannot reset it and concurrency is unprotected; use `val` whenever possible |
+| Object expressions are singletons too | Each evaluation creates a new instance, completely different from an `object` declaration |
+| `companion object` can declare constructor parameters | Not allowed; if you need parameters, use a factory method or `operator fun invoke` |
+| Throwing during `object` initialization can be retried later | Initialization failure is permanently recorded; further access throws `NoClassDefFoundError`, and only a process restart recovers |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能说出 `object` 单例的线程安全是由 JVM 的哪个机制保证的。
-- [ ] 能写出 `companion object` 中 `const val`、`@JvmStatic` 分别带来的字节码差异。
-- [ ] 能区分 `object X` 声明与 `object : X {}` 对象表达式在实例数量上的不同。
-- [ ] 能指出「`object` 里放 `var` 缓存」在测试和并发场景下的具体问题。
+- [ ] Can state which JVM mechanism guarantees thread safety of `object` singletons.
+- [ ] Can describe the bytecode differences caused by `const val` and `@JvmStatic` in a `companion object`.
+- [ ] Can distinguish instance counts between the `object X` declaration and the `object : X {}` object expression.
+- [ ] Can point out the concrete problems of "caching with `var` in an `object`" in tests and under concurrency.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

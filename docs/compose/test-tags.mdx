@@ -1,113 +1,113 @@
 ---
-title: "测试标记：Modifier.testTag 与 onNodeWithTag 定位"
+title: "Test Tags: Modifier.testTag and onNodeWithTag Lookup"
 sidebar_position: 38
-sidebar_label: "测试标记"
-description: "讲清 testTag 与语义树的关系、useUnmergedTree 的使用时机，以及测试里定位、操作、断言的完整写法。"
+sidebar_label: "Test Tags"
+description: "Explains how testTag relates to the semantics tree, when to use useUnmergedTree, and the complete pattern for locating, interacting and asserting in tests."
 ---
 
-# 测试标记
+# Test Tags
 
-> 首页条目：**测试标记 —— Modifier.testTag 与 onNodeWithTag 定位**
+> Homepage entry: **Test Tags — Modifier.testTag and onNodeWithTag lookup**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. `Modifier.testTag("login")` 只是给语义节点加了一个 `testTag` 属性，它不是 View 的 ID，**不参与读屏**；测试通过 `onNodeWithTag("login")` 在语义树里查找，所以标记必须贴在**最终被合并的那个节点**上。
-2. 默认查找用的是**合并后的语义树**：可点击行里子 `Text` 的 `testTag` 会被合并进父节点，导致 `onNodeWithTag` 匹配不到。此时要么把标记移到父节点，要么查询时加 `useUnmergedTree = true`。
-3. 标签值必须集中成常量（如 `object TestTags { const val Login = "login" }`），散落的字符串字面量会在重构时静默失效——测试不会报错，只会"找不到节点"，排查成本极高。
+1. `Modifier.testTag("login")` merely adds a `testTag` property to a semantics node; it is not a View ID and **does not participate in screen readers**. Tests look it up in the semantics tree via `onNodeWithTag("login")`, so the tag must be attached to **the node that ends up being merged**.
+2. Lookup uses the **merged semantics tree** by default: the `testTag` of a child `Text` inside a clickable row gets merged into the parent node, so `onNodeWithTag` cannot match it. In that case, either move the tag to the parent node or add `useUnmergedTree = true` to the query.
+3. Tag values must be centralized into constants (such as `object TestTags { const val Login = "login" }`); scattered string literals silently break during refactoring — tests do not report an error, they just "cannot find the node", making diagnosis very expensive.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 定位 API 一览
+### Lookup APIs at a Glance
 
-| 匹配器 | 匹配依据 | 备注 |
+| Matcher | Basis | Notes |
 | --- | --- | --- |
-| `onNodeWithTag(tag, useUnmergedTree = false)` | `testTag` | 最稳定，不受文案改动影响 |
-| `onAllNodesWithTag(tag)` | `testTag`，返回全部 | 用于列表项数量断言 |
-| `onNodeWithText(text, substring = false, ignoreCase = false)` | 可见文本 | 文案会变，只适合校验展示 |
-| `onNodeWithContentDescription(label)` | 无障碍描述 | 与 `contentDescription` 一致 |
-| `onNode(matcher, useUnmergedTree)` | 任意 `SemanticsMatcher` | 组合条件时使用 |
-| `hasTestTag(tag) and hasText("…")` | 组合匹配 | `and` / `or` 可叠加 |
+| `onNodeWithTag(tag, useUnmergedTree = false)` | `testTag` | Most stable, unaffected by copy changes |
+| `onAllNodesWithTag(tag)` | `testTag`, returns all matches | Used for asserting list item counts |
+| `onNodeWithText(text, substring = false, ignoreCase = false)` | Visible text | Copy changes; only suitable for checking display |
+| `onNodeWithContentDescription(label)` | Accessibility description | Matches `contentDescription` |
+| `onNode(matcher, useUnmergedTree)` | Any `SemanticsMatcher` | Use when combining conditions |
+| `hasTestTag(tag) and hasText("…")` | Combined matching | `and` / `or` can be stacked |
 
-### 常用操作与断言
+### Common Actions and Assertions
 
-| 操作 | 作用 |
+| Action | Purpose |
 | --- | --- |
-| `performClick()` | 点击节点，触发语义 `onClick` |
-| `performTextInput("x")` | 向输入框写入文本 |
-| `performTextReplacement("x")` | 替换全部文本 |
-| `performScrollTo()` | 滚动容器内滚到该节点 |
-| `performScrollToNode(matcher)` | 在懒加载列表里定位并滚动 |
-| `assertIsDisplayed()` | 已显示且可见 |
-| `assertIsNotDisplayed()` | 未显示 |
-| `assertExists()` / `assertDoesNotExist()` | 存在性 |
-| `assertTextEquals("…")` | 文本完全相等 |
-| `assertIsEnabled()` / `assertIsNotEnabled()` | 可用性 |
-| `assertCountEquals(n)` | 配合 `onAllNodes` 断言数量 |
+| `performClick()` | Clicks the node, triggering the `onClick` semantics action |
+| `performTextInput("x")` | Types text into the input field |
+| `performTextReplacement("x")` | Replaces all text |
+| `performScrollTo()` | Scrolls to the node inside a scroll container |
+| `performScrollToNode(matcher)` | Locates and scrolls within a lazy list |
+| `assertIsDisplayed()` | Is displayed and visible |
+| `assertIsNotDisplayed()` | Is not displayed |
+| `assertExists()` / `assertDoesNotExist()` | Existence |
+| `assertTextEquals("…")` | Text exactly equal |
+| `assertIsEnabled()` / `assertIsNotEnabled()` | Enabled state |
+| `assertCountEquals(n)` | Used with `onAllNodes` to assert a count |
 
-### 合并树与未合并树
+### Merged vs. Unmerged Tree
 
-| 查询方式 | 看到的节点 | 适用 |
+| Query method | Nodes seen | When to use |
 | --- | --- | --- |
-| `useMergedTree = true`（默认） | 只有合并后的可聚焦节点 | 模拟真实用户操作 |
-| `useUnmergedTree = true` | 每个语义节点单独可见 | 断言装饰性子节点、内部图标 |
+| `useMergedTree = true` (default) | Only merged focusable nodes | Simulating real user actions |
+| `useUnmergedTree = true` | Each semantics node visible individually | Asserting decorative child nodes and inner icons |
 
-判断标准很简单：**测"用户能做什么"用合并树，测"界面渲染了什么细节"用未合并树。**
+The rule of thumb is simple: **use the merged tree to test "what the user can do", and the unmerged tree to test "what details the UI rendered".**
 
-还有一个特殊开关：`Modifier.semantics { testTagsAsResourceId = true }`（需 `@OptIn(ExperimentalComposeUiApi::class)`），它把 `testTag` 暴露成 `resource-id`，供 UI Automator / Espresso 跨进程查找。这个开关要放在**根节点**上并向下继承，只在混合测试体系里用。
+There is also a special switch: `Modifier.semantics { testTagsAsResourceId = true }` (requires `@OptIn(ExperimentalComposeUiApi::class)`), which exposes `testTag` as a `resource-id` for cross-process lookup by UI Automator / Espresso. This switch should be placed on the **root node** and inherited downward, and is only used in hybrid test setups.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["测试调用 onNodeWithTag"] --> B{"useUnmergedTree 参数"}
-    B -- "false 默认" --> C["在合并后的语义树中查找"]
-    B -- "true" --> D["在未合并的原始语义树中查找"]
-    C --> E{"找到几个匹配节点"}
+    A["Test calls onNodeWithTag"] --> B{"useUnmergedTree parameter"}
+    B -- "false (default)" --> C["Search the merged semantics tree"]
+    B -- "true" --> D["Search the unmerged raw semantics tree"]
+    C --> E{"How many matching nodes are found"}
     D --> E
-    E -- "0 个" --> F["抛出 AssertionError 找不到节点"]
-    E -- "多于 1 个" --> G["抛出异常 匹配不唯一"]
-    E -- "恰好 1 个" --> H["返回 SemanticsNodeInteraction"]
-    F --> I{"标记是否贴在子节点上被合并了"}
-    I -- "是" --> J["改用父节点标记 或开启 useUnmergedTree"]
-    I -- "否" --> K["检查条件渲染与懒加载是否还没出现"]
-    H --> L["执行 perform 系列操作"]
-    L --> M["触发语义动作 如 onClick 或文本输入"]
-    M --> N["推进重组与主时钟"]
-    N --> O["执行 assert 系列断言"]
+    E -- "0" --> F["Throw AssertionError: node not found"]
+    E -- "more than 1" --> G["Throw exception: matches are not unique"]
+    E -- "exactly 1" --> H["Return SemanticsNodeInteraction"]
+    F --> I{"Is the tag on a child node that got merged"}
+    I -- "Yes" --> J["Move the tag to the parent node or enable useUnmergedTree"]
+    I -- "No" --> K["Check whether conditional rendering or lazy loading has not shown it yet"]
+    H --> L["Run perform* actions"]
+    L --> M["Trigger semantics actions such as onClick or text input"]
+    M --> N["Advance recomposition and the main clock"]
+    N --> O["Run assert* assertions"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例把 `testTag` 贴在被合并的子节点上，并用字面量而不是常量。
+The anti-pattern attaches `testTag` to a child node that gets merged and uses literals instead of constants.
 
 ```kotlin
-// 反例：标记在可点击行的子节点上，默认合并树里查不到
+// Anti-pattern: the tag is on a child of a clickable row, so the default merged tree cannot find it
 @Composable
 fun BadLoginScreen(onLogin: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onLogin() }        // clickable 会合并子节点语义
+            .clickable { onLogin() }        // clickable merges child semantics
             .padding(16.dp)
     ) {
-        Text("登录", modifier = Modifier.testTag("login"))  // 被合并进 Row
+        Text("Log in", modifier = Modifier.testTag("login"))  // merged into the Row
     }
 }
 ```
 
 ```kotlin
-// 反例测试：断言失败，报 "Failed to find node with tag login"
+// Anti-pattern test: assertion fails with "Failed to find node with tag login"
 @Test
 fun badLoginTest() {
     composeTestRule.setContent { BadLoginScreen(onLogin = {}) }
-    composeTestRule.onNodeWithTag("login").performClick()   // 匹配 0 个节点
+    composeTestRule.onNodeWithTag("login").performClick()   // matches 0 nodes
 }
 ```
 
-正例一把标签集中管理，标记贴在交互节点上，测试按合并树操作。
+Good example 1 manages tags centrally, attaches tags to interactive nodes, and operates on the merged tree in tests.
 
 ```kotlin
-// 正例一：标签集中定义，测试与实现共享同一常量
+// Good example 1: tags defined centrally; tests and implementation share the same constants
 object TestTags {
     const val LoginButton = "login_button"
     const val AccountField = "account_field"
@@ -132,16 +132,16 @@ fun LoginScreen(onLogin: () -> Unit) {
             onClick = onLogin,
             modifier = Modifier
                 .fillMaxWidth()
-                .testTag(TestTags.LoginButton)   // 贴在真正响应用户操作的节点
+                .testTag(TestTags.LoginButton)   // attached to the node that actually responds to user actions
         ) {
-            Text("登录")
+            Text("Log in")
         }
     }
 }
 ```
 
 ```kotlin
-// 正例一测试：合并树即可完成定位与操作
+// Good example 1 test: the merged tree is enough to locate and interact
 @Test
 fun loginFlow() {
     composeTestRule.setContent { LoginScreen(onLogin = { clicked = true }) }
@@ -153,15 +153,15 @@ fun loginFlow() {
 }
 ```
 
-正例二演示未合并树的用法、懒加载列表的定位，以及等待异步内容。
+Good example 2 demonstrates using the unmerged tree, locating items in a lazy list, and waiting for asynchronous content.
 
 ```kotlin
-// 正例二之一：断言子节点的装饰细节，必须用未合并树
+// Good example 2a: asserting decorative details of child nodes requires the unmerged tree
 @Test
 fun messageItemShowsUnreadBadge() {
     composeTestRule.setContent { MessageRow(message = fakeMessage, unread = true) }
 
-    // 父节点已合并语义，子图标只能在未合并树里找到
+    // The parent has merged semantics, so the child icon can only be found in the unmerged tree
     composeTestRule
         .onNodeWithTag(TestTags.messageItem("42"), useUnmergedTree = true)
         .assertExists()
@@ -172,7 +172,7 @@ fun messageItemShowsUnreadBadge() {
     composeTestRule.onNodeWithTag(TestTags.messageItem("42")).performClick()
 }
 
-// 正例二之二：等待异步数据到位后再断言数量
+// Good example 2b: wait for asynchronous data before asserting the count
 @Test
 fun listLoadsFromNetwork() {
     composeTestRule.setContent { MessageListScreen(viewModel) }
@@ -188,24 +188,24 @@ fun listLoadsFromNetwork() {
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Fact |
 | --- | --- |
-| `testTag` 相当于 View 的 ID | 它只是语义属性，不参与读屏，也不会出现在无障碍信息里 |
-| 标记贴在哪个节点都能查到 | 父节点开启语义合并后，子节点标记会被吸收，默认查询不到 |
-| `useUnmergedTree = true` 更适合所有场景 | 它绕过真实交互路径，会让"用户点不到"的问题在测试里测不出来 |
-| 测试里直接写字面量更快 | 重构后字符串不一致，测试只会报"找不到节点"，不会报"标记改名了" |
-| `performClick` 能点击任意节点 | 节点必须带 `onClick` 语义动作，纯装饰节点会报无可用动作 |
-| 断言失败时加 `waitForIdle` 就能解决 | 异步数据要靠 `waitUntil` 轮询条件，`waitForIdle` 只等组合与动画空闲 |
+| `testTag` is equivalent to a View ID | It is only a semantics property; it does not participate in screen readers and does not appear in accessibility info |
+| A tag can be found no matter which node it is attached to | Once a parent enables semantics merging, child tags are absorbed and cannot be found by default queries |
+| `useUnmergedTree = true` is better for every scenario | It bypasses the real interaction path, so "the user cannot tap it" problems go undetected in tests |
+| Writing literals directly in tests is faster | After refactoring, strings mismatch and tests only report "node not found", never "tag renamed" |
+| `performClick` can click any node | The node must have an `onClick` semantics action; decorative-only nodes report no available action |
+| Adding `waitForIdle` when an assertion fails fixes it | Asynchronous data requires polling a condition with `waitUntil`; `waitForIdle` only waits for composition and animations to be idle |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能解释 `testTag` 与语义树的关系，以及为什么它不影响读屏。
-- [ ] 能判断某个标签该贴在父节点还是子节点，并知道何时需要 `useUnmergedTree = true`。
-- [ ] 会把测试标签集中成常量对象，并写出按标签定位、操作、断言的完整测试。
-- [ ] 会用 `performScrollToNode` 在懒加载列表里定位，用 `waitUntil` 等待异步内容。
+- [ ] Can explain how `testTag` relates to the semantics tree and why it does not affect screen readers.
+- [ ] Can decide whether a tag belongs on the parent or child node, and knows when `useUnmergedTree = true` is needed.
+- [ ] Can centralize test tags into a constants object and write a complete test that locates, interacts and asserts by tag.
+- [ ] Can use `performScrollToNode` to locate items in lazy lists and `waitUntil` to wait for asynchronous content.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

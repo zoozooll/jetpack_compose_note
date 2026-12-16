@@ -1,40 +1,40 @@
 ---
-title: "val / var 与不可变性"
+title: "val / var and Immutability"
 sidebar_position: 1
-sidebar_label: "val / var 与不可变性"
-description: "val 只保证引用不可重新赋值，不保证对象不可变；配合只读类型才真正不可变。"
+sidebar_label: "val / var & Immutability"
+description: "val only guarantees that the reference cannot be reassigned, not that the object is immutable; true immutability requires a read-only type as well."
 ---
 
-# val / var 与不可变性
+# val / var and Immutability
 
-`val` 和 `var` 管的是**引用能不能重新赋值**，跟对象本身能不能改是两件事。
+`val` and `var` govern **whether the reference can be reassigned**, which is a different matter from whether the object itself can be modified.
 
 ```kotlin
-val list = mutableListOf(1)   // 不能 list = otherList
-list.add(2)                   // 但是能改内容，完全合法
+val list = mutableListOf(1)   // Cannot do list = otherList
+list.add(2)                   // But the content can be modified; perfectly legal
 ```
 
-想真正不可变，要同时满足两条：**属性用 `val`**，**类型用只读的**（`List` / `Map` 而不是 `MutableList` / `MutableMap`，`data class` 字段全 `val`）。注意 `List` 和 `MutableList` 在 JVM 上是同一个接口，只是编译期的可见性收窄，要快照得显式 `toList()`。
+For true immutability, two conditions must hold at once: **the property is `val`**, and **the type is read-only** (`List` / `Map` rather than `MutableList` / `MutableMap`, and all fields of a `data class` are `val`). Note that `List` and `MutableList` are the same interface on the JVM; it is only a compile-time narrowing of visibility. To take a snapshot you must explicitly call `toList()`.
 
-**字节码差异**：`val` 属性是 `private final` 字段，只生成 `getX()`；`var` 是普通字段，多一个 `setX()`。`val` 还有个额外好处是 `const val` 能内联到调用点。
+**Bytecode difference**: a `val` property is a `private final` field with only `getX()` generated; a `var` is an ordinary field with an extra `setX()`. An additional benefit of `val` is that `const val` can be inlined at call sites.
 
-**智能转换**：`val` 属性（无自定义 getter、同模块）可以被安全类型收窄，比如 `if (x is String)` 之后直接用；`var` 一律不行，因为中间可能被别的线程改掉。这也是 Kotlin 不支持 `var` 智能转换的核心原因。
+**Smart casts**: a `val` property (no custom getter, same module) can be safely narrowed by type, e.g. used directly after `if (x is String)`; a `var` never can, because another thread might change it in between. This is the core reason Kotlin does not support smart casts on `var`.
 
-**并发可见性**：`final` 字段在构造函数结束前写入，只要 `this` 没在构造期间泄漏，其它线程读到对象引用时就一定能看到值——这是 Java 内存模型给的保证，也是 Android 依赖都用 `val` 构造注入的底层原因。`var` 没有这个保证，多线程下得靠 `@Volatile` 或加锁。
+**Concurrency visibility**: a `final` field is written before the constructor finishes; as long as `this` does not escape during construction, other threads are guaranteed to see the value once they read the object reference — this is a guarantee from the Java Memory Model and the underlying reason Android dependencies are all constructor-injected with `val`. `var` has no such guarantee; under multithreading you need `@Volatile` or locking.
 
-**落地规则：默认 `val`，`var` 要有理由。** 只有这几种情况用 `var`：循环控制变量、真正原地复用的缓冲、`lateinit` 注入字段。状态更新优先返回新对象（`copy()` / `map()` / `fold()`），让每次变化都是一次显式赋值，好追踪、好回滚。
+**Practical rule: default to `val`; `var` needs a reason.** Use `var` only in these cases: loop control variables, buffers genuinely reused in place, and `lateinit` injected fields. For state updates, prefer returning a new object (`copy()` / `map()` / `fold()`), so every change is an explicit assignment that is easy to trace and roll back.
 
 ```kotlin
 data class CartState(val items: List<CartItem> = emptyList())
 
 class CartStore {
-    private var state = CartState()          // 唯一可变处，收敛到私有
-    val current: CartState get() = state      // 对外只读
+    private var state = CartState()          // The only mutable spot, confined to private
+    val current: CartState get() = state      // Read-only to the outside
 
     fun add(item: CartItem) {
-        state = state.copy(items = state.items + item)  // 新对象，旧状态不动
+        state = state.copy(items = state.items + item)  // New object; old state untouched
     }
 }
 ```
 
-一句话：**`val` 管赋值，`val` + 只读类型才管内容；`var` 是例外，不是默认。**
+In one sentence: **`val` governs assignment; `val` plus a read-only type governs content; `var` is the exception, not the default.**

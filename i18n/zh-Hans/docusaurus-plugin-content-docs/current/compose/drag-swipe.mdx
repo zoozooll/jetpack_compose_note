@@ -1,0 +1,219 @@
+---
+title: "拖拽与滑动：draggable、anchoredDraggable 与 detectDragGestures"
+sidebar_position: 34
+sidebar_label: "拖拽与滑动"
+description: "讲清一维拖拽、锚点吸附与原始拖拽检测的分层，以及如何用 offset lambda 避免拖拽时的整帧重组。"
+---
+
+# 拖拽与滑动
+
+> 首页条目：**拖拽与滑动 —— draggable、swipeable、anchoredDraggable、detectDragGestures**
+
+## 一、核心结论
+
+1. 拖拽分三层：`Modifier.draggable` 处理"手指移动 → 偏移量"并自动吃掉触摸斜率（touch slop）；`Modifier.anchoredDraggable` 在它之上增加**多锚点吸附与甩动速度**；`pointerInput { detectDragGestures { } }` 是裸的指针层，不处理斜率也不接管手势竞争。
+2. 老的 `Modifier.swipeable` 已被废弃，替代品是 `AnchoredDraggableState` + `Modifier.anchoredDraggable`（`@OptIn(ExperimentalFoundationApi::class)`）；它把"锚点、位置判定阈值、速度阈值、吸附动画"都收进状态对象，比旧 API 更可控。
+3. 拖拽过程中偏移量变化极快，**必须用 `Modifier.offset { IntOffset(...) }`（lambda 版）而不是 `Modifier.offset(x.dp)`**，否则每帧都会重组；需要回弹时用 `Animatable` 或 `decayAnimation`，别用 `LaunchedEffect` 手写循环。
+
+## 二、原理拆解
+
+### 四层 API 的能力边界
+
+| API | 维度 | 处理 touch slop | 锚点吸附 | 甩动速度 | 手势竞争 | 适用 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Modifier.draggable` | 一维（指定 `orientation`） | 是 | 否 | 仅回调给 `onDragStopped` | 参与 | 音量条、拖拽手柄 |
+| `Modifier.anchoredDraggable` | 一维，多锚点 | 是 | 是 | 是 | 参与 | 侧滑删除、抽屉、BottomSheet |
+| `Modifier.swipeable` | 一维，多锚点 | 是 | 是 | 是 | 参与 | 已废弃，迁移到上者 |
+| `detectDragGestures` | 二维 | 否（需自己算） | 否 | 否 | 自行消费 | 画布拖拽、图片框选 |
+| `detectDragGesturesAfterLongPress` | 二维 | 长按后才开始 | 否 | 否 | 自行消费 | 列表拖动排序、白板 |
+
+`draggable` 的关键参数是 `state: DraggableState`，由 `rememberDraggableState { delta -> ... }` 创建。`delta` 是**本帧相对上一帧的增量**（单位像素），不是绝对位置，所以你要自己累加：
+
+```kotlin
+fun Modifier.draggable(
+    state: DraggableState,
+    orientation: Orientation,
+    enabled: Boolean = true,
+    interactionSource: MutableInteractionSource? = null,
+    startDragImmediately: Boolean = false,
+    onDragStarted: suspend CoroutineScope.(startedPosition: Offset) -> Unit = {},
+    onDragStopped: suspend CoroutineScope.(velocity: Float) -> Unit = {},
+    reverseDirection: Boolean = false
+): Modifier
+```
+
+### detectDragGestures 家族
+
+| 函数 | 起始条件 | 回调 |
+| --- | --- | --- |
+| `detectDragGestures` | 越过 touch slop 即开始 | `onDragStart(Offset)`、`onDrag(PointerInputChange, Offset)`、`onDragEnd()`、`onDragCancel()` |
+| `detectHorizontalDragGestures` | 水平方向越过 slop | 同上，`dragAmount.x` 才有意义 |
+| `detectVerticalDragGestures` | 垂直方向越过 slop | 同上，`dragAmount.y` 才有意义 |
+| `detectDragGesturesAfterLongPress` | 长按超时后才进入拖拽 | 同上，多一个 `onDragStart` 先行 |
+
+与 `draggable` 的差别很实际：`detectDragGestures` 里**不会自动 `consume()`**，如果父容器是可滚动的，父子会同时移动；需要在 `onDrag` 里手动 `change.consume()`。
+
+### 锚点吸附的三个阈值
+
+| 概念 | 参数 | 含义 |
+| --- | --- | --- |
+| 锚点 | `initialValue` + 你的锚点枚举 | 可停留的若干位置，如 `Closed` / `Open` |
+| 位置阈值 | `positionalThreshold: (totalDistance: Float) -> Float` | 拖过多少距离就切到下一锚点，常写 `{ it * 0.5f }` |
+| 速度阈值 | `velocityThreshold: () -> Float` | 甩动速度超过它就直接切锚点，与距离无关 |
+| 吸附动画 | `snapAnimationSpec` / `decayAnimationSpec` | 松手后如何归位 |
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["手指按下"] --> B["等待越过 touch slop 阈值"]
+    B --> C{"越过阈值了吗"}
+    C -- "否" --> D["继续等待 未开始拖拽"]
+    C -- "是" --> E["触发 onDragStarted 并接管手势"]
+    E --> F["每帧回调 delta 或 dragAmount"]
+    F --> G["累加到偏移量 写入可观察状态"]
+    G --> H{"读取偏移量的位置在组合还是布局"}
+    H -- "组合阶段 dp 版本" --> I["每帧重组 掉帧"]
+    H -- "布局阶段 lambda 版本" --> J["只重跑 layout 流畅"]
+    I --> K["手指抬起"]
+    J --> K
+    K --> L{"当前 API 有锚点吗"}
+    L -- "无" --> M["回调 onDragStopped 携带速度 由调用方决定归位"]
+    L -- "有" --> N["按位置阈值与速度阈值选最近锚点"]
+    N --> O["用 snapAnimationSpec 吸附到位"]
+    M --> P["调用方用 Animatable 回弹或保留位置"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例把拖动量存成 `Float` 状态后用 dp 版 `offset` 读取，拖一下就是满帧重组；并且用裸 `detectDragGestures` 却没消费事件。
+
+```kotlin
+// 反例：动画值在组合阶段读取，且没有消费指针事件
+@Composable
+fun BadDragHandle() {
+    var dragX by remember { mutableStateOf(0f) }
+    Box(
+        modifier = Modifier
+            .size(48.dp)
+            .offset(x = dragX.dp)          // 组合阶段读取 → 每帧重组
+            .pointerInput(Unit) {
+                detectDragGestures { change, dragAmount ->
+                    dragX += dragAmount.x  // 未 consume，父容器会同时滚动
+                }
+            }
+    )
+}
+```
+
+正例一用 `draggable` + lambda 版 `offset` + `Animatable` 回弹。
+
+```kotlin
+// 正例一：draggable 处理斜率与竞争，offset lambda 只在布局阶段读取
+@Composable
+fun DragHandle() {
+    val offsetX = remember { Animatable(0f) }
+    val maxDrag = 200f
+
+    // onDelta 本身是 suspend，直接 snapTo 写入，无需额外起协程
+    val dragState = rememberDraggableState { delta ->
+        offsetX.snapTo((offsetX.value + delta).coerceIn(0f, maxDrag))
+    }
+
+    Box(
+        modifier = Modifier
+            .size(48.dp)
+            .offset { IntOffset(offsetX.value.roundToInt(), 0) }  // 布局阶段读取
+            .draggable(
+                state = dragState,
+                orientation = Orientation.Horizontal,
+                onDragStopped = { velocity ->
+                    // 松手后按速度决定去留，spring 让回弹自然
+                    val target = if (velocity > 800f || offsetX.value > maxDrag / 2) maxDrag else 0f
+                    offsetX.animateTo(target, spring(stiffness = Spring.StiffnessMediumLow))
+                }
+            )
+    ) {
+        Icon(Icons.Filled.DragHandle, contentDescription = "拖动")
+    }
+}
+```
+
+正例二用 `AnchoredDraggableState` 实现侧滑删除，锚点、阈值与吸附动画都在状态里。
+
+```kotlin
+// 正例二：多锚点侧滑，阈值与吸附都由状态对象管理
+private enum class DragAnchor { Closed, Open }
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun SwipeToRevealRow(onDelete: () -> Unit) {
+    val density = LocalDensity.current
+
+    val state = remember {
+        AnchoredDraggableState(
+            initialValue = DragAnchor.Closed,
+            positionalThreshold = { distance -> distance * 0.4f },  // 拖过 40% 就切换
+            velocityThreshold = { with(density) { 120.dp.toPx() } },
+            snapAnimationSpec = tween(durationMillis = 200),
+            decayAnimationSpec = exponentialDecay()
+        )
+    }
+
+    Box(modifier = Modifier.fillMaxWidth()) {
+        // 背景操作区宽度必须与锚点偏移一致
+        Box(
+            Modifier.matchParentSize().background(MaterialTheme.colorScheme.errorContainer),
+            contentAlignment = Alignment.CenterEnd
+        ) { TextButton(onClick = onDelete) { Text("删除") } }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surface)
+                // requireOffset 是像素值，用 lambda 版避免每帧重组
+                .offset { IntOffset(state.requireOffset().roundToInt(), 0) }
+                .anchoredDraggable(state, orientation = Orientation.Horizontal)
+                .padding(16.dp)
+        ) { Text("左滑查看操作") }
+    }
+}
+
+// 原生指针层：二维拖拽必须手动 consume，否则会与父滚动打架
+@Composable
+fun DragOnCanvas() {
+    var pos by remember { mutableStateOf(Offset.Zero) }
+    Canvas(
+        Modifier.fillMaxWidth().height(200.dp).pointerInput(Unit) {
+            detectDragGestures { change, delta ->
+                change.consume()
+                pos += delta
+            }
+        }
+    ) {
+        drawCircle(Color.Blue, radius = 20.dp.toPx(), center = pos)
+    }
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| `draggable` 的 `delta` 是绝对位置 | 它是相对上一帧的增量，必须自己累加，直接赋值会原地不动 |
+| `detectDragGestures` 与 `draggable` 行为一致 | 前者不做 touch slop 判定、不自动消费事件、不参与手势竞争 |
+| `swipeable` 还能继续用 | 它已废弃，多锚点场景应迁移到 `AnchoredDraggableState` + `anchoredDraggable` |
+| 用 dp 版 `offset` 写拖拽只是慢一点 | 每帧重组整段 UI，长列表里会直接掉到个位数帧率 |
+| 松手后靠 `LaunchedEffect` 循环回弹 | 用 `Animatable.animateTo` 或 `decayAnimation`，它们能承接新的拖拽输入 |
+| 锚点偏移量可以随便设 | 锚点实际像素位置由 `AnchoredDraggableState` 的锚点提供者决定，背景宽度与之不匹配会出现"露出半截" |
+
+## 六、自测清单
+
+- [ ] 能说清 `draggable`、`anchoredDraggable`、`detectDragGestures` 三层的职责划分。
+- [ ] 能在拖拽场景写出 `offset { IntOffset(...) }` 而不是 dp 版 `offset`。
+- [ ] 能配置 `positionalThreshold` 与 `velocityThreshold`，并解释二者如何共同决定吸附结果。
+- [ ] 知道 `detectDragGestures` 里为什么必须手动 `change.consume()`。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

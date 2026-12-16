@@ -1,0 +1,169 @@
+---
+title: "JVM 互操作注解：@JvmStatic、@JvmField、@JvmOverloads、@JvmName"
+sidebar_position: 13
+sidebar_label: "JVM 互操作注解"
+description: "逐个说明四个互操作注解改写了什么字节码、Java 端看到什么、有哪些硬性限制，以及默认参数、companion object 在 Java 调用下的真实形态。"
+---
+
+# JVM 互操作注解
+
+> 首页条目：**JVM 互操作注解 —— `@JvmStatic`、`@JvmField`、`@JvmOverloads`、`@JvmName`**
+
+## 一、核心结论
+
+1. 这四个注解**不改变 Kotlin 侧的使用方式**，只改变生成的字节码形态，目的是让 Java 调用方少写样板：`@JvmStatic` 补静态方法、`@JvmField` 去访问器、`@JvmOverloads` 生成重载、`@JvmName` 改名字。
+2. `@JvmStatic` 只能用在 `object` 与 `companion object` 的成员上，它会在**外层类**额外生成一个静态桥接方法；原方法仍然存在，两边都不缺。`@JvmField` 直接把属性摊成 public 字段，代价是失去 getter 里做校验/转换的能力。
+3. 默认参数在 Java 端不可见，必须靠 `@JvmOverloads`（从右往左逐个丢弃默认参数生成重载）；泛型擦除导致的 JVM 签名冲突只能用 `@JvmName` 解决，因为它改的是方法描述符里的名字。
+
+## 二、原理拆解
+
+### 2.1 四个注解的效果对照
+
+| 注解 | 可标注目标 | 字节码效果 | Java 调用形态 | 硬性限制 |
+| --- | --- | --- | --- | --- |
+| `@JvmStatic` | `object` / `companion object` 的函数与属性 | 在外层类额外生成静态桥接 | `Foo.bar()` | 不能用于 `open` 成员；普通类的成员上加无效 |
+| `@JvmField` | 有 backing field 的属性 | 去掉 getter/setter，暴露 public 字段 | `Foo.INSTANCE.field`、companion 上则是静态字段 | 不能 `private`、`open`、`override`、`const`，不能有自定义访问器，不能是委托属性 |
+| `@JvmOverloads` | 函数与构造函数 | 从右往左丢弃默认参数，生成 N 个重载 | `new Foo(a)`、`foo(a)` | 接口抽象方法上无效；函数每多一个默认参数就多一个方法 |
+| `@JvmName` | 函数、属性访问器、文件 | 改写 JVM 名称 | `Utils.myName(...)` | Kotlin 调用点仍用 Kotlin 名；改名破坏二进制兼容 |
+| `@file:JvmName` | 文件 | 改文件门面类名 | `Utils.xxx()` 代替 `FooKt.xxx()` | 同一包内不能有两个文件用同一个门面名 |
+
+### 2.2 companion object 在 Java 下的默认形态
+
+```kotlin
+class Config {
+    companion object {
+        fun load() {}
+        val debug = true
+    }
+}
+```
+
+Java 端默认拿到的是 `Config.Companion.load()` 与 `Config.Companion.getDebug()`，还要先写 `Config.Companion`。加上 `@JvmStatic` 之后，`Config` 上多出静态的 `load()` 与 `getDebug()`；加 `@JvmField` 则 `debug` 变成 `Config` 上的静态字段。**注意 `@JvmStatic` 与 `@JvmField` 不要同时用在一个属性上**：前者要求有访问器语义，后者要求去掉访问器。
+
+### 2.3 默认参数与重载的组合规则
+
+| 声明 | 生成的方法数 | Java 端可用 |
+| --- | --- | --- |
+| `fun f(a: Int, b: Int = 1)` | 2 个：`f(int, int)` 与 `f$default` | 只有 `f(a, b)` |
+| `@JvmOverloads fun f(a: Int, b: Int = 1)` | 3 个：`f(int)`、`f(int, int)`、`f$default` | `f(a)` 与 `f(a, b)` |
+| `@JvmOverloads fun f(a: Int = 0, b: Int = 1)` | 4 个：`f()`、`f(int)`、`f(int, int)`、`f$default` | 全部可用 |
+
+`@JvmOverloads` 的展开方向固定是**从右往左**，所以想让某个参数「不可省略」，把它放在最左边。
+
+### 2.4 泛型擦除导致的签名冲突
+
+`fun put(items: List<String>)` 与 `fun put(items: List<Int>)` 在 JVM 上签名都是 `put(List)`，属于重复定义（Platform declaration clash）。Kotlin 侧的常见解法是加 `@JvmName` 给其中一个换个名字，或者干脆改函数名。`@JvmName` 也常用于重命名属性访问器：`@get:JvmName("isEnabled")`。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["写了一个 Kotlin 声明"] --> B{"需要被 Java 调用吗"}
+    B -- "不需要" --> C["不加注解 保持 Kotlin 形态"]
+    B -- "需要" --> D{"声明在 object 或 companion 里吗"}
+    D -- "是" --> E["加 JvmStatic 或 JvmField"]
+    D -- "否" --> F{"参数带默认值吗"}
+    F -- "是" --> G["加 JvmOverloads 生成重载"]
+    F -- "否" --> H{"出现 JVM 签名冲突吗"}
+    G --> H
+    H -- "是" --> I["加 JvmName 改写 JVM 名"]
+    H -- "否" --> J["直接使用"]
+    E --> J
+    I --> J
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例：所有工具方法都塞在 `companion object` 里、默认参数直接在 Java 端调用、两个泛型重载撞签名。
+
+```kotlin
+class Prefs {
+    companion object {
+        // 反例 1：Java 端必须写 Prefs.Companion.getDebug()，多一层 Companion
+        val debug = true
+
+        // 反例 2：默认参数对 Java 不可见，Java 只能传全部参数
+        fun read(key: String, default: String = "", force: Boolean = false): String = ""
+    }
+
+    // 反例 3：擦除后签名都是 put(List)，平台声明冲突
+    fun put(items: List<String>) {}
+    fun put(items: List<Int>) {}
+}
+```
+
+正例一：`@JvmStatic` 让 Java 直接调静态方法，`@JvmField` 暴露常量字段。
+
+```kotlin
+class Prefs {
+    companion object {
+        // 生成 Prefs.debug 静态字段，Java 端写 Prefs.debug
+        @JvmField
+        val debug = true
+
+        // 在外层类生成静态桥接方法，Java 端写 Prefs.read(...)
+        @JvmStatic
+        @JvmOverloads
+        fun read(key: String, default: String = "", force: Boolean = false): String {
+            return if (force) key else default
+        }
+    }
+}
+
+// Java 侧可用三种形态：read("k")、read("k", "v")、read("k", "v", true)
+```
+
+正例二：用 `@JvmName` 解决擦除冲突，并给属性访问器改名。
+
+```kotlin
+// 两个方法的 Kotlin 名都叫 put，但 JVM 名不同，冲突消失
+@JvmName("putStrings")
+fun put(items: List<String>) {}
+
+@JvmName("putInts")
+fun put(items: List<Int>) {}
+
+class Toggle {
+    private var enabled = false
+
+    // Java 端会看到 isEnabled() 而不是 getEnabled()，符合 JavaBean 习惯
+    @get:JvmName("isEnabled")
+    val isEnabled: Boolean get() = enabled
+}
+```
+
+正例三：文件级门面改名，让 Java 调用更自然。
+
+```kotlin
+// 文件名 Foo.kt 默认生成 FooKt，这里显式改成 StringUtils
+@file:JvmName("StringUtils")
+
+package com.example.text
+
+fun String.half(): String = take(length / 2)
+
+// Java 端调用：StringUtils.half("abcdef")
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 默认参数在 Java 端也能省略 | Java 看不到默认值，必须 `@JvmOverloads` 或传满参数 |
+| `@JvmStatic` 与 `@JvmField` 可以叠加在一个属性上 | 一个是生成静态访问器，一个是去掉访问器，语义冲突，不能一起用 |
+| `@JvmField` 可以用在任何属性上 | `private`、`open`、`override`、`const`、自定义访问器、委托属性都不允许 |
+| `@JvmOverloads` 能用在接口方法上 | 接口抽象方法没有函数体，注解无效，只能在实现类或构造函数上用 |
+| `@JvmName` 会让 Kotlin 调用也改名 | Kotlin 侧仍用原声明名，只有 Java/字节码层看到新名字 |
+| 门面类名可以随意重复 | 同一包内两个文件用同一个 `@file:JvmName` 会冲突，编译失败 |
+
+## 六、自测清单
+
+- [ ] 能画出 `companion object` 里的函数加注解前后，Java 端调用形态的变化。
+- [ ] 能说出 `@JvmField` 的五条限制，并解释它为什么牺牲了封装性。
+- [ ] 知道 `@JvmOverloads` 生成重载的方向，以及它对方法数的影响。
+- [ ] 能写出一个泛型擦除导致签名冲突的例子，并用 `@JvmName` 修复。
+
+## 延伸阅读
+
+- 返回分区索引 [Kotlin 语言基础](/docs/kotlin)
+- 返回首页总览 [知识清单](/)

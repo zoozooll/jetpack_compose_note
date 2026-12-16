@@ -1,0 +1,166 @@
+---
+title: "rememberUpdatedState：让长生命周期 effect 读到最新回调"
+sidebar_position: 11
+sidebar_label: "rememberUpdatedState"
+description: "长生命周期的 effect 会捕获启动那一刻的闭包；rememberUpdatedState 提供一个不重启 effect 也能读到最新值的容器。"
+---
+
+# rememberUpdatedState
+
+> 首页条目：**rememberUpdatedState —— 在长生命周期 effect 中访问最新 lambda 而不重启**
+
+## 一、核心结论
+
+1. `rememberUpdatedState(newValue)` 返回一个 `State<T>`，它的 `value` 在**每次组合时被更新为新值**，但容器实例本身不变。effect 只要持有这个容器，就能随时读到最新值。
+2. 它解决的是一个具体矛盾：`LaunchedEffect(Unit)` 只想启动一次，但协程体里又需要调用外部传入的 lambda。直接把 lambda 写进 `LaunchedEffect` 的 key 会导致每次重组都重启；不写 key 则协程永远握着旧闭包。`rememberUpdatedState` 是第三条路。
+3. 判断标准很简单：**effect 的存活时间比回调长，就用它**。典型场景是轮播定时器、倒计时、`DisposableEffect` 里注册的监听器，以及 `snapshotFlow` 的收集块。
+
+## 二、原理拆解
+
+### 2.1 实现只有一行
+
+```text
+@Composable
+fun <T> rememberUpdatedState(newValue: T): State<T> =
+    remember { mutableStateOf(newValue) }.apply { value = newValue }
+```
+
+`remember` 保证容器跨重组复用，`.apply` 在每次组合时把 `value` 覆盖成新值。于是"容器稳定 + 内容最新"两个条件同时成立。这也解释了它为什么必须接收一个有默认值概念的普通值，而不是返回可变状态让你去改。
+
+### 2.2 三种写法的取舍
+
+| 写法 | effect 是否重启 | 能否读到最新值 | 适用场景 |
+| --- | --- | --- | --- |
+| 直接把 lambda 写进 key | 每次重组都重启 | 能 | 回调变化本身就应重启动（少见） |
+| 只在 effect 里捕获一次 | 不重启 | 不能，永远是旧闭包 | 仅当确认回调永不变 |
+| `rememberUpdatedState` | 不重启 | 能 | 定时器、监听器、长驻协程 |
+
+### 2.3 与 `derivedStateOf` 的区别
+
+两者都返回 `State`，但职责相反：`rememberUpdatedState` 是**被动接收外部新值**，自己不做任何计算；`derivedStateOf` 是**主动从其他状态推导**，并负责比较结果以抑制通知。前者关心"闭包新不新"，后者关心"派生值变没变"。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["父级传入新的 onTimeout 回调"] --> B["Composable 重组，调用 rememberUpdatedState"]
+    B --> C["容器实例不变，value 被覆盖为最新回调"]
+    C --> D["LaunchedEffect 仍然持有旧协程"]
+    D --> E{"定时器到点"}
+    E --> F["读取 container.value，拿到最新回调"]
+    F --> G["执行最新逻辑，协程从未重启"]
+    H["若改用 lambda 作为 key"] --> I["每次重组都取消旧协程并重启"]
+    I --> J["定时器被反复重置，永远等不到触发"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例演示两个方向的错误：捕获旧闭包，以及把 lambda 当 key 导致反复重启。
+
+```kotlin
+// 反例 1：捕获了启动那一刻的 onTimeout，后续传入的新回调全部失效
+@Composable
+fun BadCountdown(onTimeout: () -> Unit) {
+    LaunchedEffect(Unit) {              // 只启动一次
+        delay(3_000)
+        onTimeout()                     // 永远是第一次组合时的那个 lambda
+    }
+}
+
+// 反例 2：把 lambda 放进 key，每次父级重组都重启倒计时
+@Composable
+fun BadCountdown2(onTimeout: () -> Unit) {
+    LaunchedEffect(onTimeout) {         // 父级每次重组生成新 lambda → 重启
+        delay(3_000)
+        onTimeout()                     // 3 秒永远走不完
+    }
+}
+
+// 反例 3：DisposableEffect 里的监听器只捕获了旧回调
+@Composable
+fun BadListener(onShake: () -> Unit) {
+    DisposableEffect(Unit) {
+        val listener = object : ShakeListener {
+            override fun onShake() = onShake()   // 旧闭包
+        }
+        register(listener)
+        onDispose { unregister(listener) }
+    }
+}
+```
+
+正例一：倒计时只在进入时启动一次，但每次触发都调用最新的回调。
+
+```kotlin
+// 正例 1：容器稳定、内容最新，effect 只启动一次
+@Composable
+fun Countdown(onTimeout: () -> Unit, onTick: (Int) -> Unit) {
+    // 容器跨重组复用，value 每帧被覆盖为最新的 lambda
+    val currentOnTimeout by rememberUpdatedState(onTimeout)
+    val currentOnTick by rememberUpdatedState(onTick)
+
+    LaunchedEffect(Unit) {
+        var remaining = 3
+        while (remaining > 0) {
+            currentOnTick(remaining)     // 读到最新回调
+            delay(1_000)
+            remaining--
+        }
+        currentOnTimeout()               // 读到的也是最新回调
+    }
+}
+```
+
+正例二演示长生命周期回调的两种典型载体：`DisposableEffect` 注册的监听器与 `snapshotFlow` 的收集链。
+
+```kotlin
+// 正例 2：注册只做一次，回调永远是最新的
+@Composable
+fun ShakeSensor(enabled: Boolean, onShake: () -> Unit) {
+    val currentOnShake by rememberUpdatedState(onShake)
+
+    // enabled 变化时才重新注册，回调变化不影响注册
+    DisposableEffect(enabled) {
+        if (!enabled) return@DisposableEffect onDispose { }
+
+        val listener = object : ShakeListener {
+            override fun onShake() = currentOnShake()    // 始终最新
+        }
+        register(listener)
+        onDispose { unregister(listener) }
+    }
+}
+
+// 延伸：snapshotFlow 的收集链只建一次，上报逻辑始终跟随最新回调
+@Composable
+fun ScrollReporter(listState: LazyListState, onScrollChanged: (Int) -> Unit) {
+    val currentOnScrollChanged by rememberUpdatedState(onScrollChanged)
+
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.firstVisibleItemIndex }
+            .collect { index -> currentOnScrollChanged(index) }
+    }
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| "`rememberUpdatedState` 能替代 `remember` 存状态" | 它只用于"读取最新值"，写入的权利仍在调用方；拿它当可变状态用会丢失更新来源 |
+| "把回调写进 effect 的 key 更安全" | lambda 每次重组通常是新实例，会导致 effect 无限重启，定时器永远走不完 |
+| "用了 `rememberUpdatedState` 就可以不写 key" | 依赖的数据仍要写进 key；它只解决"回调新旧"，不解决"依赖变化需要重跑" |
+| "它对普通变量也有效" | 只对在组合中传入的值有效；effect 内部自己算出来的局部变量不受影响 |
+| "`DisposableEffect` 里不需要它" | 监听器是典型的长生命周期回调，不更新就会一直调用旧逻辑 |
+| "用了它就能避免重组" | 它不减少重组，只是让 effect 不因回调变化而重启 |
+
+## 六、自测清单
+
+- [ ] 能用一行代码复述 `rememberUpdatedState` 的实现，并解释"容器稳定、内容最新"的含义。
+- [ ] 能判断某段 `LaunchedEffect` 是漏了 key、还是该用 `rememberUpdatedState`。
+- [ ] 能说明为什么把 lambda 放进 effect 的 key 会导致定时器反复重启。
+- [ ] 能把它正确用在 `DisposableEffect` 的监听器或 `snapshotFlow` 的收集块里。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

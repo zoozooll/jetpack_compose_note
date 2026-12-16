@@ -1,78 +1,78 @@
 ---
-title: "Dispatcher 并发控制：maxRequests、maxRequestsPerHost 与请求排队"
+title: "Dispatcher Concurrency Control: maxRequests, maxRequestsPerHost, and Request Queuing"
 sidebar_position: 31
-sidebar_label: "Dispatcher 并发控制"
-description: "讲清 OkHttp Dispatcher 的两级队列与默认并发上限，以及异步、同步、协程三种发起方式在并发控制上的差异。"
+sidebar_label: "Dispatcher Concurrency"
+description: "Explains OkHttp Dispatcher's two-level queue and default concurrency limits, and the differences in concurrency control among async, sync, and coroutine request styles."
 ---
 
-# Dispatcher 并发控制
+# Dispatcher Concurrency Control
 
-> 首页条目：**Dispatcher 并发控制 —— maxRequests、maxRequestsPerHost 与请求排队**
+> Home entry: **Dispatcher Concurrency Control — maxRequests, maxRequestsPerHost, and request queuing**
 
-## 一、核心结论
+## 1. Core Takeaways
 
-1. `Dispatcher` 管理的是**异步请求**的并发：`maxRequests = 64` 限制全局并发，`maxRequestsPerHost = 5` 限制同一 host 的并发；超出的 `AsyncCall` 进入 `readyAsyncCalls` 排队，等有槽位再被提升。
-2. 同步 `execute()` **完全不受这两个上限约束**，它跑在调用线程上；因此"改成同步就绕过限流"看起来能用，实际上会把压力转嫁到线程池，可能瞬间打出几百个连接。
-3. 同一个 `OkHttpClient` 共享其 `dispatcher`、连接池与线程池。每次 `new OkHttpClient()` 就相当于新建一套限流器，最常见的"限流失效"原因就是这个。
+1. `Dispatcher` manages concurrency for **asynchronous requests**: `maxRequests = 64` caps global concurrency and `maxRequestsPerHost = 5` caps concurrency per host; excess `AsyncCall`s enter `readyAsyncCalls` to queue and are promoted once a slot is free.
+2. Synchronous `execute()` is **completely unaffected by these two limits** because it runs on the calling thread; "switching to synchronous to bypass the rate limit" looks workable but actually shifts the pressure onto thread pools and can fire hundreds of connections at once.
+3. The same `OkHttpClient` shares its `dispatcher`, connection pool, and thread pool. Every `new OkHttpClient()` effectively creates a new set of rate limiters, which is the most common cause of "rate limiting not working".
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 两级队列与提升机制
+### 2.1 Two-Level Queue and Promotion Mechanism
 
-`Dispatcher` 内部维护三个集合：
+`Dispatcher` maintains three collections internally:
 
-- `readyAsyncCalls`：已 `enqueue` 但未拿到槽位的请求；
-- `runningAsyncCalls`：正在执行的异步请求；
-- `runningSyncCalls`：正在执行的同步请求，仅用于统计。
+- `readyAsyncCalls`: requests that have been `enqueue`d but have not yet obtained a slot;
+- `runningAsyncCalls`: asynchronous requests currently executing;
+- `runningSyncCalls`: synchronous requests currently executing, used for statistics only.
 
-每次 `enqueue` 都会调用 `promoteAndExecute()`：遍历 `readyAsyncCalls`，在 `runningAsyncCalls.size < maxRequests` 且 `host 并发数 < maxRequestsPerHost` 时，把请求从 ready 移到 running 并提交给线程池。每个请求结束时又会再次触发 `promoteAndExecute()`，于是队列不断被"补位"。
+Every `enqueue` calls `promoteAndExecute()`: it iterates `readyAsyncCalls`, and when `runningAsyncCalls.size < maxRequests` and the per-host concurrency is less than `maxRequestsPerHost`, it moves the request from ready to running and submits it to the thread pool. When each request finishes, `promoteAndExecute()` is triggered again, so the queue is continuously "backfilled".
 
-线程池本身是 `ThreadPoolExecutor(0, Int.MAX_VALUE, 60s, SynchronousQueue())`，没有固定大小——真正限制并发的是上面两个计数器，而不是线程数。
+The thread pool itself is `ThreadPoolExecutor(0, Int.MAX_VALUE, 60s, SynchronousQueue())` with no fixed size—what actually limits concurrency is the two counters above, not the number of threads.
 
-### 2.2 参数语义与调优
+### 2.2 Parameter Semantics and Tuning
 
-| 参数 | 默认值 | 作用域 | 设置方式 | 调优建议 |
+| Parameter | Default | Scope | How to set | Tuning advice |
 | --- | --- | --- | --- | --- |
-| `maxRequests` | 64 | 整个 Dispatcher 的异步请求 | `dispatcher.maxRequests = n` | 移动端一般降到 8~16，减少内存与流量尖峰 |
-| `maxRequestsPerHost` | 5 | 单个 host 的异步请求 | `dispatcher.maxRequestsPerHost = n` | 图片/接口同域时按服务端 QPS 能力下调到 2~4 |
-| `executorService` | 无界缓存线程池 | 异步回调执行线程 | `dispatcher.executorService` | 不要替换成单线程，否则排队会更严重 |
-| 同步请求 | 无上限 | 调用线程 | — | 自己用 `Semaphore` 或协程 `Semaphore` 兜住 |
+| `maxRequests` | 64 | Async requests across the whole Dispatcher | `dispatcher.maxRequests = n` | On mobile, generally lower it to 8–16 to reduce memory and traffic spikes |
+| `maxRequestsPerHost` | 5 | Async requests to a single host | `dispatcher.maxRequestsPerHost = n` | When images and APIs share a domain, lower it to 2–4 based on the server's QPS capacity |
+| `executorService` | Unbounded cached thread pool | Threads that run async callbacks | `dispatcher.executorService` | Do not replace it with a single thread, or queuing gets worse |
+| Synchronous requests | Unlimited | Calling thread | — | Guard them yourself with `Semaphore` or coroutine `Semaphore` |
 
-`maxRequestsPerHost` 的"host"是 `Request.url.host`，不含端口与 scheme，因此 CDN 多域名分片会成为天然的并发放大器。
+The "host" in `maxRequestsPerHost` is `Request.url.host`, excluding port and scheme, so multi-domain CDN sharding naturally amplifies concurrency.
 
-### 2.3 异步、同步、协程三种方式的差异
+### 2.3 Differences Among Async, Sync, and Coroutines
 
-`enqueue` 走完整的两级队列；`execute` 只登记到 `runningSyncCalls`，不参与排队；Retrofit 的 `suspend fun` 最终仍是 `enqueue` + `suspendCancellableCoroutine`，因此继承异步的限流语义。这意味着同一个接口用 `suspend` 调用时会被 `maxRequestsPerHost` 卡住——如果页面同时发 20 个同域请求，后 15 个会静默排队，表现为"接口很慢"而不是"报错"，需要在监控里看 `queuedCallsCount()`。
+`enqueue` goes through the full two-level queue; `execute` only registers in `runningSyncCalls` and does not queue; Retrofit's `suspend fun` ultimately is still `enqueue` + `suspendCancellableCoroutine`, so it inherits the async rate-limiting semantics. This means calling the same API with `suspend` can be throttled by `maxRequestsPerHost`—if a screen fires 20 requests to the same domain at once, the last 15 queue silently, appearing as "the API is slow" rather than "an error"; watch `queuedCallsCount()` in monitoring.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["call.enqueue 提交请求"] --> B["AsyncCall 加入 readyAsyncCalls"]
-    B --> C["promoteAndExecute 遍历 ready 队列"]
-    C --> D{"runningAsyncCalls 数量小于 maxRequests"}
-    D -- "否" --> E["留在 readyAsyncCalls 继续排队"]
-    D -- "是" --> F{"该 host 并发数小于 maxRequestsPerHost"}
-    F -- "否" --> E
-    F -- "是" --> G["移入 runningAsyncCalls"]
-    G --> H["提交给 executorService 执行"]
-    H --> I["拦截器链与网络 IO"]
-    I --> J["回调 onResponse 或 onFailure"]
-    J --> K["finished 移除该 Call"]
-    K --> L["再次 promoteAndExecute 补位"]
+    A["call.enqueue submits the request"] --> B["AsyncCall joins readyAsyncCalls"]
+    B --> C["promoteAndExecute iterates the ready queue"]
+    C --> D{"runningAsyncCalls count is less than maxRequests"}
+    D -- "No" --> E["Stay in readyAsyncCalls and keep queuing"]
+    D -- "Yes" --> F{"This host's concurrency is less than maxRequestsPerHost"}
+    F -- "No" --> E
+    F -- "Yes" --> G["Move into runningAsyncCalls"]
+    G --> H["Submit to executorService for execution"]
+    H --> I["Interceptor chain and network IO"]
+    I --> J["Callback onResponse or onFailure"]
+    J --> K["finished removes this Call"]
+    K --> L["promoteAndExecute runs again to backfill"]
     L --> C
-    E --> M["queuedCallsCount 可观测排队深度"]
+    E --> M["queuedCallsCount exposes queue depth"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From the Problematic Approach to the Correct Approach
 
-下面是最常见的翻车写法：在循环里为每个请求新建客户端，等于把 64/5 的限流器复制了 N 份。
+The most common failure mode is creating a new client for each request in a loop, which replicates the 64/5 rate limiters N times.
 
 ```kotlin
-// 反例：每次请求新建 OkHttpClient，限流器与连接池全部失效
+// Counter-example: creating a new OkHttpClient per request defeats both rate limiting and the connection pool
 fun burstWrong(urls: List<String>) {
     urls.forEach { url ->
-        val client = OkHttpClient()                    // 每个 client 独立 Dispatcher 与连接池
+        val client = OkHttpClient()                    // Each client has its own Dispatcher and connection pool
         client.newCall(Request.Builder().url(url).build()).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) = Unit
             override fun onResponse(call: Call, response: Response) {
@@ -83,15 +83,15 @@ fun burstWrong(urls: List<String>) {
 }
 ```
 
-正确写法一：全局单例客户端 + 显式调小并发上限。
+Correct approach 1: a global singleton client with explicitly lowered concurrency limits.
 
 ```kotlin
-// 正例：共享 client，按业务能力收紧并发
+// Correct: share one client and tighten concurrency to match business capacity
 val imageClient: OkHttpClient = OkHttpClient.Builder()
     .dispatcher(
         Dispatcher().apply {
-            maxRequests = 16          // 全局异步并发上限，默认 64
-            maxRequestsPerHost = 4    // 同域并发上限，默认 5
+            maxRequests = 16          // Global async concurrency limit, default 64
+            maxRequestsPerHost = 4    // Per-host concurrency limit, default 5
         }
     )
     .build()
@@ -105,50 +105,50 @@ fun burst(urls: List<String>, onDone: (String) -> Unit) {
             }
         })
     }
-    // 排队深度可观测：队列非空说明上限正在生效
+    // Observable queue depth: a non-empty queue means the limit is in effect
     Log.d("Dispatcher", "queued=${imageClient.dispatcher.queuedCallsCount()}")
 }
 ```
 
-正确写法二：协程封装，既保留异步队列语义又能被取消。
+Correct approach 2: a coroutine wrapper that preserves async queue semantics while remaining cancellable.
 
 ```kotlin
-// 正例：suspend 适配 enqueue，并让协程取消传递到 Call.cancel
+// Correct: adapt enqueue to suspend and propagate coroutine cancellation to Call.cancel
 suspend fun OkHttpClient.executeAsync(request: Request): Response =
     suspendCancellableCoroutine { continuation ->
         val call = newCall(request)
-        continuation.invokeOnCancellation { call.cancel() }   // 取消协程即取消请求
+        continuation.invokeOnCancellation { call.cancel() }   // Cancelling the coroutine cancels the request
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                if (continuation.isCancelled) return            // 主动取消不算失败
+                if (continuation.isCancelled) return            // Deliberate cancellation is not a failure
                 continuation.resumeWithException(e)
             }
 
             override fun onResponse(call: Call, response: Response) {
-                // 注意：此处仍在 Dispatcher 线程，不要切主线程做重活
+                // Note: this still runs on a Dispatcher thread; don't do heavy work or switch to main here
                 continuation.resume(response)
             }
         })
     }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| 认为调大 `maxRequests` 就能提升吞吐 | 真正的瓶颈通常是服务端 QPS、连接池与带宽，超配只会制造超时与内存峰值 |
-| 用 `execute()` 绕开并发限制 | 同步请求不经过两级队列，会直接占满调用线程与连接，风险更大 |
-| 每个页面/每个模块 new 一个 client | 每个 client 独立 Dispatcher、连接池、线程池，限流与连接复用全部失效 |
-| 把 `maxRequestsPerHost` 当成"每连接并发" | 它是按 host 统计的 Call 数量，与 HTTP/2 的流复用无关 |
-| 排队导致的延迟当成服务端慢 | `Dispatcher` 排队期间请求根本没发出，应结合 `queuedCallsCount()` 与 `EventListener` 判断 |
+| Raising `maxRequests` increases throughput | The real bottleneck is usually server QPS, connection pool, and bandwidth; over-provisioning only causes timeouts and memory spikes |
+| Using `execute()` to bypass concurrency limits | Synchronous requests skip the two-level queue and directly occupy calling threads and connections, which is riskier |
+| Creating a new client per screen or module | Each client has its own Dispatcher, connection pool, and thread pool, so both rate limiting and connection reuse fail |
+| Treating `maxRequestsPerHost` as "concurrency per connection" | It counts Calls per host and is unrelated to HTTP/2 stream multiplexing |
+| Blaming the server for latency caused by queuing | While queued in `Dispatcher` the request has not been sent at all; diagnose with `queuedCallsCount()` and `EventListener` |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能说出 `maxRequests = 64`、`maxRequestsPerHost = 5` 两个默认值及其作用域。
-- [ ] 能描述 `readyAsyncCalls` → `runningAsyncCalls` 的提升条件与触发时机。
-- [ ] 知道同步 `execute()` 为什么不受这两个上限约束。
-- [ ] 能写出 `suspendCancellableCoroutine` + `invokeOnCancellation` 的取消安全封装。
+- [ ] Can state the defaults `maxRequests = 64` and `maxRequestsPerHost = 5` and their scopes.
+- [ ] Can describe the promotion conditions and triggers from `readyAsyncCalls` to `runningAsyncCalls`.
+- [ ] Know why synchronous `execute()` is not constrained by these two limits.
+- [ ] Can write a cancellation-safe wrapper using `suspendCancellableCoroutine` + `invokeOnCancellation`.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

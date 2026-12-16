@@ -1,0 +1,177 @@
+---
+title: "inline / noinline / crossinline：内联的收益与代价"
+sidebar_position: 12
+sidebar_label: "inline / noinline / crossinline"
+description: "讲清 inline 消除了什么开销、非局部返回的实现原理、noinline 与 crossinline 各自解决的编译错误，以及 reified 类型实化的适用边界。"
+---
+
+# inline / noinline / crossinline
+
+> 首页条目：**inline / noinline / crossinline —— 消除 lambda 开销、非局部返回控制、reified 泛型实化**
+
+## 一、核心结论
+
+1. `inline` 把函数体连同 lambda 体**复制到调用点**，因此不再创建 `Function` 对象、不再有 `invoke` 调用；标准库的 `let/run/apply/also/with/repeat/forEach/map/filter` 全是 `inline`。
+2. `noinline` 让指定参数**不参与内联**，从而可以保存成字段、作为返回值或传给 Java API；`crossinline` 让参数继续内联但**禁止裸 `return`**，用于把它放进另一个 lambda（回调、`Runnable`、协程）执行。
+3. `reified` 只能出现在 `inline` 函数上，它让类型参数在字节码里实化为真实类型，于是 `is T`、`T::class.java`、`as T`、`enumValues<T>()` 都能工作——这是普通泛型（类型擦除）做不到的。
+
+## 二、原理拆解
+
+### 2.1 内联前后到底差了什么
+
+| 维度 | 普通高阶函数 | `inline` 函数 |
+| --- | --- | --- |
+| 调用点产物 | 创建 lambda 对象 + 调 `invoke` | 函数体直接展开，无对象 |
+| 捕获变量的成本 | 每次调用新建闭包 | 无 |
+| 非局部返回 | 不允许 | 允许，`return` 直接返回外层函数 |
+| `reified` 类型参数 | 不支持 | 支持 |
+| 代码体积 | 一份 | 每个调用点复制一份 |
+| 能否 `open` / `override` | 能 | 不能 |
+| 可见性限制 | 无 | 公开 `inline` 函数不能访问 `private` 成员 |
+
+最后一行经常被忽略：`public inline fun` 里如果读了同文件的 `private` 成员，编译直接报「Public-API inline function cannot access non-public-API」，需要用 `@PublishedApi internal` 提升可见性。
+
+### 2.2 三种修饰符的组合
+
+| 修饰 | 参数是否内联 | 能否裸 `return` | 能否当对象保存 | 典型场景 |
+| --- | --- | --- | --- | --- |
+| 无修饰 | 是 | 能 | 不能 | `forEach`、`let`、`apply` |
+| `noinline` | 否 | 不需要 | 能 | 把回调存进字段、传给 Java 方法 |
+| `crossinline` | 是 | 不能 | 不能 | 放进另一个 lambda、`Handler.post` |
+| `reified`（类型参数） | — | — | — | `filterIsInstance`、`Gson.fromJson` |
+
+`noinline` 与 `crossinline` 不是「更保险」的选项：它们各自对应一种编译错误，只有在真正遇到时才该加。
+
+### 2.3 非局部返回为什么能成立
+
+`inline` 展开后，lambda 内的 `return` 语句物理上落在调用者函数体内，所以它返回的是**调用者**。这是 `forEach { if (x) return }` 能直接退出外层函数的原因。代价是：
+
+- `for` 循环里的 `break` / `continue` 在 lambda 里不存在，只能用 `return`；
+- 一旦把 lambda 放在另一个执行上下文（延迟执行），`return` 语义就杂了，`crossinline` 正是为了禁掉它。
+
+### 2.4 什么时候不该 inline
+
+| 情况 | 原因 |
+| --- | --- |
+| 函数体很大（几十条以上指令） | 每个调用点复制，字节码体积与方法数上升 |
+| 调用点极多 | 同上，可能触发 dex 方法数瓶颈 |
+| 需要被覆写或作为虚方法 | `inline` 函数不能是 `open` / `abstract` 成员 |
+| 需要反射/把函数当对象传递 | 参数最终还是要对象，收益为零 |
+| 含大量 `try` / `finally` 分支 | 展开后异常表膨胀，调试断点也变难 |
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["声明一个高阶函数"] --> B{"lambda 参数需要保存或跨上下文调用吗"}
+    B -- "需要保存成对象" --> C["给该参数加 noinline"]
+    B -- "要放进另一个 lambda 执行" --> D["给该参数加 crossinline"]
+    B -- "都不需要" --> E{"需要检查类型参数吗"}
+    E -- "需要" --> F["加 inline 并给类型参数加 reified"]
+    E -- "不需要" --> G{"函数体是否足够小且调用频繁"}
+    G -- "是" --> H["加 inline 消除对象分配"]
+    G -- "否" --> I["不加 inline 保持体积可控"]
+    C --> J["编译通过 参数不再内联"]
+    D --> J
+    F --> J
+    H --> J
+    I --> J
+```
+
+## 四、代码：从问题写法到正确写法
+
+下面三个反例都是**编译期直接失败**的写法，正好对应三个修饰符存在的理由。
+
+```kotlin
+// 反例 1：普通泛型函数无法在运行时检查类型参数（类型擦除）
+fun <T> filterType(list: List<Any>): List<T> =
+    list.filter { it is T }          // 编译错误：Cannot check for instance of erased type
+
+// 反例 2：inline 函数的 lambda 参数不能当对象保存
+inline fun onClickOnce(block: () -> Unit) {
+    val saved: () -> Unit = block    // 编译错误：inline lambda 参数不能保存
+}
+
+// 反例 3：inline 函数的 lambda 不能在另一个执行上下文里调用
+inline fun runLater(block: () -> Unit) {
+    Handler(Looper.getMainLooper()).post {
+        block()                      // 编译错误：需要 crossinline 才能这样调用
+    }
+}
+```
+
+正例一：`inline` + `reified`，把类型参数带到运行时，泛型工具函数才真正可用。
+
+```kotlin
+// reified 让 T 在函数体内是可检查的真实类型，is T 与 as T 都合法
+inline fun <reified T> List<Any>.filterType(): List<T> = filter { it is T }.map { it as T }
+
+// 枚举解析是最典型的 reified 用法，enumValues 需要真实类型
+inline fun <reified T : Enum<T>> String.toEnumOrNull(): T? =
+    enumValues<T>().firstOrNull { it.name.equals(other = this, ignoreCase = true) }
+
+fun demo(values: List<Any>): List<String> = values.filterType<String>()
+```
+
+正例二：`noinline` 把需要保存的回调排除在内联之外。
+
+```kotlin
+class ClickGuard {
+    private var pending: (() -> Unit)? = null
+
+    // noinline：action 要被存进字段，必须保持为对象，不能展开
+    inline fun once(noinline action: () -> Unit, crossinline wrap: (() -> Unit) -> Unit) {
+        pending = action               // 因为 noinline，这一行合法
+        wrap { pending?.invoke() }     // wrap 是 crossinline，可以继续内联且不能裸 return
+    }
+
+    fun fire() {
+        pending?.invoke()
+        pending = null
+    }
+}
+```
+
+正例三：`crossinline` 让 lambda 可以进另一个 lambda，同时禁止非局部返回。
+
+```kotlin
+// crossinline：block 仍然内联，但不允许写裸 return，可以被放进 Runnable 里
+inline fun runOnMain(crossinline block: () -> Unit) {
+    Handler(Looper.getMainLooper()).post { block() }
+}
+
+fun start() {
+    runOnMain {
+        println("tick")
+        // return 会编译报错；要提前结束只能写 return@runOnMain
+    }
+}
+
+// 对比：没有 crossinline 的 forEach，return 会直接退出 start 整个函数
+fun stop(list: List<Int>) {
+    list.forEach { if (it == 0) return }   // 非局部返回，退出 stop
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 给所有高阶函数都加 `inline` 更好 | 函数体大或调用点多时会膨胀字节码与 dex 方法数，收益可忽略 |
+| `inline` 函数里的 `return` 只退出 lambda | 会直接返回调用者函数，这是非局部返回，容易漏掉后续清理逻辑 |
+| `noinline` 与 `crossinline` 可以随便加 | 它们各自解决特定编译错误，滥用会让参数语义变模糊（尤其 `crossinline` 禁掉了 `return`） |
+| `reified` 可以加在普通函数上 | 只有 `inline` 函数的类型参数才能 `reified`，否则编译失败 |
+| 公开 `inline` 函数能随便访问 `private` 成员 | 不能，必须用 `@PublishedApi internal` 提升可见性，否则调用点展开后无法访问 |
+| `inline` 函数可以被 `override` | 不能，`inline` 与 `open` / `abstract` 互斥 |
+
+## 六、自测清单
+
+- [ ] 能说出 `inline` 消除了哪两类开销，以及它在字节码体积上的代价。
+- [ ] 能解释非局部返回的实现原理，并说明为什么 `crossinline` 要禁掉它。
+- [ ] 能写出 `reified` 的适用条件，并给出一个 `is T` 生效的例子。
+- [ ] 能分别举出必须用 `noinline` 与必须用 `crossinline` 的编译错误场景。
+
+## 延伸阅读
+
+- 返回分区索引 [Kotlin 语言基础](/docs/kotlin)
+- 返回首页总览 [知识清单](/)

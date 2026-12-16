@@ -1,103 +1,103 @@
 ---
-title: "弱网与重试策略：超时分层、指数退避与幂等性保证"
+title: "Weak Networks & Retry Strategy: Layered Timeouts, Exponential Backoff, and Idempotency Guarantees"
 sidebar_position: 37
-sidebar_label: "弱网与重试策略"
-description: "把 OkHttp 的四类超时按业务分层配置，再基于幂等性与状态码设计带抖动的指数退避重试。"
+sidebar_label: "Weak Networks & Retry Strategy"
+description: "Configure OkHttp's four timeouts in business-specific layers, then design jittered exponential backoff retries based on idempotency and status codes."
 ---
 
-# 弱网与重试策略
+# Weak Networks & Retry Strategy
 
-> 首页条目：**弱网与重试策略 —— 超时分层、指数退避、幂等性保证**
+> Home entry: **Weak Networks & Retry Strategy — layered timeouts, exponential backoff, idempotency guarantees**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. OkHttp 有四个超时：`connectTimeout`（默认 10s）、`readTimeout`（默认 10s）、`writeTimeout`（默认 10s）、`callTimeout`（默认 0，即不限）。它们相互独立，`callTimeout` 是整次调用的总预算，比前三个之和还大才有意义。
-2. `retryOnConnectionFailure` 默认 `true`，但它只在建连阶段换路由重试，**读超时和 4xx/5xx 响应码都不会重试**；业务重试必须自己写。
-3. 重试的前提是幂等：`GET`/`HEAD`/`PUT`/`DELETE` 天然可重放，`POST` 只有在请求体尚未发出（建连失败）或携带服务端可去重的 `Idempotency-Key` 时才能重试，否则会重复下单。
+1. OkHttp has four timeouts: `connectTimeout` (default 10s), `readTimeout` (default 10s), `writeTimeout` (default 10s), and `callTimeout` (default 0, meaning unlimited). They are independent; `callTimeout` is the total budget for the whole call and is only meaningful when it is larger than the sum of the other three.
+2. `retryOnConnectionFailure` defaults to `true`, but it only retries on a different route during connection establishment; **read timeouts and 4xx/5xx status codes are never retried**, so application-level retries must be written by you.
+3. Retrying requires idempotency: `GET`/`HEAD`/`PUT`/`DELETE` are naturally replayable, while `POST` can only be retried when the request body hasn't been sent yet (connection failure) or carries a server-deduplicated `Idempotency-Key`; otherwise it creates duplicate orders.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 四类超时的分工
+### 2.1 Division of Labor Among the Four Timeouts
 
-| 超时 | 默认值 | 计时范围 | 弱网下的建议值 |
+| Timeout | Default | Measured span | Suggested value on weak networks |
 | --- | --- | --- | --- |
-| `connectTimeout` | 10s | 单个 IP 的 TCP 建连 | 3~5s，快速失败换路由 |
-| `readTimeout` | 10s | 两次读取之间的间隔 | 10~15s；下载/流式需单独放宽 |
-| `writeTimeout` | 10s | 两次写入之间的间隔 | 上传大文件时放宽到 30s 以上 |
-| `callTimeout` | 0 | 整次 Call 端到端 | 20~30s，作为最终兜底 |
-| `retryOnConnectionFailure` | true | 路由级重试 | 保持 true，但不要指望它兜业务 |
+| `connectTimeout` | 10s | TCP connection to a single IP | 3-5s; fail fast and switch routes |
+| `readTimeout` | 10s | Gap between two reads | 10-15s; relax separately for downloads/streaming |
+| `writeTimeout` | 10s | Gap between two writes | Relax to 30s+ when uploading large files |
+| `callTimeout` | 0 | Whole Call end-to-end | 20-30s, as the final safety net |
+| `retryOnConnectionFailure` | true | Route-level retry | Keep true, but don't expect it to cover application-level failures |
 
-`callTimeout` 一旦到期抛 `InterruptedIOException("timeout")`，并不会等 `readTimeout`；两者都设置时以先到者为准，因此 `callTimeout` 必须大于"连接 + 服务端处理 + 传输"的合理上限。
+When `callTimeout` expires it throws `InterruptedIOException("timeout")` without waiting for `readTimeout`; when both are set, whichever arrives first wins, so `callTimeout` must be greater than a reasonable upper bound for "connect + server processing + transfer".
 
-### 2.2 哪些响应值得重试
+### 2.2 Which Responses Are Worth Retrying
 
-| 状态码 / 异常 | 是否重试 | 说明 |
+| Status code / exception | Retry? | Notes |
 | --- | --- | --- |
-| `408 Request Timeout` | 是 | 服务端等请求超时，退避后可重放 |
-| `429 Too Many Requests` | 是 | 必须读 `Retry-After` 决定等待时长 |
-| `500 / 502 / 503 / 504` | 是 | 网关或后端瞬时故障；优先尊重 `Retry-After` |
-| `400 / 401 / 403 / 404 / 422` | 否 | 请求本身有问题，重试只会浪费流量 |
-| `SocketTimeoutException` | 视幂等性 | 请求可能已被服务端处理，非幂等操作禁止重放 |
-| `ConnectException` | 是 | 请求未发出，任何方法都可安全重试 |
+| `408 Request Timeout` | Yes | Server timed out waiting for the request; replay after backoff |
+| `429 Too Many Requests` | Yes | Must read `Retry-After` to decide how long to wait |
+| `500 / 502 / 503 / 504` | Yes | Transient gateway or backend failure; prefer honoring `Retry-After` |
+| `400 / 401 / 403 / 404 / 422` | No | The request itself is wrong; retrying only wastes traffic |
+| `SocketTimeoutException` | Depends on idempotency | The request may already have been processed by the server; non-idempotent operations must not be replayed |
+| `ConnectException` | Yes | The request was never sent, so any method can be safely retried |
 
-### 2.3 退避必须有抖动
+### 2.3 Backoff Must Have Jitter
 
-如果故障时所有客户端按固定间隔重试，会在同一秒形成"重试风暴"，把刚恢复的服务再打垮。推荐 `full jitter`：`delay = random(0, min(cap, base * 2^attempt))`，`base = 500ms`、`cap = 30s`、最多 3 次。相比纯指数退避，抖动把重试均匀摊到时间窗内。
+If all clients retry at a fixed interval during an outage, they form a "retry storm" within the same second and knock over the just-recovered service again. `full jitter` is recommended: `delay = random(0, min(cap, base * 2^attempt))` with `base = 500ms`, `cap = 30s`, and at most 3 attempts. Compared with plain exponential backoff, jitter spreads retries evenly across the time window.
 
-另一个常被忽略的点是**请求体可重放性**。自定义拦截器里做重试时，如果请求体是 `isOneShot() == true`（如文件流、`RequestBody` 包装了一次性 InputStream），第二次重放必然失败或发出空 body，必须在重试前检查。
+Another often-overlooked point is **request body replayability**. When retrying inside a custom interceptor, if the body has `isOneShot() == true` (such as a file stream, or a `RequestBody` wrapping a one-shot InputStream), the second replay will inevitably fail or send an empty body, so you must check before retrying.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["发起请求 记录 attempt 等于 0"] --> B["按分层超时执行 Call"]
-    B --> C{"结果是异常还是响应"}
-    C -- "ConnectException" --> D["请求未发出 可直接重试"]
-    C -- "SocketTimeoutException" --> E{"是否幂等请求"}
-    E -- "否" --> F["直接失败 提示用户"]
-    E -- "是" --> G["进入退避计算"]
-    C -- "响应 2xx" --> H["成功返回"]
-    C -- "408 429 5xx" --> I{"是否有 Retry-After"}
-    I -- "是" --> J["按 Retry-After 等待"]
-    I -- "否" --> G
-    C -- "其他 4xx" --> F
-    D --> K{"attempt 是否小于 3"}
+    A["Initiate request with attempt equal to 0"] --> B["Execute Call with layered timeouts"]
+    B --> C{"Is the result an exception or a response"}
+    C -- "ConnectException" --> D["Request never sent, can retry directly"]
+    C -- "SocketTimeoutException" --> E{"Is the request idempotent"}
+    E -- "No" --> F["Fail directly and notify the user"]
+    E -- "Yes" --> G["Compute backoff"]
+    C -- "Response 2xx" --> H["Return successfully"]
+    C -- "408 429 5xx" --> I{"Is Retry-After present"}
+    I -- "Yes" --> J["Wait per Retry-After"]
+    I -- "No" --> G
+    C -- "Other 4xx" --> F
+    D --> K{"Is attempt less than 3"}
     G --> K
     J --> K
-    K -- "否" --> F
-    K -- "是" --> L["计算 full jitter 延迟"]
-    L --> M["delay 后 attempt 加一"]
+    K -- "No" --> F
+    K -- "Yes" --> L["Compute full jitter delay"]
+    L --> M["Delay then increment attempt"]
     M --> B
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From the Problematic Version to the Correct Version
 
-下面这种"立刻重来"的循环既没有退避，也无视幂等性，弱网时会同时放大流量并制造重复订单。
+The "retry immediately" loop below has no backoff and ignores idempotency; on weak networks it both multiplies traffic and creates duplicate orders.
 
 ```kotlin
-// 反例：死循环立即重试，且对 POST 也重放
+// Counter-example: infinite loop retrying immediately, replaying POST too
 fun submitWrong(request: Request): String {
     while (true) {
         try {
             return client.newCall(request).execute().use { it.body.string() }
         } catch (e: IOException) {
-            // 无退避、无次数上限、无幂等判断
+            // No backoff, no attempt limit, no idempotency check
             continue
         }
     }
 }
 ```
 
-正确写法一：分层超时 + 幂等判定 + full jitter 退避。
+Correct approach 1: layered timeouts + idempotency check + full jitter backoff.
 
 ```kotlin
-// 正例：超时分层配置，重试按幂等性与状态码决策
+// Good example: layered timeout configuration, retries decided by idempotency and status code
 private val apiClient = OkHttpClient.Builder()
-    .connectTimeout(5, TimeUnit.SECONDS)      // 建连快速失败，尽快换路由
-    .readTimeout(12, TimeUnit.SECONDS)        // 服务端处理慢一点也能等到
+    .connectTimeout(5, TimeUnit.SECONDS)      // Fail connection fast to switch routes quickly
+    .readTimeout(12, TimeUnit.SECONDS)        // Tolerate slightly slower server processing
     .writeTimeout(12, TimeUnit.SECONDS)
-    .callTimeout(25, TimeUnit.SECONDS)        // 端到端总预算，兜底防止无限等
-    .retryOnConnectionFailure(true)           // 保留路由级重试
+    .callTimeout(25, TimeUnit.SECONDS)        // End-to-end total budget as a safeguard against waiting forever
+    .retryOnConnectionFailure(true)           // Keep route-level retries
     .build()
 
 private val idempotentMethods = setOf("GET", "HEAD", "PUT", "DELETE")
@@ -112,64 +112,64 @@ suspend fun executeWithRetry(request: Request, maxAttempts: Int = 3): Response {
         try {
             val response = call.execute()
             if (response.isSuccessful || !isRetryableStatus(response.code) || attempt >= maxAttempts) {
-                return response                                  // 成功或不该重试，交回调用方
+                return response                                  // Success or not worth retrying; hand back to the caller
             }
-            // 429/503 常带 Retry-After，优先按服务端要求等待
+            // 429/503 often carry Retry-After; prefer waiting as the server asks
             val waitMs = response.header("Retry-After")?.toLongOrNull()?.times(1000)
                 ?: backoffMillis(attempt)
-            response.close()                                     // 重试前必须关闭旧响应
+            response.close()                                     // Must close the previous response before retrying
             delay(waitMs)
             attempt++
         } catch (e: IOException) {
             val canRetry = request.method in idempotentMethods || e is ConnectException
             if (!canRetry || attempt >= maxAttempts) throw e
-            if (request.body?.isOneShot() == true) throw e        // 请求体不可重放
+            if (request.body?.isOneShot() == true) throw e        // Request body is not replayable
             delay(backoffMillis(attempt))
             attempt++
         }
     }
 }
 
-// full jitter：delay = random(0, min(30s, 500ms * 2^attempt))
+// full jitter: delay = random(0, min(30s, 500ms * 2^attempt))
 private fun backoffMillis(attempt: Int): Long {
     val ceiling = minOf(30_000L, 500L shl attempt)
     return Random.nextLong(0, ceiling + 1)
 }
 ```
 
-正确写法二：为上传/下载单独建 client，避免一套超时打天下。
+Correct approach 2: create separate clients for uploads and downloads instead of using one set of timeouts for everything.
 
 ```kotlin
-// 正例：按流量特征拆分 client，共用连接池之外的配置各自最优
+// Good example: split clients by traffic profile; they share the connection pool while other settings are tuned individually
 val uploadClient = apiClient.newBuilder()
-    .writeTimeout(60, TimeUnit.SECONDS)       // 大文件上传，写超时放宽
-    .callTimeout(0)                           // 去掉总预算，避免长传被强杀
+    .writeTimeout(60, TimeUnit.SECONDS)       // Large file uploads: relax the write timeout
+    .callTimeout(0)                           // Remove the total budget so long uploads aren't killed
     .build()
 
 val downloadClient = apiClient.newBuilder()
-    .readTimeout(0, TimeUnit.SECONDS)         // 下载/流式：由进度回调判断卡死
+    .readTimeout(0, TimeUnit.SECONDS)         // Download/streaming: detect stalls via progress callbacks
     .callTimeout(0)
     .build()
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| 认为 `retryOnConnectionFailure(true)` 能兜住读超时 | 它只在建连阶段换路由重试，读超时与 5xx 都不会自动重试 |
-| 重试时不关闭上一次的 `Response` | 连接无法归还连接池，重试越多泄漏越多，最终排队超时 |
-| 对 `POST` 无条件重放 | 服务端可能已处理，导致重复下单；需 `Idempotency-Key` 或只在建连失败时重试 |
-| 退避用固定间隔 | 故障恢复瞬间形成重试风暴，应使用带抖动的指数退避并尊重 `Retry-After` |
-| 把 `callTimeout` 设得比 `readTimeout` 还小 | 读超时永远不会触发，报错会变成笼统的 `InterruptedIOException`，难以归因 |
-| 忽略 `request.body.isOneShot()` | 一次性请求体重放时会发出空 body 或直接抛异常，属于静默错误 |
+| Thinking `retryOnConnectionFailure(true)` covers read timeouts | It only retries on a different route during connection establishment; read timeouts and 5xx are never retried automatically |
+| Not closing the previous `Response` when retrying | The connection can't return to the pool, so more retries mean more leaks and eventually queue timeouts |
+| Replaying `POST` unconditionally | The server may already have processed it, causing duplicate orders; use `Idempotency-Key` or retry only on connection failure |
+| Backing off at a fixed interval | A retry storm forms the moment the service recovers; use jittered exponential backoff and honor `Retry-After` |
+| Setting `callTimeout` smaller than `readTimeout` | The read timeout never fires and the error becomes a generic `InterruptedIOException`, making attribution hard |
+| Ignoring `request.body.isOneShot()` | Replaying a one-shot body sends an empty body or throws, which is a silent bug |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能写出四个超时的默认值及其计时范围，并说明 `callTimeout` 与其他三者的关系。
-- [ ] 能列出应当重试与不应重试的状态码区间。
-- [ ] 能实现 `full jitter` 的退避公式并解释为什么需要抖动。
-- [ ] 能判断一个请求在什么条件下才允许重试（方法、异常、body 可重放性）。
+- [ ] State the default values and measured span of the four timeouts, and explain how `callTimeout` relates to the other three.
+- [ ] List the status code ranges that should and should not be retried.
+- [ ] Implement the `full jitter` backoff formula and explain why jitter is needed.
+- [ ] Determine under what conditions a request may be retried (method, exception, body replayability).
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

@@ -1,79 +1,79 @@
 ---
-title: "Lazy 性能要点：让滚动只做必要的工作"
+title: "Lazy Performance Essentials: Make Scrolling Do Only Necessary Work"
 sidebar_position: 20
-sidebar_label: "Lazy 性能要点"
-description: "从 item 身份、对象分配与状态读取三方面讲清 Lazy 列表卡顿的根因，以及可落地的优化手段。"
+sidebar_label: "Lazy List Performance"
+description: "Explains the root causes of Lazy list jank from three angles — item identity, object allocation, and state reads — plus actionable optimizations."
 ---
 
-# Lazy 性能要点
+# Lazy Performance Essentials
 
-> 首页条目：**Lazy 性能要点 —— 稳定 key 避免重建、避免在 item 内创建对象、contentType 复用**
+> Overview entry: **Lazy Performance Essentials — stable keys avoid rebuilds, avoid creating objects inside items, contentType reuse**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. 列表卡顿几乎不出在"组合本身"，而出在**每帧重复做昂贵工作**：item 内重复创建 `SimpleDateFormat`、`NumberFormat`、正则、`Brush` 渐变对象，一次滚动就分配上千个短命对象。
-2. 稳定 `key` + `contentType` 是回收池正确工作的前提。没有 `key` 时框架按索引匹配，插入数据会让整段 item 重新组合；`contentType` 决定同类型 item 能否复用同一批槽位与节点。
-3. 滚动过程中**读取高频变化状态的位置**决定了重组次数。`LazyListState.firstVisibleItemIndex` 每滚过一个 item 就变一次，在 item 外部裸读会让整屏重组；应改用 `derivedStateOf` 把它折叠成"是否显示回到顶部"这类低频布尔值。
+1. List jank almost never comes from "composition itself"; it comes from **repeating expensive work every frame**: repeatedly creating `SimpleDateFormat`, `NumberFormat`, regexes, or `Brush` gradients inside items allocates thousands of short-lived objects in a single scroll.
+2. Stable `key` + `contentType` are prerequisites for the recycling pool to work correctly. Without `key`, the framework matches by index, so inserting data recomposes an entire stretch of items; `contentType` determines whether same-type items can reuse the same batch of slots and nodes.
+3. During scrolling, **where high-frequency changing state is read** determines the number of recompositions. `LazyListState.firstVisibleItemIndex` changes once per item scrolled; reading it nakedly outside items recomposes the whole screen. Use `derivedStateOf` to collapse it into a low-frequency boolean like "should the back-to-top button show".
 
-## 二、原理拆解
+## 2. How It Works
 
-### 三类问题的定位方式
+### How to identify the three kinds of problems
 
-| 现象 | 常见根因 | 排查手段 |
+| Symptom | Common root cause | How to investigate |
 | --- | --- | --- |
-| 滚动掉帧，但单帧组合耗时正常 | item 内分配大对象、图片未按尺寸解码 | Layout Inspector + Allocations 面板 |
-| 数据更新后整段列表闪烁 | 缺少 `key`，身份按索引推断 | 观察插入/删除时的重组范围 |
-| 列表滚动时数量多也卡 | 每帧 `layoutInfo` 读取触发重组 | Compose 编译器报告 + 重组计数 |
+| Dropped frames while scrolling, but per-frame composition time is normal | Large object allocation inside items, images decoded at full size | Layout Inspector + Allocations panel |
+| Whole stretches of the list flicker after data updates | Missing `key`, identity inferred from index | Observe the recomposition scope on insert/delete |
+| Jank with many items while scrolling | Reading `layoutInfo` every frame triggers recomposition | Compose compiler reports + recomposition counts |
 
-### 对象分配的成本从哪来
+### Where object allocation cost comes from
 
-`items(list) { item -> ... }` 的 lambda 会在**每次该 item 组合时**执行。写成这样：
+The lambda in `items(list) { item -> ... }` executes **each time that item composes**. Written like this:
 
 ```kotlin
 Text(text = SimpleDateFormat("yyyy-MM-dd").format(item.time))
 ```
 
-每帧组合每个可见 item 都要构造一个 `SimpleDateFormat`（内部还会建 `Calendar` 与 `StringBuilder`），这就是最典型的"看不见的分配"。同类问题还有 `Color.parseColor`、`Regex(...)`、`Brush.linearGradient(...)`、`Modifier.clickable { }` 内部不必要的对象。
+Every frame, every visible item constructs a `SimpleDateFormat` (which internally creates a `Calendar` and a `StringBuilder`) — this is the most typical "invisible allocation". Similar problems include `Color.parseColor`, `Regex(...)`, `Brush.linearGradient(...)`, and unnecessary objects inside `Modifier.clickable { }`.
 
-### 参数稳定性的连锁反应
+### The chain reaction of parameter stability
 
-| 参数形态 | 稳定性 | 对 item 的影响 |
+| Parameter form | Stability | Effect on the item |
 | --- | --- | --- |
-| `Int`、`String`、`Boolean` | 稳定 | 输入不变就跳过重组 |
-| `@Immutable` 标注的 data class | 稳定（由标注担保） | 可以跳过 |
-| 含 `List<T>` 字段的 data class | 不稳定（接口类型不可担保） | 父级每次组合都重组 item |
-| 在组合内新建的 lambda 捕获不稳定变量 | 不稳定 | 每次都是新实例，无法跳过 |
+| `Int`, `String`, `Boolean` | Stable | Skips recomposition when inputs are unchanged |
+| A data class annotated `@Immutable` | Stable (guaranteed by the annotation) | Can skip |
+| A data class containing a `List<T>` field | Unstable (interface types can't be guaranteed) | Parent recomposition recomposes the item every time |
+| A lambda created in composition capturing unstable variables | Unstable | A new instance every time, can't skip |
 
-把 `onItemClick: (Long) -> Unit` 传进 item 时，如果调用处每次都新建 lambda 且捕获了不稳定变量，item 就永远无法跳过。用 `remember` 包住 lambda，或把回调写在更稳定的层级上。
+When passing `onItemClick: (Long) -> Unit` into an item, if the call site creates a new lambda each time and captures unstable variables, the item can never skip. Wrap the lambda in `remember`, or move the callback to a more stable level.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["滚动产生新的可见区间"] --> B["对区间内每个索引取 key"]
-    B --> C{"key 在当前槽位表中是否存在"}
-    C -- "存在" --> D["复用槽位与 remember 状态"]
-    C -- "不存在" --> E{"回收池中有同 contentType 的节点"}
-    E -- "有" --> F["复用节点结构，重新绑定参数"]
-    E -- "无" --> G["全新建组合节点，最慢路径"]
-    D --> H{"参数是否稳定且未变化"}
+    A["Scrolling produces a new visible range"] --> B["Read the key for each index in the range"]
+    B --> C{"Does the key exist in the current slot table"}
+    C -- "Exists" --> D["Reuse slot and remember state"]
+    C -- "Missing" --> E{"Is there a node with the same contentType in the pool"}
+    E -- "Yes" --> F["Reuse node structure, rebind parameters"]
+    E -- "No" --> G["Create a brand-new composition node, slowest path"]
+    D --> H{"Are parameters stable and unchanged"}
     F --> H
     G --> H
-    H -- "是" --> I["跳过 item 内部重组"]
-    H -- "否" --> J["重新执行 item 内容"]
-    I --> K["测量并摆放"]
+    H -- "Yes" --> I["Skip recomposition inside the item"]
+    H -- "No" --> J["Re-execute item content"]
+    I --> K["Measure and place"]
     J --> K
-    K --> L{"是否在外部裸读 firstVisibleItemIndex"}
-    L -- "是" --> M["整段列表重组，开销翻倍"]
-    L -- "否" --> N["本帧结束"]
+    K --> L{"Is firstVisibleItemIndex read nakedly outside"}
+    L -- "Yes" --> M["Whole stretch of list recomposes, cost doubles"]
+    L -- "No" --> N["Frame ends"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From the Problematic Version to the Correct Version
 
-先看反例：item 内创建格式化器、传入每次新建的 lambda、无 key。
+First the counterexample: creating a formatter inside the item, passing a fresh lambda each time, and no key.
 
 ```kotlin
-// 反例：每个可见 item 每帧都 new 一个 SimpleDateFormat，且无 key
+// Counterexample: new SimpleDateFormat per visible item per frame, and no key
 @Composable
 fun BadMessageList(messages: List<Message>, onClick: (Long) -> Unit) {
     LazyColumn {
@@ -82,9 +82,9 @@ fun BadMessageList(messages: List<Message>, onClick: (Long) -> Unit) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { onClick(message.id) }   // 每次组合都新建 lambda
+                    .clickable { onClick(message.id) }   // New lambda on every composition
             ) {
-                Text(text = SimpleDateFormat("HH:mm").format(message.time)) // 昂贵分配
+                Text(text = SimpleDateFormat("HH:mm").format(message.time)) // Expensive allocation
                 Text(text = message.body)
             }
         }
@@ -92,10 +92,10 @@ fun BadMessageList(messages: List<Message>, onClick: (Long) -> Unit) {
 }
 ```
 
-正例一：格式化器只创建一次、key 与 contentType 明确、数据类标注不可变。
+Correct example 1: create the formatter once, define keys and contentType explicitly, and annotate the data class as immutable.
 
 ```kotlin
-// 正例一：格式化器复用，稳定 key，item 能真正被跳过
+// Correct example 1: reusable formatter, stable key, item can actually be skipped
 @Immutable
 data class Message(
     val id: Long,
@@ -106,7 +106,7 @@ data class Message(
 
 @Composable
 fun GoodMessageList(messages: List<Message>, onClick: (Long) -> Unit) {
-    // 格式化器与 item 无关，创建一次即可
+    // The formatter is independent of items, create it once
     val formatter = remember { DateTimeFormatter.ofPattern("HH:mm") }
 
     LazyColumn {
@@ -139,10 +139,10 @@ private fun MessageRow(body: String, time: String, onClick: () -> Unit) {
 }
 ```
 
-正例二：不要裸读滚动状态，而是用 `derivedStateOf` 把高频值折叠成低频的布尔结果。
+Correct example 2: don't read scroll state nakedly; use `derivedStateOf` to collapse high-frequency values into a low-frequency boolean result.
 
 ```kotlin
-// 正例二：只在跨越阈值时才重组，而不是每滚过一项就重组
+// Correct example 2: recompose only when crossing the threshold, not for every item scrolled
 @Composable
 fun ScrollToTopList(messages: List<Message>, onClick: (Long) -> Unit) {
     val listState = rememberLazyListState()
@@ -164,7 +164,7 @@ fun ScrollToTopList(messages: List<Message>, onClick: (Long) -> Unit) {
 
         if (showFab) {
             FloatingActionButton(
-                onClick = { /* 触发动画滚动 */ },
+                onClick = { /* Trigger animated scroll */ },
                 modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp)
             ) { Icon(Icons.Default.KeyboardArrowUp, contentDescription = null) }
         }
@@ -172,24 +172,24 @@ fun ScrollToTopList(messages: List<Message>, onClick: (Long) -> Unit) {
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| item 内写 `SimpleDateFormat(...)` 无所谓 | 每个可见 item 每次组合都分配一次，滚动时是主要分配源，应 `remember` 或用静态常量 |
-| 只要用了 `LazyColumn` 就一定流畅 | 缺少 `key` / `contentType` 会让回收池错配，插入数据后整段重建 |
-| `remember` 在 item 里能跨滚动保留 | 滚出缓冲区即销毁，需要长期保留的状态要提升出去 |
-| 读 `firstVisibleItemIndex` 只是读一个 Int | 它每次滚动都变化，裸读会导致大范围重组，应配合 `derivedStateOf` |
-| `contentType` 只是给多类型列表做标记 | 它直接决定复用池分组，类型声明错误会让节点被反复重建 |
-| 把 `Modifier` 提取成常量没意义 | 提取可减少分配，但真正影响跳过的是参数稳定性与 lambda 身份 |
+| Writing `SimpleDateFormat(...)` inside an item doesn't matter | It allocates once per visible item per composition, a major allocation source while scrolling; `remember` it or use a static constant |
+| Just using `LazyColumn` guarantees smoothness | Missing `key` / `contentType` misconfigures the recycling pool; inserting data rebuilds whole stretches |
+| `remember` inside an item persists across scrolling | It's destroyed once scrolled out of the buffer; long-lived state must be hoisted out |
+| Reading `firstVisibleItemIndex` is just reading an Int | It changes on every scroll; reading it nakedly causes wide recomposition, pair it with `derivedStateOf` |
+| `contentType` is just a marker for multi-type lists | It directly determines pooling groups; wrong type declarations cause nodes to be rebuilt repeatedly |
+| Extracting a `Modifier` into a constant is pointless | Extraction reduces allocation, but what really affects skipping is parameter stability and lambda identity |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能指出 item 内重复创建对象的典型代码，并给出 `remember` 或常量化的改法。
-- [ ] 能解释稳定 `key` 与 `contentType` 分别解决"状态错位"还是"节点复用"的问题。
-- [ ] 能说明为什么在列表外部裸读滚动状态会导致大范围重组，并写出 `derivedStateOf` 版本。
-- [ ] 能判断一个 `data class` 参数是否稳定，并说出 `List` 字段为什么不稳定。
+- [ ] Can point out typical code that repeatedly creates objects inside items, and give a `remember` or constant-based fix.
+- [ ] Can explain whether stable `key` and `contentType` solve "state misalignment" or "node reuse".
+- [ ] Can explain why reading scroll state nakedly outside the list causes wide recomposition, and write the `derivedStateOf` version.
+- [ ] Can judge whether a `data class` parameter is stable, and explain why a `List` field is unstable.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

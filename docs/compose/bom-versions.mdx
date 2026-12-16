@@ -1,132 +1,132 @@
 ---
-title: "依赖与版本：compose-bom 统一版本，Compiler 与 Kotlin 对齐"
+title: "Dependencies & Versions: compose-bom unifies versions, Compiler aligned with Kotlin"
 sidebar_position: 54
-sidebar_label: "依赖与版本"
-description: "compose-bom 用 platform 约束整套 Compose 版本，Kotlin 2.0 起 Compose 编译器改由 Kotlin 插件提供，两者必须同版本演进。"
+sidebar_label: "Dependencies & Versions"
+description: "compose-bom uses platform constraints to pin the whole Compose version set; since Kotlin 2.0 the Compose compiler is provided by the Kotlin plugin, and the two must evolve in the same version."
 ---
 
-# 依赖与版本
+# Dependencies & Versions
 
-> 首页条目：**依赖与版本 —— compose-bom 统一整套 Compose 版本，Compose Compiler 必须与 Kotlin 版本对齐**
+> Home entry: **Dependencies & Versions — compose-bom unifies the whole Compose version set, and the Compose Compiler must align with the Kotlin version**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. `platform("androidx.compose:compose-bom:x.y.z")` 以 BOM 方式约束所有 `androidx.compose.*` 依赖的版本，声明依赖时**不再写版本号**。它解决的是"`ui` 是 1.7.0 而 `foundation` 是 1.6.8 导致运行时行为不一致"这类问题。
-2. BOM **只管 Compose 自身**：`activity-compose`、`navigation-compose`、`lifecycle-runtime-compose`、`material-icons-extended`（已停止更新）等都要自己写版本。
-3. Kotlin 2.0 起，Compose 编译器改为 `org.jetbrains.kotlin.plugin.compose` 插件提供，**版本号跟随 Kotlin**，不再需要 `composeOptions { kotlinCompilerExtensionVersion = ... }`。这两个版本错开是最常见的构建失败原因。
+1. `platform("androidx.compose:compose-bom:x.y.z")` constrains the versions of all `androidx.compose.*` dependencies as a BOM, so you **no longer write version numbers** when declaring them. It solves problems such as "`ui` is 1.7.0 while `foundation` is 1.6.8, causing inconsistent runtime behavior".
+2. The BOM **only covers Compose itself**: `activity-compose`, `navigation-compose`, `lifecycle-runtime-compose`, `material-icons-extended` (no longer updated), and others still need their own versions.
+3. Since Kotlin 2.0, the Compose compiler is provided by the `org.jetbrains.kotlin.plugin.compose` plugin, and its **version follows Kotlin**; `composeOptions { kotlinCompilerExtensionVersion = ... }` is no longer needed. A mismatch between these two versions is the most common cause of build failures.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 BOM 管什么、不管什么
+### 2.1 What the BOM manages and what it does not
 
-| 依赖 | 是否由 compose BOM 管理 | 说明 |
+| Dependency | Managed by compose BOM | Notes |
 | --- | --- | --- |
-| `androidx.compose.ui:ui` | 是 | 核心 UI |
-| `androidx.compose.foundation:foundation` | 是 | 基础组件与手势 |
-| `androidx.compose.material3:material3` | 是 | M3 组件 |
-| `androidx.compose.ui:ui-tooling` | 是 | 预览渲染器，仅 `debugImplementation` |
-| `androidx.compose.ui:ui-test-junit4` | 是 | 测试 |
-| `androidx.activity:activity-compose` | 否 | 属于 activity 分组 |
-| `androidx.navigation:navigation-compose` | 否 | 属于 navigation 分组 |
-| `androidx.lifecycle:lifecycle-runtime-compose` | 否 | 属于 lifecycle 分组 |
-| `org.jetbrains.kotlinx:kotlinx-collections-immutable` | 否 | Kotlin 官方库 |
+| `androidx.compose.ui:ui` | Yes | Core UI |
+| `androidx.compose.foundation:foundation` | Yes | Foundation components and gestures |
+| `androidx.compose.material3:material3` | Yes | M3 components |
+| `androidx.compose.ui:ui-tooling` | Yes | Preview renderer, `debugImplementation` only |
+| `androidx.compose.ui:ui-test-junit4` | Yes | Testing |
+| `androidx.activity:activity-compose` | No | Belongs to the activity group |
+| `androidx.navigation:navigation-compose` | No | Belongs to the navigation group |
+| `androidx.lifecycle:lifecycle-runtime-compose` | No | Belongs to the lifecycle group |
+| `org.jetbrains.kotlinx:kotlinx-collections-immutable` | No | Official Kotlin library |
 
-### 2.2 编译器接入方式的演进
+### 2.2 Evolution of compiler integration
 
-| Kotlin 版本 | 编译器来源 | 配置方式 |
+| Kotlin version | Compiler source | Configuration |
 | --- | --- | --- |
-| 1.9 及以前 | `androidx.compose.compiler:compiler` | `composeOptions { kotlinCompilerExtensionVersion = "1.5.x" }` |
-| 2.0 及以后 | `org.jetbrains.kotlin.plugin.compose` | 插件版本 = Kotlin 版本，无需 `composeOptions` |
+| 1.9 and earlier | `androidx.compose.compiler:compiler` | `composeOptions { kotlinCompilerExtensionVersion = "1.5.x" }` |
+| 2.0 and later | `org.jetbrains.kotlin.plugin.compose` | Plugin version = Kotlin version, no `composeOptions` needed |
 
-Kotlin 2.0+ 若保留旧的 `kotlinCompilerExtensionVersion`，会被静默忽略；若没应用新插件，则报 `Compose Compiler Gradle plugin is required`。反之在 Kotlin 1.9 项目里用新插件也不成立。
+On Kotlin 2.0+, keeping the legacy `kotlinCompilerExtensionVersion` is silently ignored; if the new plugin is not applied, you get `Compose Compiler Gradle plugin is required`. Conversely, the new plugin does not work in a Kotlin 1.9 project either.
 
-### 2.3 版本目录的好处
+### 2.3 Benefits of a version catalog
 
-用 `libs.versions.toml` 把 BOM 版本集中一处，模块里只写 `implementation(platform(libs.androidx.compose.bom))`。多模块项目里最容易出的错是某个模块忘了加 `platform`，于是它解析到的 Compose 版本与其他模块不同，编译能过但运行时出现 `NoSuchMethodError`——这类崩溃排查成本极高。
+Use `libs.versions.toml` to keep the BOM version in one place, and reference only `implementation(platform(libs.androidx.compose.bom))` in modules. In multi-module projects, the most common mistake is a module forgetting to add `platform`, so it resolves a different Compose version than other modules; it compiles but throws `NoSuchMethodError` at runtime — this kind of crash is extremely costly to diagnose.
 
-### 2.4 升级 BOM 的正确姿势
+### 2.4 The right way to upgrade the BOM
 
-1. 只改 BOM 一行版本号，不逐个改 artifact；
-2. 同步升级 Kotlin 与 compose 插件；
-3. 查看 BOM 映射表确认 `material3` 是否为稳定版（BOM 中可能指向 alpha/beta 通道）；
-4. 跑一遍预览渲染与 UI 测试，重点看 Material3 组件的 API 变更；
-5. 关注 `ui-tooling` 与 Studio 版本的兼容提示。
+1. Change only the single BOM version line instead of updating artifacts one by one;
+2. Upgrade Kotlin and the compose plugin together;
+3. Check the BOM mapping table to confirm whether `material3` is a stable release (the BOM may point to alpha/beta channels);
+4. Run preview rendering and UI tests, focusing on Material3 component API changes;
+5. Watch for compatibility notices between `ui-tooling` and your Studio version.
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["Gradle 解析 build 文件"] --> B{"是否应用 Kotlin Compose 插件"}
-    B -- "否" --> C["报错：Compose Compiler plugin required"]
-    B -- "是" --> D["插件版本取自 Kotlin 版本"]
-    D --> E["读取 compose-bom 的 platform 约束"]
-    E --> F{"模块是否声明 platform 依赖"}
-    F -- "否" --> G["该模块按自身声明解析，版本可能漂移"]
-    F -- "是" --> H["所有 compose 依赖被约束到同一版本"]
-    H --> I["编译器与运行时版本匹配"]
-    G --> J["编译可过但运行时可能出现 NoSuchMethodError"]
-    I --> K["构建成功"]
+    A["Gradle parses build files"] --> B{"Is the Kotlin Compose plugin applied?"}
+    B -- "No" --> C["Error: Compose Compiler Gradle plugin is required"]
+    B -- "Yes" --> D["Plugin version comes from the Kotlin version"]
+    D --> E["Read platform constraints from compose-bom"]
+    E --> F{"Does the module declare the platform dependency?"}
+    F -- "No" --> G["Module resolves from its own declarations; versions may drift"]
+    F -- "Yes" --> H["All compose dependencies are constrained to the same version"]
+    H --> I["Compiler and runtime versions match"]
+    G --> J["Compiles, but may throw NoSuchMethodError at runtime"]
+    I --> K["Build succeeds"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例逐个写死 Compose 版本，还用旧的编译器扩展版本配置，升级时必然出现版本对不上的问题。
+The counterexample hardcodes each Compose version and still uses the old compiler extension version configuration, which guarantees version mismatches when upgrading.
 
 ```kotlin
-// 反例：手写一堆版本号 + 旧式编译器配置
+// Counterexample: hand-written version numbers plus legacy compiler configuration
 android {
     composeOptions {
-        // Kotlin 2.0 起这一行已被忽略，留着只会误导
+        // Since Kotlin 2.0 this line is ignored; keeping it only misleads
         kotlinCompilerExtensionVersion = "1.5.14"
     }
     buildFeatures { compose = true }
 }
 
 dependencies {
-    // 三个 artifact 版本各自为政，极易冲突
+    // Three artifacts with their own versions, prone to conflicts
     implementation("androidx.compose.ui:ui:1.7.0")
     implementation("androidx.compose.foundation:foundation:1.6.8")
     implementation("androidx.compose.material3:material3:1.2.1")
 }
 ```
 
-正例一：BOM 统一版本，插件跟随 Kotlin。
+Correct example 1: the BOM unifies versions, and the plugin follows Kotlin.
 
 ```kotlin
-// 正例 1：app/build.gradle.kts
+// Correct example 1: app/build.gradle.kts
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
-    id("org.jetbrains.kotlin.plugin.compose")   // 版本与 Kotlin 一致，无需手写
+    id("org.jetbrains.kotlin.plugin.compose")   // Version matches Kotlin, no manual version needed
 }
 
 android {
-    buildFeatures { compose = true }            // 仍需开启
-    // 不再出现 composeOptions
+    buildFeatures { compose = true }            // Still required
+    // composeOptions no longer appears
 }
 
 dependencies {
-    // BOM 只约束版本，本身不引入任何依赖
+    // The BOM only constrains versions; it does not bring in any dependency itself
     val composeBom = platform("androidx.compose:compose-bom:2024.09.00")
     implementation(composeBom)
     androidTestImplementation(composeBom)
 
-    implementation("androidx.compose.ui:ui")               // 不写版本号
+    implementation("androidx.compose.ui:ui")               // No version number
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.ui:ui-tooling-preview") // 注解随包发布
+    implementation("androidx.compose.ui:ui-tooling-preview") // Annotations ship with the artifact
 
-    debugImplementation("androidx.compose.ui:ui-tooling")    // 渲染器仅调试包
+    debugImplementation("androidx.compose.ui:ui-tooling")    // Renderer in debug builds only
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 
-    // 不在 BOM 范围内，必须自己写版本
+    // Not covered by the BOM, so versions must be written explicitly
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.6")
 }
 ```
 
-正例二：用版本目录把版本集中到一处，多模块共用同一组约束。
+Correct example 2: centralize versions in a version catalog so multiple modules share the same constraints.
 
 ```toml
 # gradle/libs.versions.toml
@@ -146,7 +146,7 @@ kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "ko
 ```
 
 ```kotlin
-// 正例 2：模块里只引用别名，漏写版本的空间为零
+// Correct example 2: modules reference aliases only, leaving zero room for missing versions
 plugins {
     alias(libs.plugins.kotlin.compose)
 }
@@ -155,30 +155,30 @@ dependencies {
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.material3)
-    implementation(libs.androidx.activity.compose)   // 自带版本，不受 BOM 约束
+    implementation(libs.androidx.activity.compose)   // Has its own version, not constrained by the BOM
 }
 ```
 
-需要核对某个 BOM 对应哪些 artifact 版本时，直接查官方的 BOM 到库版本映射表，不要凭印象试版本号。
+When you need to check which artifact versions a given BOM maps to, look up the official BOM-to-library version mapping table directly instead of guessing versions from memory.
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| "BOM 会引入所有 Compose 依赖" | `platform` 只提供约束，不添加任何实际依赖，仍要逐条声明 |
-| "BOM 也管 activity-compose 与 navigation-compose" | 它们属于各自分组，必须单独写版本 |
-| "Kotlin 2.0 还要配 `kotlinCompilerExtensionVersion`" | 该属性被忽略，改由 Kotlin Compose 插件负责，写错只会浪费时间 |
-| "子模块不用加 platform" | 未加 platform 的模块会解析出不同版本，运行时可能 `NoSuchMethodError` |
-| "BOM 里的 material3 一定是稳定版" | BOM 可能指向 alpha/beta 通道，升级前要查映射表确认 |
-| "编译器版本可以比 Kotlin 高或低" | 两者必须同版本演进，错开必然构建失败或出现不可预期的编译错误 |
+| "The BOM brings in all Compose dependencies" | `platform` only provides constraints and adds no actual dependencies; each one must still be declared |
+| "The BOM also manages activity-compose and navigation-compose" | They belong to their own groups and must specify versions separately |
+| "Kotlin 2.0 still needs `kotlinCompilerExtensionVersion`" | That property is ignored and handled by the Kotlin Compose plugin; setting it wrongly only wastes time |
+| "Submodules do not need to add platform" | Modules without platform resolve different versions and may throw `NoSuchMethodError` at runtime |
+| "material3 in the BOM is always stable" | The BOM may point to alpha/beta channels; check the mapping table before upgrading |
+| "The compiler version can be higher or lower than Kotlin" | The two must evolve in the same version; a mismatch inevitably causes build failures or unpredictable compile errors |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能说出 compose BOM 覆盖与不覆盖的依赖各两个。
-- [ ] 能解释 Kotlin 2.0 前后 Compose 编译器接入方式的差异。
-- [ ] 能写出多模块项目中正确声明 `platform` 的位置与原因。
-- [ ] 知道升级 BOM 后要核对哪张映射表、跑哪几类验证。
+- [ ] You can name two dependencies that the compose BOM covers and two that it does not.
+- [ ] You can explain how Compose compiler integration differs before and after Kotlin 2.0.
+- [ ] You can write where to declare `platform` correctly in a multi-module project and explain why.
+- [ ] You know which mapping table to check and which verifications to run after upgrading the BOM.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

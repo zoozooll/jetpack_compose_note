@@ -1,0 +1,198 @@
+---
+title: "Text 与富文本：AnnotatedString 的正确用法"
+sidebar_position: 25
+sidebar_label: "Text 与富文本"
+description: "讲清 AnnotatedString 的构建方式、SpanStyle 与 ParagraphStyle 的分工，以及链接与可点击文本的现代写法。"
+---
+
+# Text 与富文本
+
+> 首页条目：**Text 与富文本 —— AnnotatedString、SpanStyle、ClickableText / LinkAnnotation**
+
+## 一、核心结论
+
+1. 富文本的唯一载体是 `AnnotatedString`，它由纯文本加一串 `Range<SpanStyle>` / `Range<ParagraphStyle>` / `Range<AnnotatedString.Annotation>` 组成。`Text` 有两个重载，传 `String` 走简单路径，传 `AnnotatedString` 才会处理这些区间。
+2. `SpanStyle` 作用于**字符区间**（颜色、字号、字重、背景、下划线），`ParagraphStyle` 作用于**段落**（对齐、行高、缩进）。两者混用是"整段居中却只有半句变红"这类问题的根源。
+3. 可点击文本已从 `ClickableText` 迁移到 `Text` + `LinkAnnotation`：`ClickableText` 在 Compose 1.7 起被标记为废弃，新代码应使用 `addLink(LinkAnnotation.Clickable(...))` 或 `withLink(LinkAnnotation.Url(...))`，这样点击、无障碍与长按选择都能正常工作。
+
+## 二、原理拆解
+
+### AnnotatedString 的三种构建方式
+
+| 方式 | 签名 | 适用 |
+| --- | --- | --- |
+| 直接构造 | `AnnotatedString(text: String, spanStyles: List<Range<SpanStyle>>, paragraphStyles: List<Range<ParagraphStyle>>)` | 区间已知、需要手工拼装 |
+| 构建器 | `buildAnnotatedString { withStyle(...) { append(...) } }` | 绝大多数场景，可读性最好 |
+| 追加链接 | `addLink(LinkAnnotation.Url(url, styles), start, end)` | 富文本内的可点击链接与话题 |
+
+### SpanStyle 常用参数
+
+| 参数 | 类型 | 作用 |
+| --- | --- | --- |
+| `color` | `Color` | 文字颜色 |
+| `fontSize` | `TextUnit` | 字号，`12.sp` 之类 |
+| `fontWeight` | `FontWeight` | 字重，`FontWeight.Bold` |
+| `background` | `Color` | 文字底色，做高亮 |
+| `textDecoration` | `TextDecoration` | 下划线、删除线 |
+| `letterSpacing` | `TextUnit` | 字间距 |
+| `baselineShift` | `BaselineShift` | 上下标，如 `BaselineShift.Superscript` |
+
+### 点击能力的三代方案
+
+| 方案 | 写法 | 状态 |
+| --- | --- | --- |
+| 手动 `pointerInput` + `TextLayoutResult` 命中测试 | 自己算字符偏移 | 可用但繁琐 |
+| `ClickableText` | `ClickableText(text, onClick = { offset -> ... })` | 已废弃，且不支持链接语义与长按选择 |
+| `Text` + `LinkAnnotation` | `withLink(LinkAnnotation.Url(...))` / `addLink(LinkAnnotation.Clickable(...))` | 推荐，自带点击区域、无障碍与样式 |
+
+`LinkAnnotation.Url` 会交给 `LocalUriHandler` 打开外部链接；`LinkAnnotation.Clickable` 用自定义 `tag` 配合 `LinkInteractionListener` 处理内部跳转，例如点击 `#话题` 跳到话题页。
+
+### 为什么富文本要缓存
+
+`buildAnnotatedString` 每次执行都会分配 `AnnotatedString`、区间列表与若干 `SpanStyle`。如果它写在 composable 里直接调用，每次重组（包括父级无关状态变化）都会重建一遍；条目多时是明显的分配源。正确做法是 `remember(text, keyword) { buildHighlighted(text, keyword) }`。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["拿到原始字符串与高亮关键词"] --> B["buildAnnotatedString 构造 AnnotatedString"]
+    B --> C["withStyle 包裹匹配片段<br/>生成 Range 区间"]
+    C --> D{"是否需要可点击"}
+    D -- "是" --> E["addLink 写入 LinkAnnotation"]
+    D -- "否" --> F["只保留 SpanStyle 区间"]
+    E --> G["Text 接收 AnnotatedString"]
+    F --> G
+    G --> H["排版阶段生成 TextLayoutResult"]
+    H --> I["按区间绘制不同样式"]
+    I --> J{"用户是否点到链接区域"}
+    J -- "Url 链接" --> K["交给 LocalUriHandler.openUri"]
+    J -- "Clickable 链接" --> L["回调 LinkInteractionListener<br/>按 tag 分发业务动作"]
+    J -- "未命中" --> M["普通文本，无响应"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例用已废弃的 `ClickableText`，并且在每次重组时重新跑一遍正则构建富文本。
+
+```kotlin
+// 反例：ClickableText 已废弃，且 AnnotatedString 每次重组都重建
+@Composable
+fun BadRichText(text: String, keyword: String, onClickKeyword: () -> Unit) {
+    val annotated = buildAnnotatedString {
+        val start = text.indexOf(keyword)          // 每次重组都执行
+        if (start >= 0) {
+            withStyle(SpanStyle(color = Color.Red, fontWeight = FontWeight.Bold)) {
+                append(text.substring(start, start + keyword.length))
+            }
+        }
+    }
+
+    ClickableText(text = annotated, onClick = { offset -> onClickKeyword() })
+}
+```
+
+正例一用 `buildAnnotatedString` + `withStyle` 做关键词高亮，并用 `remember` 缓存结果。
+
+```kotlin
+// 正例一：高亮与缓存，输入不变就不重建 AnnotatedString
+@Composable
+fun HighlightedText(text: String, keyword: String) {
+    // 颜色属于组合期读取，先取出来再交给 remember，避免在非组合 lambda 里读主题
+    val highlightColor = MaterialTheme.colorScheme.primary
+    val highlightBackground = MaterialTheme.colorScheme.primaryContainer
+
+    val annotated = remember(text, keyword, highlightColor, highlightBackground) {
+        buildAnnotatedString {
+            var cursor = 0
+            while (cursor < text.length) {
+                val start = text.indexOf(keyword, cursor, ignoreCase = true)
+                if (start < 0 || keyword.isEmpty()) {
+                    append(text.substring(cursor))
+                    break
+                }
+                append(text.substring(cursor, start))
+                withStyle(
+                    SpanStyle(
+                        color = highlightColor,
+                        fontWeight = FontWeight.SemiBold,
+                        background = highlightBackground
+                    )
+                ) {
+                    append(text.substring(start, start + keyword.length))
+                }
+                cursor = start + keyword.length
+            }
+        }
+    }
+
+    Text(
+        text = annotated,
+        style = MaterialTheme.typography.bodyLarge,
+        maxLines = 3,
+        overflow = TextOverflow.Ellipsis
+    )
+}
+```
+
+正例二给富文本加两类链接：外部 URL 用 `LinkAnnotation.Url`，内部话题用 `LinkAnnotation.Clickable` 配合自定义样式。
+
+```kotlin
+// 正例二：链接富文本，URL 走系统打开，话题走内部回调
+@Composable
+fun LinkRichText(text: String, onTopicClick: (String) -> Unit) {
+    val topicStyle = TextLinkStyles(
+        style = SpanStyle(
+            color = MaterialTheme.colorScheme.primary,
+            textDecoration = TextDecoration.Underline
+        )
+    )
+
+    val annotated = buildAnnotatedString {
+        append("详见 ")
+        withLink(
+            LinkAnnotation.Url(
+                url = "https://developer.android.com/jetpack/compose",
+                styles = topicStyle
+            )
+        ) {
+            append("官方文档")
+        }
+        append("，或查看 ")
+        val start = length
+        append("#Compose")
+        addLink(
+            LinkAnnotation.Clickable(
+                tag = "topic",
+                styles = topicStyle,
+                linkInteractionListener = LinkInteractionListener { onTopicClick("Compose") }
+            ),
+            start = start,
+            end = length
+        )
+    }
+
+    Text(text = annotated, style = MaterialTheme.typography.bodyMedium)
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| `Text` 传 `String` 与传 `AnnotatedString` 行为一致 | 只有 `AnnotatedString` 会处理区间样式与链接注解 |
+| `SpanStyle` 能做段落对齐 | 对齐、行高、缩进属于 `ParagraphStyle`，要用 `withStyle(ParagraphStyle(...))` |
+| `ClickableText` 是唯一做法 | 已废弃，`LinkAnnotation` 支持点击、无障碍与链接语义 |
+| `append("abc")` 之后再 `withStyle` 能生效 | `withStyle` 只作用于其内部 `append` 的内容，顺序写反就没有效果 |
+| 富文本可以在组合里随手构建 | 每次重组都会分配对象，应 `remember` 关键入参 |
+| `maxLines` 与 `overflow` 对富文本无效 | 对 `AnnotatedString` 同样生效，但截断处的样式不会自动加省略号样式 |
+
+## 六、自测清单
+
+- [ ] 能说出 `AnnotatedString` 由哪几类区间组成，以及 `SpanStyle` 与 `ParagraphStyle` 的分工。
+- [ ] 能用 `buildAnnotatedString` + `withStyle` 写出关键词高亮，并解释为什么要 `remember`。
+- [ ] 知道 `ClickableText` 已废弃，能分别写出 `LinkAnnotation.Url` 与 `LinkAnnotation.Clickable` 的用法。
+- [ ] 能说明 `withLink` / `addLink` 的区间参数含义，避免样式作用到错误位置。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

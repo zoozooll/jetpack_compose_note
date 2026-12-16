@@ -1,131 +1,131 @@
 ---
-title: "derivedStateOf：从其他状态派生，结果不变就不重组"
+title: "derivedStateOf: Derive from Other State and Skip Recomposition When the Result Is Unchanged"
 sidebar_position: 12
 sidebar_label: "derivedStateOf"
-description: "当一个值由多个状态推导而来、而且只在大范围变化时才需要使用时，derivedStateOf 能把高频失效压缩成低频通知。"
+description: "When a value is derived from multiple states and is only needed when it changes infrequently over a large range, derivedStateOf compresses high-frequency invalidations into low-frequency notifications."
 ---
 
 # derivedStateOf
 
-> 首页条目：**derivedStateOf —— 由其他状态派生的状态，减少不必要的重组**
+> Homepage entry: **derivedStateOf — State derived from other state, reducing unnecessary recomposition**
 
-## 一、核心结论
+## 1. Key Takeaways
 
-1. `derivedStateOf { }` 创建一个**派生状态**：它的值是其他状态的函数，并且遵循"依赖变化就重算，但结果与上次相等就不通知读取者"的规则。
-2. 它的价值在于**降频**。典型场景是 `listState.firstVisibleItemIndex > 0`：滚动时索引每帧都在变，但布尔结果只在跨越 0 时翻转一次，读取这个布尔的组件因此只重组两次。
-3. 必须用 `remember` 包住：`val showFab by remember { derivedStateOf { ... } }`。不加 `remember` 每次重组都新建派生对象，缓存与去重全部失效。
+1. `derivedStateOf { }` creates a **derived state**: its value is a function of other states, and it follows the rule "recompute when dependencies change, but do not notify readers if the result equals the previous one".
+2. Its value lies in **reducing frequency**. The typical scenario is `listState.firstVisibleItemIndex > 0`: while scrolling, the index changes every frame, but the boolean result flips only once when it crosses 0, so a component that reads this boolean recomposes only twice.
+3. It must be wrapped in `remember`: `val showFab by remember { derivedStateOf { ... } }`. Without `remember`, a new derived object is created on every recomposition, and both caching and deduplication stop working.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 通知条件
+### 2.1 Notification condition
 
-派生状态的内部逻辑可以概括成三步：
+The internal logic of a derived state can be summarized in three steps:
 
 ```text
-依赖的 State 被写入
-  → 标记派生值失效，但暂不计算
-  → 有人读取派生值时，才重新执行 calculation
-  → 用 equals 比较新旧结果：不同才通知上层读取者
+Dependent State is written
+  → Mark the derived value invalid, but do not compute it yet
+  → Only when someone reads the derived value is calculation re-executed
+  → Compare old and new results with equals: notify upper readers only if they differ
 ```
 
-因此它是**惰性求值 + 结果去重**的组合。这也解释了为什么它读起来像普通变量，却能把"每帧失效"变成"偶尔失效"。
+So it is a combination of **lazy evaluation + result deduplication**. This also explains why it reads like an ordinary variable yet turns "invalidation every frame" into "invalidation once in a while".
 
-### 2.2 与另外两种写法的取舍
+### 2.2 Trade-offs against the other two approaches
 
-| 写法 | 计算时机 | 结果相同时是否重组 | 适用场景 |
+| Approach | When it computes | Recomposition when the result is the same | Suitable scenario |
 | --- | --- | --- | --- |
-| 直接在组合里算 `val x = a && b` | 每次重组都算 | 会，因为读取的是原始状态 | 计算极便宜，且组合频率本来就不高 |
-| `remember(a, b) { a && b }` | 依赖变化时算一次 | 依赖变化就重组，不看结果 | 想避免重复计算昂贵对象 |
-| `remember { derivedStateOf { a && b } }` | 读取时惰性算 | 不会，结果相等则抑制通知 | 依赖高频变化、结果低频变化 |
+| Compute `val x = a && b` directly in composition | Every recomposition | Yes, because it reads the raw state | Computation is extremely cheap and composition frequency is not high anyway |
+| `remember(a, b) { a && b }` | Once whenever dependencies change | Recomputes whenever dependencies change, regardless of the result | Avoiding repeated computation of expensive objects |
+| `remember { derivedStateOf { a && b } }` | Lazily on read | No, equal results suppress notification | Dependencies change at high frequency, results change at low frequency |
 
-关键差别在最后一列：`derivedStateOf` 卡在"结果"这一层做去重，`remember(keys)` 卡在"依赖"这一层。
+The key difference is in the last column: `derivedStateOf` deduplicates at the "result" layer, while `remember(keys)` works at the "dependency" layer.
 
-### 2.3 什么时候不该用
+### 2.3 When not to use it
 
-| 场景 | 更好的做法 |
+| Scenario | Better approach |
 | --- | --- |
-| 数据来自数据库或网络，需要异步 | 在 ViewModel 里用 `Flow.map` / `stateIn` |
-| 过滤、排序大列表 | ViewModel 输出已处理好的列表，避免组合期做重活 |
-| 只是把两个参数拼成字符串 | 直接算，加 `derivedStateOf` 只是多一层间接 |
-| 需要跨界面共享 | 状态属于 ViewModel，不属于某个组合位置 |
+| Data comes from a database or network and needs to be asynchronous | Use `Flow.map` / `stateIn` in the ViewModel |
+| Filtering or sorting a large list | Have the ViewModel output the already-processed list, avoiding heavy work during composition |
+| Just concatenating two parameters into a string | Compute it directly; adding `derivedStateOf` is only an extra layer of indirection |
+| Needs to be shared across screens | The state belongs to the ViewModel, not to a particular composition position |
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["LazyListState 滚动，firstVisibleItemIndex 每帧写入"] --> B["派生态被标记失效"]
-    B --> C{"有组件读取 showFab 吗"}
-    C -- "没有" --> D["不计算，零开销"]
-    C -- "有" --> E["执行 calculation，得到布尔结果"]
-    E --> F{"与上一次结果 equals 相等吗"}
-    F -- "相等" --> G["不通知读取者，不重组"]
-    F -- "不同" --> H["通知读取者所在的重组范围"]
-    H --> I["FloatingActionButton 显示状态切换"]
+    A["LazyListState scrolls, firstVisibleItemIndex is written every frame"] --> B["The derived state is marked invalid"]
+    B --> C{"Does any component read showFab?"}
+    C -- "No" --> D["No computation, zero overhead"]
+    C -- "Yes" --> E["Run calculation and get the boolean result"]
+    E --> F{"Is it equals to the previous result?"}
+    F -- "Equal" --> G["Do not notify readers, no recomposition"]
+    F -- "Different" --> H["Notify the recomposition scope of the readers"]
+    H --> I["FloatingActionButton visibility toggles"]
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From the Problematic Version to the Correct Version
 
-反例一是把高频状态直接读到父级，反例二是漏掉 `remember`。
+Counter-example 1 reads the high-frequency state directly in the parent, and counter-example 2 forgets `remember`.
 
 ```kotlin
-// 反例 1：父级直接读索引，每一帧滚动都让整个界面重组
+// Counter-example 1: the parent reads the index directly, so every scrolling frame recomposes the whole UI
 @Composable
 fun BadNoteList(listState: LazyListState) {
-    // 读取原始状态 → 订阅的是"索引"这个每帧都变的值
+    // Reading the raw state → subscribes to the index, which changes every frame
     val showFab = listState.firstVisibleItemIndex > 0
 
     Box {
-        LazyColumn(state = listState) { items(100) { Text("条目 $it") } }
-        // 每次滚动都会重新执行到这里，虽然结果只有 true / false 两种
+        LazyColumn(state = listState) { items(100) { Text("Item $it") } }
+        // This is re-executed on every scroll, even though the result is only true / false
         if (showFab) FloatingActionButton(onClick = {}) { Text("↑") }
     }
 }
 
-// 反例 2：忘了 remember，派生对象每次重组都重建，缓存与去重全部失效
+// Counter-example 2: remember is missing, so the derived object is rebuilt on every recomposition and both caching and deduplication fail
 @Composable
 fun BadDerived(listState: LazyListState) {
     val showFab = derivedStateOf { listState.firstVisibleItemIndex > 0 }
-    if (showFab.value) Text("已滚动")
+    if (showFab.value) Text("Scrolled")
 }
 ```
 
-正例一：标准的"高频源、低频结果"用法。
+Correct example 1: the standard "high-frequency source, low-frequency result" pattern.
 
 ```kotlin
-// 正例 1：派生布尔值，滚动过程中只在跨越阈值时通知一次
+// Correct example 1: derive a boolean; while scrolling, readers are notified only once when the threshold is crossed
 @Composable
 fun NoteList(listState: LazyListState) {
-    // remember 保证派生对象跨重组复用，结果去重才生效
+    // remember keeps the derived object across recompositions so result deduplication can take effect
     val showFab by remember {
         derivedStateOf { listState.firstVisibleItemIndex > 0 }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(state = listState) {
-            items(100) { index -> Text("条目 $index") }
+            items(100) { index -> Text("Item $index") }
         }
-        // 只有 showFab 真的翻转时才重组这个分支
+        // This branch only recomposes when showFab actually flips
         AnimatedVisibility(
             visible = showFab,
             modifier = Modifier.align(Alignment.BottomEnd),
         ) {
-            FloatingActionButton(onClick = { /* 触发滚动 */ }) { Text("↑") }
+            FloatingActionButton(onClick = { /* trigger scrolling */ }) { Text("↑") }
         }
     }
 }
 ```
 
-正例二演示多状态合成一个派生结果，以及把"计算昂贵或需要共享"的派生下沉到 ViewModel 的写法。
+Correct example 2 demonstrates combining multiple states into one derived result, and pushing "expensive or shared" derivation down into the ViewModel.
 
 ```kotlin
-// 正例 2：三个输入派生一个校验结果，任一输入变化只重算布尔值
+// Correct example 2: three inputs derive one validation result; changing any input only recomputes a boolean
 @Composable
 fun SignUpForm() {
     var email by rememberSaveable { mutableStateOf("") }
     var password by rememberSaveable { mutableStateOf("") }
     var agreed by rememberSaveable { mutableStateOf(false) }
 
-    // 依赖三个状态，但输出只有合法/不合法两种
+    // Depends on three states, but the output is only valid or invalid
     val canSubmit by remember {
         derivedStateOf {
             email.contains("@") && password.length >= 8 && agreed
@@ -136,16 +136,16 @@ fun SignUpForm() {
         TextField(value = email, onValueChange = { email = it })
         TextField(value = password, onValueChange = { password = it })
         Checkbox(checked = agreed, onCheckedChange = { agreed = it })
-        // 按钮只在 canSubmit 翻转时重组，而不是每次按键
-        Button(enabled = canSubmit, onClick = { /* 提交 */ }) { Text("注册") }
+        // The button only recomposes when canSubmit flips, not on every keystroke
+        Button(enabled = canSubmit, onClick = { /* submit */ }) { Text("Sign up") }
     }
 }
 
-// 延伸：跨界面共享或计算昂贵的派生，交给 ViewModel 的 Flow，用 map 加 distinctUntilChanged 去重
+// Extension: derived values that are shared across screens or expensive to compute belong in the ViewModel's Flow, using map plus distinctUntilChanged for deduplication
 class SearchViewModel(private val repository: NoteRepository) : ViewModel() {
     private val keyword = MutableStateFlow("")
 
-    // map + distinctUntilChanged 等价于派生 + 结果去重，但跑在协程里
+    // map + distinctUntilChanged is equivalent to derivation + result deduplication, but runs in a coroutine
     val results: StateFlow<List<Note>> = keyword
         .map { query -> repository.search(query) }
         .distinctUntilChanged()
@@ -154,7 +154,7 @@ class SearchViewModel(private val repository: NoteRepository) : ViewModel() {
     fun onKeywordChange(value: String) { keyword.value = value }
 }
 
-// UI 侧直接消费，组合期不再做任何过滤或排序
+// The UI consumes it directly; no filtering or sorting happens during composition
 @Composable
 fun SearchScreen(viewModel: SearchViewModel = viewModel()) {
     val results by viewModel.results.collectAsStateWithLifecycle()
@@ -162,24 +162,24 @@ fun SearchScreen(viewModel: SearchViewModel = viewModel()) {
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| "所有计算都该用 `derivedStateOf` 包一层" | 结果变化频率与依赖相同时不省任何事，反而多一次读取与比较 |
-| "`derivedStateOf` 不加 `remember` 也能去重" | 每次重组都新建对象，历史结果丢失，去重失效 |
-| "它能让昂贵计算变快" | 它只减少通知次数，计算本身仍在组合期执行；重活应放 ViewModel 或协程 |
-| "可以在 ViewModel 里用它" | 它依赖快照系统与组合，只能在组合作用域内使用；ViewModel 里用 `Flow` |
-| "派生值读取一次就够了，可以放到 effect 里" | effect 读到的是一次性值；需要持续驱动 UI 时，必须在组合中读取 |
-| "`derivedStateOf` 与 `remember(key)` 可以互换" | 前者按结果去重、惰性求值；后者按依赖重算，语义不同 |
+| "Every computation should be wrapped in `derivedStateOf`" | If the result changes at the same frequency as the dependencies, nothing is saved; it only adds one more read and comparison |
+| "`derivedStateOf` deduplicates even without `remember`" | A new object is created on every recomposition, historical results are lost, and deduplication fails |
+| "It makes expensive computations faster" | It only reduces the number of notifications; the computation itself still runs during composition. Heavy work belongs in the ViewModel or a coroutine |
+| "It can be used inside a ViewModel" | It depends on the snapshot system and composition, so it can only be used within a composition scope; use `Flow` in a ViewModel |
+| "Reading the derived value once is enough, so it can go in an effect" | An effect reads a one-time value; to continuously drive the UI it must be read during composition |
+| "`derivedStateOf` and `remember(key)` are interchangeable" | The former deduplicates by result and evaluates lazily; the latter recomputes by dependency. Their semantics differ |
 
-## 六、自测清单
+## 6. Self-Check Checklist
 
-- [ ] 能说出派生状态的三步逻辑，特别是"结果相等则不通知"发生在哪一步。
-- [ ] 能针对 `firstVisibleItemIndex` 场景写出正确的 `remember + derivedStateOf` 组合。
-- [ ] 能区分 `derivedStateOf` 与 `remember(keys)` 在去重维度上的差异。
-- [ ] 能判断哪些派生应该移到 ViewModel 用 `Flow.map` 完成，并说明理由。
+- [ ] You can describe the three-step logic of derived state, especially at which step "equal results suppress notification" happens.
+- [ ] You can write the correct `remember + derivedStateOf` combination for the `firstVisibleItemIndex` scenario.
+- [ ] You can distinguish `derivedStateOf` from `remember(keys)` in terms of the deduplication dimension.
+- [ ] You can judge which derived values should move to the ViewModel and be done with `Flow.map`, and explain why.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

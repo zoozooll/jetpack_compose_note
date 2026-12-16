@@ -1,0 +1,170 @@
+---
+title: "条件请求：ETag / If-None-Match 与 304 的省流量逻辑"
+sidebar_position: 21
+sidebar_label: "条件请求"
+description: "讲清 ETag 与 Last-Modified 两类验证器、If-None-Match / If-Modified-Since 的发送时机，以及 304 响应如何复用旧响应体。"
+---
+
+# 条件请求
+
+> 首页条目：**条件请求 —— ETag / If-None-Match、Last-Modified / If-Modified-Since、304**
+
+## 一、核心结论
+
+1. 条件请求的本质是"**先问有没有变，没变就别传 body**"：客户端带上 `If-None-Match: "etag值"` 或 `If-Modified-Since: <日期>`，服务端若判定未变就回 **304 Not Modified**，响应没有 body，只有少量头。
+2. OkHttp **在启用 `Cache` 时会自动完成这一切**：`CacheStrategy` 从缓存的响应头里取出 `ETag` / `Last-Modified` 生成条件请求头，拿到 304 后调用 `cache.update()` 刷新元数据并返回旧 body，业务层完全无感。
+3. 没有 `Cache` 时条件请求必须自己实现，且要注意 **304 不能有 body**、必须合并新的 `Cache-Control` / `ETag` / `Date`，否则下次校验的基准就错了。
+
+## 二、原理拆解
+
+两类验证器（validator）的区别：
+
+| 验证器 | 对应请求头 | 比较方式 | 精度 | 说明 |
+| --- | --- | --- | --- | --- |
+| `ETag`（强） | `If-None-Match` | 逐字节完全相等 | 精确 | 最可靠，服务端可控 |
+| `ETag`（弱，`W/"..."`） | `If-None-Match` | 语义等价即可 | 精确 | 允许内容等价但字节不同的资源 |
+| `Last-Modified` | `If-Modified-Since` | 时间比较 | **秒级** | 一秒内多次修改会漏判 |
+
+相关头与状态码的完整语义：
+
+| 名称 | 方向 | 语义 |
+| --- | --- | --- |
+| `ETag` | 响应 | 该响应表示的实体标签，`W/` 前缀表示弱验证器 |
+| `Last-Modified` | 响应 | 资源最后修改时间，HTTP-date 格式（GMT） |
+| `If-None-Match` | 请求 | 多个 ETag 可用逗号分隔；`*` 表示"只要存在就不返回" |
+| `If-Modified-Since` | 请求 | 仅在无 `ETag` 时作为兜底；与 `If-None-Match` 同时出现时后者优先 |
+| `If-Match` | 请求 | 用于写操作，条件不满足回 **412 Precondition Failed** |
+| `If-Range` | 请求 | 断点续传用，验证器不匹配则回 200 全量 |
+| `304 Not Modified` | 响应 | 无 body，必须保留原缓存的 `ETag`、`Date`、`Cache-Control` 更新 |
+| `412 Precondition Failed` | 响应 | `If-Match` / `If-Unmodified-Since` 校验失败 |
+
+OkHttp 里对应的实现位置：
+
+```kotlin
+// CacheStrategy.Factory 中生成条件请求头（简化）
+if (etag != null) {
+  conditionalRequestBuilder.header("If-None-Match", etag)
+} else if (lastModified != null) {
+  conditionalRequestBuilder.header("If-Modified-Since", lastModifiedString)
+}
+```
+
+两个容易忽略的规则：
+
+- 请求或响应带 `Cache-Control: no-store` 时，OkHttp 既**不写缓存**也**不发条件请求**，直接每次全量下载。
+- `onlyIfCached()` 时不会发条件请求：缓存过期就直接返回 `504 Unsatisfiable Request`。
+
+## 三、执行流程图
+
+```mermaid
+sequenceDiagram
+    participant App as 业务层
+    participant CI as CacheInterceptor
+    participant ST as 本地缓存
+    participant S as 服务器
+
+    App->>CI: GET /articles
+    CI->>ST: 读取缓存条目 取得 ETag 与 Date
+    CI->>CI: 判断已过期 需要校验
+    CI->>S: GET 带 If-None-Match
+    alt 内容未变化
+        S-->>CI: 304 Not Modified 无 body
+        CI->>ST: cache.update 合并新的响应头
+        CI-->>App: 返回缓存 body 且 networkResponse 为 304
+    else 内容已变化
+        S-->>CI: 200 全新 body 与新 ETag
+        CI->>ST: 覆盖写入缓存
+        CI-->>App: 返回新响应
+    end
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例：不开缓存，每次拉全量数据后自己比较内容哈希，白白消耗流量与流量费。
+
+```kotlin
+// 反例：自己算哈希做"伪条件请求"
+fun loadArticle(id: String, oldHash: String?): String {
+    val body = client.newCall(Request.Builder().url("$BASE/articles/$id").build())
+        .execute().use { it.body!!.string() }        // 每次都下载完整 JSON
+    val newHash = body.hashCode().toString()
+    return if (newHash == oldHash) "" else body      // 省下的只有内存，没省流量
+}
+```
+
+正例一：启用 `Cache`，让 OkHttp 自动发条件请求，业务层只需关心响应。
+
+```kotlin
+// 正例一：服务端下发 ETag，客户端零改造即可收到 304
+val client = OkHttpClient.Builder()
+    .cache(Cache(File(context.cacheDir, "http_cache"), 10L * 1024 * 1024))
+    .build()
+
+fun loadArticle(id: String): String {
+    val response = client.newCall(
+        Request.Builder().url("$BASE/articles/$id").build()
+    ).execute()
+    response.use {
+        // 304 时 OkHttp 返回的是缓存 body，同时 networkResponse.code 为 304
+        val fromCache = it.cacheResponse != null
+        val revalidated = it.networkResponse?.code == 304
+        log("fromCache=$fromCache, revalidated=$revalidated")
+        return it.body?.string().orEmpty()
+    }
+}
+```
+
+正例二：没有磁盘缓存（例如只要最新数据）时，自己维护 ETag 并发条件请求。
+
+```kotlin
+// 正例二：手写条件请求，304 时直接复用本地副本
+class EtagStore(private val prefs: SharedPreferences) {
+    fun get(url: String): String? = prefs.getString("etag:$url", null)
+    fun put(url: String, etag: String?) {
+        if (etag == null) return
+        prefs.edit().putString("etag:$url", etag).apply()
+    }
+}
+
+fun fetchWithEtag(url: String, localJson: String?): String? {
+    val etag = etagStore.get(url)
+    val request = Request.Builder()
+        .url(url)
+        .apply { if (etag != null && localJson != null) header("If-None-Match", etag) }
+        .build()
+
+    client.newCall(request).execute().use { response ->
+        return when {
+            // 304 没有 body，必须用本地副本，否则会拿到空字符串
+            response.code == 304 -> localJson
+            response.isSuccessful -> {
+                etagStore.put(url, response.header("ETag"))
+                response.body?.string()
+            }
+            else -> null
+        }
+    }
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 304 时去读 `response.body` | 304 没有 body，`body` 可能为 null 或长度为 0，必须复用本地副本 |
+| 把 `Last-Modified` 当精确验证器 | 它只有秒级精度，同一秒内多次修改会被判定"未变化"，能拿到 `ETag` 就不要只依赖它 |
+| 发条件请求时同时写两个头却不一致 | 两者同时存在时 `If-None-Match` 优先，`If-Modified-Since` 仅在无 `ETag` 时生效 |
+| 收到 304 后不更新 `Cache-Control` 与 `Date` | 304 会带新的缓存控制头，不合并就会立刻再次过期、反复校验 |
+| 认为 304 一定是"省流量成功" | 若缓存里没存 body（例如 `no-store`），304 后无内容可用，等于拿不到数据 |
+| 用 `If-Match` 做查询 | `If-Match` 用于写操作的乐观锁，失败返回 412，不用于 GET 的缓存校验 |
+
+## 六、自测清单
+
+- [ ] 能写出 `If-None-Match` 与 `If-Modified-Since` 的取值来源与发送时机。
+- [ ] 能说明 304 响应为什么不能有 body，以及此时客户端应该返回什么。
+- [ ] 知道 OkHttp 在启用 `Cache` 后会自动生成条件请求头，并能在 `networkResponse.code` 上观察到 304。
+- [ ] 能解释 `no-store` 为什么会让条件请求彻底失效。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

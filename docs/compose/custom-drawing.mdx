@@ -1,95 +1,95 @@
 ---
-title: "自定义绘制：Canvas、drawBehind 与 DrawScope 的正确分工"
+title: "Custom Drawing: Correct Division of Labor Between Canvas, drawBehind, and DrawScope"
 sidebar_position: 45
-sidebar_label: "自定义绘制"
-description: "绘制应放在 DrawScope 里而不是组合阶段，drawWithCache 缓存 Path 与 Brush，把动画状态读进 draw lambda 就能只重绘不重组。"
+sidebar_label: "Custom Drawing"
+description: "Drawing should live in DrawScope rather than the composition phase; drawWithCache caches Path and Brush, and reading animation state inside the draw lambda gives redraw-only without recomposition."
 ---
 
-# 自定义绘制
+# Custom Drawing
 
-> 首页条目：**自定义绘制 —— Canvas、drawBehind、Path、Brush、DrawScope，能重绘就别重组**
+> Home entry: **Custom Drawing — Canvas, drawBehind, Path, Brush, DrawScope; redraw before you recompose**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. 绘制入口有三个层次：`Canvas(modifier) { }` 适合整块自绘区域；`Modifier.drawBehind { }` 在内容**下方**画装饰；`Modifier.drawWithContent { drawContent() }` 可在内容**上方**叠加。三者拿到的都是 `DrawScope`，坐标单位是 px。
-2. 只要把状态读取写在 draw lambda **内部**，状态变化就只触发**重绘**，不触发重组与重新布局。这是 Compose 里最便宜的一类动画，也是 `animateFloatAsState` 配 `drawBehind` 的常见组合。
-3. `Path`、`Brush`、`Paint` 这类对象不要在 draw lambda 里每次新建。用 `Modifier.drawWithCache` 把构造过程缓存起来，只在尺寸或依赖变化时重建。
+1. There are three levels of drawing entry points: `Canvas(modifier) { }` suits a self-drawn region; `Modifier.drawBehind { }` draws decorations **below** the content; `Modifier.drawWithContent { drawContent() }` can overlay **above** the content. All three receive a `DrawScope` whose coordinate unit is px.
+2. As long as state is read **inside** the draw lambda, state changes trigger only **redraw**, not recomposition or relayout. This is the cheapest kind of animation in Compose, and it is the common pairing of `animateFloatAsState` with `drawBehind`.
+3. Objects such as `Path`, `Brush`, and `Paint` should not be created anew in every draw lambda. Use `Modifier.drawWithCache` to cache their construction, rebuilding only when size or dependencies change.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 2.1 四个绘制修饰符的差异
+### 2.1 Differences among the four draw modifiers
 
-| API | 绘制时机 | 能否读尺寸 | 是否缓存对象 | 适合 |
+| API | Draw timing | Can read size | Caches objects | Suitable for |
 | --- | --- | --- | --- | --- |
-| `Modifier.drawBehind` | 内容之后、背景之上（视觉在内容下方） | 是，`size` | 否 | 分隔线、网格、背景图形 |
-| `Modifier.drawWithContent` | 包住内容，需自己调 `drawContent()` | 是 | 否 | 前景遮罩、边框、水印 |
-| `Modifier.drawWithCache` | 同 `drawBehind`，但提供缓存块 | 是，缓存块内有 `size` | 是 | 渐变 Brush、复杂 Path |
-| `Canvas { }` | 等同于带 `drawBehind` 的占位组件 | 是 | 否 | 图表、自定义图形主体 |
+| `Modifier.drawBehind` | After the content, above the background (visually below the content) | Yes, `size` | No | Dividers, grids, background shapes |
+| `Modifier.drawWithContent` | Wraps the content; you must call `drawContent()` yourself | Yes | No | Foreground overlays, borders, watermarks |
+| `Modifier.drawWithCache` | Same as `drawBehind`, but provides a cache block | Yes, `size` inside the cache block | Yes | Gradient Brush, complex Path |
+| `Canvas { }` | Equivalent to a placeholder composable with `drawBehind` | Yes | No | Charts, custom graphic bodies |
 
-`Canvas` 内部就是一个 `Spacer(modifier.drawBehind(onDraw))`，所以它的尺寸完全由外部 `Modifier` 决定，`fillMaxWidth()`、`size(200.dp)` 必须显式给。
+`Canvas` is internally just a `Spacer(modifier.drawBehind(onDraw))`, so its size is entirely determined by the external `Modifier`; `fillMaxWidth()` or `size(200.dp)` must be given explicitly.
 
-### 2.2 DrawScope 常用 API
+### 2.2 Common DrawScope APIs
 
-| 能力 | 签名要点 | 注意 |
+| Capability | Signature highlights | Notes |
 | --- | --- | --- |
-| 画线 | `drawLine(color, start, end, strokeWidth, cap, pathEffect)` | 坐标是 `Offset`，单位 px |
-| 画圆 | `drawCircle(color, radius, center)` | `center` 默认 `this.center` |
-| 画矩形 | `drawRect(color, topLeft, size, style)` | `style` 可传 `Stroke(width)` |
-| 画路径 | `drawPath(path, color, style)` | `path` 需要提前构建 |
-| 画弧 | `drawArc(color, startAngle, sweepAngle, useCenter, topLeft, size)` | 角度为度，0 度指向三点钟 |
-| 画文字 | `drawText(textMeasurer, text, topLeft)` | 需先 `rememberTextMeasurer()` |
-| 画图片 | `drawImage(image, dstSize, …)` | 与 `painter` 互转需注意密度 |
+| Draw line | `drawLine(color, start, end, strokeWidth, cap, pathEffect)` | Coordinates are `Offset` in px |
+| Draw circle | `drawCircle(color, radius, center)` | `center` defaults to `this.center` |
+| Draw rectangle | `drawRect(color, topLeft, size, style)` | `style` can be `Stroke(width)` |
+| Draw path | `drawPath(path, color, style)` | `path` must be built beforehand |
+| Draw arc | `drawArc(color, startAngle, sweepAngle, useCenter, topLeft, size)` | Angles are in degrees; 0 degrees points to three o'clock |
+| Draw text | `drawText(textMeasurer, text, topLeft)` | Requires `rememberTextMeasurer()` first |
+| Draw image | `drawImage(image, dstSize, …)` | Converting to/from `painter` requires attention to density |
 
-### 2.3 为什么"读状态的位置"决定性能
+### 2.3 Why the "place where state is read" determines performance
 
-快照系统会记录**在哪个阶段**读取了哪个状态。在组合阶段读，状态变化即失效组合，走完整的组合—布局—绘制；在布局阶段读，只失效布局；在绘制阶段读，只失效绘制。因此：
-
-```kotlin
-val progress by animateFloatAsState(targetValue = value)  // 组合阶段读，每帧重组
-```
-
-与
+The snapshot system records **in which phase** each state was read. Read during composition → state change invalidates composition and runs the full composition–layout–draw pipeline; read during layout → invalidates only layout; read during draw → invalidates only draw. Therefore:
 
 ```kotlin
-val progress = animateFloatAsState(targetValue = value)   // 组合阶段不读 value
-drawBehind { drawArc(..., sweepAngle = 360f * progress.value) }  // 绘制阶段读
+val progress by animateFloatAsState(targetValue = value)  // Read in composition, recomposes every frame
 ```
 
-后者在动画期间一帧都不重组。这是自定义绘制最重要的性能技巧。
+versus
 
-### 2.4 Path 与 Brush 的构造成本
+```kotlin
+val progress = animateFloatAsState(targetValue = value)   // value is not read during composition
+drawBehind { drawArc(..., sweepAngle = 360f * progress.value) }  // Read during draw
+```
 
-`Path` 是原生对象，每次 `Path()` 都涉及 JNI 分配；`Brush.linearGradient(...)` 每次调用会创建着色器。放在 `draw` 里等于每帧重建，在滚动或动画中非常明显。`drawWithCache` 的缓存块在没有尺寸或 key 变化时不会重新执行，正好用来放这些对象。
+The latter never recomposes during the animation. This is the most important performance technique for custom drawing.
 
-## 三、执行流程图
+### 2.4 Construction cost of Path and Brush
+
+`Path` is a native object; every `Path()` call involves a JNI allocation. Each `Brush.linearGradient(...)` call creates a shader. Putting them in `draw` means rebuilding every frame, which is very noticeable during scrolling or animation. The cache block of `drawWithCache` does not re-execute unless size or keys change, which makes it the right place for these objects.
+
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["动画状态值变化"] --> B{"状态在哪里被读取"}
-    B -- "组合阶段" --> C["组合失效，重新执行 Composable"]
-    C --> D["布局重新测量"]
-    D --> E["绘制重新执行"]
-    B -- "draw lambda 内" --> F["仅绘制阶段失效"]
+    A["Animation state value changes"] --> B{"Where is the state read?"}
+    B -- "Composition phase" --> C["Composition invalidated; re-execute Composable"]
+    C --> D["Layout re-measures"]
+    D --> E["Draw re-executes"]
+    B -- "Inside draw lambda" --> F["Only draw phase invalidated"]
     F --> E
-    E --> G{"是否使用 drawWithCache"}
-    G -- "是" --> H["复用缓存块中的 Path 与 Brush"]
-    G -- "否" --> I["每次重新构造绘制对象"]
-    H --> J["DrawScope 提交绘制指令"]
+    E --> G{"Is drawWithCache used?"}
+    G -- "Yes" --> H["Reuse Path and Brush from the cache block"]
+    G -- "No" --> I["Reconstruct draw objects every time"]
+    H --> J["DrawScope submits draw commands"]
     I --> J
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Problematic to Correct
 
-反例把动画值读在组合层，且在每帧里新建 `Path` 与 `Brush`，一次动画跑出满额重组加大量对象分配。
+The counterexample reads the animated value at the composition level and creates a new `Path` and `Brush` on every frame, turning one animation into full recomposition plus heavy object allocation.
 
 ```kotlin
-// 反例：组合阶段读动画值 + draw 内新建对象，双重浪费
+// Counterexample: reading the animated value in composition + new objects inside draw, a double waste
 @Composable
 fun BadRing(progressTarget: Float, modifier: Modifier = Modifier) {
-    val progress by animateFloatAsState(targetValue = progressTarget) // 每帧重组
+    val progress by animateFloatAsState(targetValue = progressTarget) // Recomposition every frame
     Canvas(modifier = modifier.size(120.dp)) {
-        val brush = Brush.sweepGradient(listOf(Color.Cyan, Color.Magenta)) // 每帧新建
-        val path = Path().apply {                                     // 每帧新建
+        val brush = Brush.sweepGradient(listOf(Color.Cyan, Color.Magenta)) // New every frame
+        val path = Path().apply {                                     // New every frame
             addArc(Rect(0f, 0f, size.width, size.height), -90f, 360f * progress)
         }
         drawPath(path, brush)
@@ -97,10 +97,10 @@ fun BadRing(progressTarget: Float, modifier: Modifier = Modifier) {
 }
 ```
 
-正例一：动画值延迟到绘制阶段读取，用 `drawWithCache` 缓存 Brush 与 Path，实现动画期间零重组。
+Correct example 1 defers reading the animated value to the draw phase and caches Brush and Path with `drawWithCache`, achieving zero recomposition during the animation.
 
 ```kotlin
-// 正例 1：绘制阶段读值 + 缓存对象
+// Correct example 1: read the value in the draw phase + cache objects
 @Composable
 fun RingProgress(
     progressTarget: Float,
@@ -108,7 +108,7 @@ fun RingProgress(
     trackColor: Color = Color(0xFF2A2A2A),
     brushColors: List<Color> = listOf(Color.Cyan, Color.Magenta),
 ) {
-    // 只拿到 State 对象，组合阶段不读 value
+    // Only hold the State object; value is not read during composition
     val progress = animateFloatAsState(targetValue = progressTarget, label = "ring")
 
     Box(
@@ -117,7 +117,7 @@ fun RingProgress(
             .drawWithCache {
                 val stroke = 12.dp.toPx()
                 val bounds = Rect(stroke / 2, stroke / 2, size.width - stroke / 2, size.height - stroke / 2)
-                // 尺寸或配色变化时才重建，动画帧不会进入这里
+                // Rebuilt only when size or colors change; animation frames never enter here
                 val brush = Brush.sweepGradient(brushColors)
                 onDrawBehind {
                     drawArc(
@@ -129,7 +129,7 @@ fun RingProgress(
                         size = bounds.size,
                         style = Stroke(width = stroke),
                     )
-                    // 在绘制阶段读取 progress.value，只触发重绘
+                    // Read progress.value in the draw phase; triggers redraw only
                     val path = Path().apply {
                         addArc(bounds, -90f, 360f * progress.value.coerceIn(0f, 1f))
                     }
@@ -140,10 +140,10 @@ fun RingProgress(
 }
 ```
 
-正例二：用 `drawBehind` 画虚线分隔与刻度，注意 `PathEffect` 也需要缓存。
+Correct example 2 uses `drawBehind` to draw a dashed divider and ticks; note that `PathEffect` must be cached as well.
 
 ```kotlin
-// 正例 2：轻量装饰绘制，坐标基于 size 自适应
+// Correct example 2: lightweight decorative drawing with coordinates adaptive to size
 @Composable
 fun RulerStrip(modifier: Modifier = Modifier, tickCount: Int = 20) {
     val tickColor = MaterialTheme.colorScheme.outline
@@ -177,26 +177,26 @@ fun RulerStrip(modifier: Modifier = Modifier, tickCount: Int = 20) {
 }
 ```
 
-需要画文字时，先 `rememberTextMeasurer()`，把 `measure` 的结果在缓存块里算好，避免每帧排版。
+When you need to draw text, call `rememberTextMeasurer()` first and compute the `measure` result inside the cache block to avoid layout on every frame.
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| "用 `by animateFloatAsState` 更简洁" | `by` 委托会在组合阶段读取，导致每帧重组；动画只驱动绘制时应持 `State` 再在 draw 里读 |
-| "`Canvas` 不写尺寸也会铺满" | `Canvas` 是 `Spacer` 加绘制，未给约束时尺寸为零，画不出来 |
-| "`drawBehind` 画在内容上方" | 它画在内容**下方**，要做前景叠加必须用 `drawWithContent` 并自己调 `drawContent()` |
-| "在 draw 里 new Path 无所谓" | 每帧分配原生对象会带来 GC 压力与掉帧，复杂路径必须放进 `drawWithCache` |
-| "draw 里可以用 dp 直接写坐标" | DrawScope 坐标是 px，混用 dp 会导致不同密度下错位，需 `toPx()` |
-| "`drawWithContent` 忘了调 `drawContent` 只是少画" | 子内容会整块消失，这是最常见的"内容不见了"原因 |
+| "Using `by animateFloatAsState` is more concise" | The `by` delegate reads during composition, causing recomposition every frame; when animation only drives drawing, hold the `State` and read it in draw |
+| "`Canvas` fills the space even without a size" | `Canvas` is a `Spacer` plus drawing; without constraints its size is zero and nothing is drawn |
+| "`drawBehind` draws above the content" | It draws **below** the content; for foreground overlays you must use `drawWithContent` and call `drawContent()` yourself |
+| "Creating a new Path in draw is no big deal" | Allocating native objects every frame adds GC pressure and dropped frames; complex paths must go inside `drawWithCache` |
+| "Draw coordinates can be written directly in dp" | DrawScope coordinates are px; mixing in dp causes misalignment at different densities — use `toPx()` |
+| "Forgetting `drawContent` in `drawWithContent` just draws less" | The child content disappears entirely; this is the most common cause of "content is missing" |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能说出 `drawBehind`、`drawWithContent`、`drawWithCache`、`Canvas` 四者的差异与选型。
-- [ ] 能解释为什么把 `animateFloatAsState` 的值读在 draw lambda 里可以避免重组。
-- [ ] 能写出一个缓存 `Brush` 与 `Path` 的 `drawWithCache` 片段，并说明缓存失效条件。
-- [ ] 知道 `DrawScope` 的坐标单位是 px，并能正确把 dp 转成 px 使用。
+- [ ] You can explain the differences and selection criteria among `drawBehind`, `drawWithContent`, `drawWithCache`, and `Canvas`.
+- [ ] You can explain why reading the `animateFloatAsState` value inside the draw lambda avoids recomposition.
+- [ ] You can write a `drawWithCache` snippet that caches `Brush` and `Path`, and state the cache invalidation conditions.
+- [ ] You know `DrawScope` coordinates are in px, and can correctly convert dp to px for use.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)

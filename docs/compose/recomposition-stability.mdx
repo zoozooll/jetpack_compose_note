@@ -1,42 +1,42 @@
 ---
-title: "重组稳定性：stable / immutable 与 @Stable"
+title: "Recomposition Stability: stable / immutable and @Stable"
 sidebar_position: 41
-sidebar_label: "重组稳定性"
-description: "讲清 Compose 编译器如何推断类型稳定性、不稳定参数为何导致子项无法跳过重组，以及三种修正手段。"
+sidebar_label: "Recomposition Stability"
+description: "Explains how the Compose compiler infers type stability, why unstable parameters prevent children from skipping recomposition, and the three ways to fix it."
 ---
 
-# 重组稳定性
+# Recomposition Stability
 
-> 首页条目：**重组稳定性 —— stable / immutable、@Stable、避免不稳定参数导致全量重组**
+> Home entry: **Recomposition Stability — stable / immutable, @Stable, and avoiding full recomposition caused by unstable parameters**
 
-## 一、核心结论
+## 1. Core Conclusions
 
-1. 一个可组合项能否"跳过重组"，取决于它的**每个参数是否稳定**：只要有一个参数被编译器判定为 unstable，这个函数就整体变成不可跳过，父项每次重组都会连带执行它——哪怕参数值根本没变。
-2. 注解分两种语义：`@Immutable` 承诺"实例创建后所有属性永不变化"，`@Stable` 承诺"属性变化会通知（如 `mutableStateOf`），且 `equals` 与属性一致"。误用 `@Immutable` 修饰带 `mutableStateOf` 的类，会让 Compose **永久跳过该更新**，界面卡住不动。
-3. `List` / `Map` / `Set` 这三个接口在编译器眼里都是 unstable（实现类可能是 `MutableList`），`data class` 里只要出现 `val items: List<X>` 整类就不再稳定。修正方式只有三条：换成 `kotlinx.collections.immutable` 的不可变集合、加注解、或改传 `( ) -> Unit` 与基本类型。
+1. Whether a composable can "skip recomposition" depends on **whether each of its parameters is stable**: as long as a single parameter is judged unstable by the compiler, the whole function becomes non-skippable, and it runs whenever its parent recomposes—even if the parameter values have not changed at all.
+2. The annotations carry two different meanings: `@Immutable` promises that "all properties of an instance never change after creation", while `@Stable` promises that "property changes are notified (e.g. via `mutableStateOf`), and `equals` is consistent with the properties". Misusing `@Immutable` on a class that contains `mutableStateOf` makes Compose **permanently skip that update**, freezing the UI.
+3. The three interfaces `List` / `Map` / `Set` are all unstable in the eyes of the compiler (their implementations may be `MutableList`); a `data class` with a `val items: List<X>` property is no longer stable as a whole. There are only three fixes: switch to immutable collections from `kotlinx.collections.immutable`, add an annotation, or pass `( ) -> Unit` and primitives instead.
 
-## 二、原理拆解
+## 2. How It Works
 
-### 编译器如何判定稳定
+### How the Compiler Determines Stability
 
-| 条件 | 结论 |
+| Condition | Conclusion |
 | --- | --- |
-| 所有属性都是 `val`，且类型本身稳定 | 稳定 |
-| 存在 `var` 属性（哪怕没有 `mutableStateOf`） | 不稳定 |
-| 属性类型是 `List` / `Set` / `Map` 接口 | 不稳定 |
-| 属性类型 `Flow` / `State` | `State` 稳定，裸 `Flow` 不稳定 |
-| 来自未启用 Compose 编译器模块的类 | 无法推断，按不稳定处理 |
-| 泛型类型参数 `T` 未加 `@Stable` 约束 | 不稳定 |
+| All properties are `val` and their types are themselves stable | Stable |
+| Any `var` property exists (even without `mutableStateOf`) | Unstable |
+| A property type is the `List` / `Set` / `Map` interface | Unstable |
+| Property type `Flow` / `State` | `State` is stable; a bare `Flow` is unstable |
+| Classes from modules that do not enable the Compose compiler | Cannot be inferred; treated as unstable |
+| Generic type parameter `T` without a `@Stable` constraint | Unstable |
 
-### 两种注解的语义差别
+### Semantic Difference Between the Two Annotations
 
-| 注解 | 承诺内容 | 用错后果 |
+| Annotation | What It Promises | Cost of Misuse |
 | --- | --- | --- |
-| `@Immutable` | 实例创建后所有公开属性永不改变，`equals` 可安全比较 | 修饰了会变的对象 → Compose 认为值永远没变，跳过更新导致界面不刷新 |
-| `@Stable` | 属性可以变，但变化会通过 `State` 通知，`equals` 与属性保持一致 | 修饰了 `equals` 不一致的类 → 该跳过的没跳过，或该更新的被跳过 |
-| 都不加 | 由编译器推断 | 含 `List` 参数时推断为 unstable |
+| `@Immutable` | After an instance is created, none of its public properties ever change; `equals` can be compared safely | Applied to an object that changes → Compose thinks the value never changed and skips updates, so the UI stops refreshing |
+| `@Stable` | Properties may change, but changes are notified through `State`, and `equals` stays consistent with the properties | Applied to a class with inconsistent `equals` → updates that should be skipped are not, or updates that should happen are skipped |
+| Neither | Inferred by the compiler | With a `List` parameter, inferred as unstable |
 
-`@Stable` 的典型合法用法是自己实现"可观察集合"或"状态持有者"：
+A typical legitimate use of `@Stable` is implementing your own "observable collection" or "state holder":
 
 ```kotlin
 @Stable
@@ -47,53 +47,53 @@ class SearchUiState(private val query: MutableState<String>) {
 }
 ```
 
-### 稳定性配置与编译器报告
+### Stability Configuration and Compiler Reports
 
-| 手段 | 做法 | 适用 |
+| Approach | How | When to Use |
 | --- | --- | --- |
-| 不可变集合 | 用 `kotlinx.collections.immutable` 的 `ImmutableList` / `persistentListOf()` | 业务数据类里带集合 |
-| 注解 | 给数据类加 `@Immutable` 或 `@Stable` | 类确实符合契约 |
-| 稳定性配置文件 | `composeCompiler { stabilityConfigurationFile = ... }` 列出信任的类 | 第三方库类型无法改代码 |
-| 编译器报告 | `reportsDestination` 生成 `*-composables.txt` / `*-classes.txt` | 定位到底哪个类 unstable、哪个函数不可跳过 |
+| Immutable collections | Use `ImmutableList` / `persistentListOf()` from `kotlinx.collections.immutable` | Domain data classes that contain collections |
+| Annotations | Add `@Immutable` or `@Stable` to the data class | The class truly satisfies the contract |
+| Stability configuration file | `composeCompiler { stabilityConfigurationFile = ... }` lists trusted classes | Third-party library types whose source you cannot change |
+| Compiler reports | `reportsDestination` generates `*-composables.txt` / `*-classes.txt` | Pinpoint which class is unstable and which function is non-skippable |
 
-## 三、执行流程图
+## 3. Execution Flow
 
 ```mermaid
 flowchart TD
-    A["Compose 编译器扫描可组合项签名"] --> B["对每个参数类型做稳定性推断"]
-    B --> C{"类型是本模块可推断的吗"}
-    C -- "否 如第三方库" --> D["查稳定性配置文件"]
-    D --> E{"配置文件里声明为 stable 吗"}
-    E -- "是" --> F["标记稳定"]
-    E -- "否" --> G["标记不稳定"]
-    C -- "是" --> H{"所有属性都是 val 且类型稳定吗"}
-    H -- "是" --> F
-    H -- "否" --> I{"有 @Immutable 或 @Stable 注解吗"}
-    I -- "有" --> F
-    I -- "无" --> G
-    F --> J{"全部参数都稳定"}
-    J -- "是" --> K["函数标记为 skippable"]
-    J -- "否" --> L["函数不可跳过 父项重组必然执行它"]
-    K --> M["重组时逐个比较参数 equals"]
-    M --> N{"所有参数相等"}
-    N -- "是" --> O["跳过本次重组 不执行函数体"]
-    N -- "否" --> P["执行函数体并更新节点"]
+    A["Compose compiler scans composable signatures"] --> B["Infer stability for each parameter type"]
+    B --> C{"Can the type be inferred in this module?"}
+    C -- "No, e.g. third-party library" --> D["Look up the stability configuration file"]
+    D --> E{"Declared stable in the config file?"}
+    E -- "Yes" --> F["Mark as stable"]
+    E -- "No" --> G["Mark as unstable"]
+    C -- "Yes" --> H{"Are all properties val with stable types?"}
+    H -- "Yes" --> F
+    H -- "No" --> I{"Has @Immutable or @Stable annotation?"}
+    I -- "Yes" --> F
+    I -- "No" --> G
+    F --> J{"Are all parameters stable?"}
+    J -- "Yes" --> K["Mark function as skippable"]
+    J -- "No" --> L["Function is not skippable; parent recomposition always invokes it"]
+    K --> M["On recomposition, compare each parameter with equals"]
+    M --> N{"Are all parameters equal?"}
+    N -- "Yes" --> O["Skip this recomposition; do not execute the function body"]
+    N -- "No" --> P["Execute the function body and update nodes"]
     L --> P
 ```
 
-## 四、代码：从问题写法到正确写法
+## 4. Code: From Bad to Good
 
-反例的数据类里有 `var` 与 `MutableList`，导致接收它的组件每次都不可跳过。
+The bad example's data class has `var` and `MutableList`, so any component that receives it becomes non-skippable every time.
 
 ```kotlin
-// 反例：var 属性 + MutableList → 编译器判定 unstable
+// Bad example: var property + MutableList → compiler judges it unstable
 data class BadArticle(
-    var title: String,                       // var 直接判为不稳定
-    val tags: MutableList<String>            // 可变集合，同样不稳定
+    var title: String,                       // var is immediately treated as unstable
+    val tags: MutableList<String>            // mutable collection, also unstable
 )
 
 @Composable
-fun BadArticleCard(article: BadArticle) {    // 该函数不可跳过
+fun BadArticleCard(article: BadArticle) {    // this function is not skippable
     Column {
         Text(article.title)
         Text(article.tags.joinToString())
@@ -102,16 +102,16 @@ fun BadArticleCard(article: BadArticle) {    // 该函数不可跳过
 
 @Composable
 fun BadFeed(articles: List<BadArticle>) {
-    // 父项每次重组，所有卡片都会重新执行
+    // every time the parent recomposes, all cards execute again
     Column { articles.forEach { BadArticleCard(it) } }
 }
 ```
 
-正例一把可变字段换成不可变集合与 `val`，让编译器直接推断为稳定。
+Good example 1 replaces mutable fields with immutable collections and `val`, letting the compiler infer stability directly.
 
 ```kotlin
-// 正例一：全 val + 不可变集合 → 自动推断 stable
-// 需要依赖 androidx.compose.runtime 侧的 kotlinx-collections-immutable
+// Good example 1: all vals + immutable collections → automatically inferred as stable
+// Requires the kotlinx-collections-immutable dependency alongside androidx.compose.runtime
 data class Article(
     val id: String,
     val title: String,
@@ -120,7 +120,7 @@ data class Article(
 
 @Composable
 fun ArticleCard(article: Article, onClick: (String) -> Unit) {
-    // 参数稳定 + lambda 稳定 → 可跳过；标题没变时不会重新执行
+    // stable parameters + stable lambda → skippable; does not re-execute when the title is unchanged
     Column(modifier = Modifier.clickable { onClick(article.id) }) {
         Text(article.title)
         Text(article.tags.joinToString())
@@ -137,10 +137,10 @@ fun Feed(articles: ImmutableList<Article>, onOpen: (String) -> Unit) {
 }
 ```
 
-正例二展示兜底的两种手段：给确属不可变的类型加注解，以及用稳定性配置文件覆盖第三方类型。
+Good example 2 shows the two fallback approaches: annotating types that really are immutable, and using a stability configuration file to cover third-party types.
 
 ```kotlin
-// 正例二之一：注解只加在确实满足契约的类上
+// Good example 2a: annotate only classes that genuinely satisfy the contract
 @Immutable
 data class UserProfile(
     val id: String,
@@ -148,7 +148,7 @@ data class UserProfile(
     val avatarUrl: String
 )
 
-// 正例二之二：属性会变但通过 State 通知，用 @Stable
+// Good example 2b: properties change but notify through State, so use @Stable
 @Stable
 class FormState {
     var email by mutableStateOf("")
@@ -156,17 +156,17 @@ class FormState {
 }
 
 /*
-  app/build.gradle.kts —— 让编译器报告与稳定性配置生效
+  app/build.gradle.kts — enable compiler reports and the stability configuration
 
   composeCompiler {
-      // 生成 *-composables.txt 与 *-classes.txt，能直接看到哪个函数不可跳过
+      // Generates *-composables.txt and *-classes.txt; shows directly which function is not skippable
       reportsDestination = layout.buildDirectory.dir("compose_reports")
       metricsDestination = layout.buildDirectory.dir("compose_metrics")
-      // 第三方库的类无法改源码时，用配置文件声明信任
+      // When third-party library classes cannot be modified, declare trust via the config file
       stabilityConfigurationFile = rootProject.layout.projectDirectory.file("stability.conf")
   }
 
-  stability.conf 内容示例（每行一个完全限定类名）：
+  Example stability.conf content (one fully qualified class name per line):
   com.thirdparty.model.Settings
   com.thirdparty.model.RemoteConfig
 */
@@ -174,30 +174,30 @@ class FormState {
 @Composable
 fun ProfileHeader(profile: UserProfile, form: FormState) {
     Column {
-        Text(profile.name)                 // UserProfile 稳定 → 可跳过
-        Text(form.email)                   // 读 State，变化时精确重组到这一行
+        Text(profile.name)                 // UserProfile is stable → skippable
+        Text(form.email)                   // reads State; on change, recomposes precisely down to this line
     }
 }
 ```
 
-## 五、常见坑
+## 5. Common Pitfalls
 
-| 误区 | 事实 |
+| Misconception | Reality |
 | --- | --- |
-| `data class` 一定是稳定的 | 只要含 `var` 或 `List` / `Map` / `Set` 接口类型，就判为不稳定 |
-| 加 `@Immutable` 只有好处 | 对会变的类加它会让 Compose 永久跳过更新，界面停在旧值 |
-| `listOf()` 返回的列表是稳定的 | 静态类型仍是 `List`，编译器无法确认不会传入 `MutableList` |
-| 不稳定参数只是"多比较一次" | 它让整个可组合项失去跳过能力，父项每次重组都会执行它 |
-| lambda 参数一定稳定 | lambda 捕获的变量若不稳定，lambda 本身也不稳定，应把回调上提或用方法引用 |
-| 看代码猜哪里慢就够了 | 必须看编译器报告里的 `restartable skippable` 标记，靠猜会改错地方 |
+| A `data class` is always stable | As soon as it contains `var` or `List` / `Map` / `Set` interface types, it is judged unstable |
+| Adding `@Immutable` only helps | Adding it to a mutable class makes Compose permanently skip updates, leaving the UI stuck on old values |
+| A list returned by `listOf()` is stable | Its static type is still `List`; the compiler cannot confirm a `MutableList` will never be passed in |
+| An unstable parameter just means "one extra comparison" | It makes the entire composable lose the ability to skip, and it runs on every parent recomposition |
+| Lambda parameters are always stable | If a variable captured by the lambda is unstable, the lambda itself is unstable; hoist the callback or use a method reference |
+| Guessing where it is slow by reading the code is enough | You must check the `restartable skippable` markers in the compiler reports; guessing leads to fixing the wrong place |
 
-## 六、自测清单
+## 6. Self-Check List
 
-- [ ] 能说出编译器判定类型稳定的具体条件，并举出三个常见的 unstable 类型。
-- [ ] 能区分 `@Immutable` 与 `@Stable` 的承诺，并说明误用 `@Immutable` 的后果。
-- [ ] 会把 `List` 参数改成 `ImmutableList`，并让 lambda 参数保持稳定。
-- [ ] 知道如何生成 Compose 编译器报告，以及稳定性配置文件解决什么问题。
+- [ ] Can state the specific conditions the compiler uses to judge a type stable, and give three common unstable types.
+- [ ] Can distinguish the promises of `@Immutable` and `@Stable`, and explain the consequences of misusing `@Immutable`.
+- [ ] Can change a `List` parameter to `ImmutableList` and keep lambda parameters stable.
+- [ ] Know how to generate Compose compiler reports and what problem the stability configuration file solves.
 
-## 延伸阅读
+## Further Reading
 
-- 返回 [知识清单总览](/docs/)
+- Back to [Knowledge Base overview](/docs/)
