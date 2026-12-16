@@ -20,15 +20,15 @@ const config = {
   },
 
   // Set the production url of your site here
-  url: 'https://AaronLee.github.io',
+  url: 'https://zoozooll.github.io',
   // Set the /<baseUrl>/ pathname under which your site is served
   // For GitHub pages deployment, it is often '/<projectName>/'
-  baseUrl: '/my-website/',
+  baseUrl: '/jetpack_compose_note/',
 
   // GitHub pages deployment config.
   // If you aren't using GitHub pages, you don't need these.
-  organizationName: 'AaronLee', // Usually your GitHub org/user name.
-  projectName: 'my-website', // Usually your repo name.
+  organizationName: 'zoozooll', // Usually your GitHub org/user name.
+  projectName: 'jetpack_compose_note', // Usually your repo name.
 
   trailingSlash: false,
 
@@ -51,7 +51,7 @@ const config = {
           sidebarPath: './sidebars.js',
           // Please change this to your repo.
           // Remove this to remove the "edit this page" links.
-          editUrl: 'https://github.com/AaronLee/my-website/tree/main/',
+          editUrl: 'https://github.com/zoozooll/jetpack_compose_note/tree/main/',
         },
         blog: {
           showReadingTime: true,
@@ -61,7 +61,7 @@ const config = {
           },
           // Please change this to your repo.
           // Remove this to remove the "edit this page" links.
-          editUrl: 'https://github.com/AaronLee/my-website/tree/main/',
+          editUrl: 'https://github.com/zoozooll/jetpack_compose_note/tree/main/',
           // Useful options to enforce blogging best practices
           onInlineTags: 'warn',
           onInlineAuthors: 'warn',
@@ -97,7 +97,7 @@ const config = {
           },
           {to: '/blog', label: 'Blog', position: 'left'},
           {
-            href: 'https://github.com/AaronLee/my-website',
+            href: 'https://github.com/zoozooll/jetpack_compose_note',
             label: 'GitHub',
             position: 'right',
           },
@@ -141,7 +141,7 @@ const config = {
               },
               {
                 label: 'GitHub',
-                href: 'https://github.com/AaronLee/my-website',
+                href: 'https://github.com/zoozooll/jetpack_compose_note',
               },
             ],
           },
