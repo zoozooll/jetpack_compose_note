@@ -64,6 +64,23 @@
   transform: translateY(-2px);
 }
 
+.cardLink {
+  display: flex;
+  gap: 0.7rem;
+  width: 100%;
+  color: inherit;
+  text-decoration: none;
+}
+
+.cardLink:hover {
+  color: inherit;
+  text-decoration: none;
+}
+
+.cardLink:hover .cardTitle {
+  color: var(--ifm-color-primary);
+}
+
 .index {
   flex: none;
   width: 1.6rem;

@@ -1,0 +1,173 @@
+---
+title: "数据类 data class：自动生成的边界与陷阱"
+sidebar_position: 14
+sidebar_label: "数据类 data class"
+description: "讲清 equals / hashCode / toString / copy / componentN 的生成规则与依据范围，以及数组属性、var 属性、类体字段带来的三类典型事故。"
+---
+
+# 数据类 data class
+
+> 首页条目：**数据类 data class —— `copy`、`componentN`、`equals`/`hashCode`/`toString` 自动生成规则**
+
+## 一、核心结论
+
+1. `data class` 的自动生成**只认主构造器里声明的属性**：`equals`、`hashCode`、`toString`、`copy`、`componentN` 全部基于它们，写在类体里的属性一个都不参与——这是「明明改了字段，两个对象却相等」的根源。
+2. `copy()` 是**浅拷贝**：未指定的参数直接取当前实例的值，并且**会重新走主构造器**，所以 `init` 块里的校验会再次执行；而次构造器里的逻辑不会被触发。
+3. `data class` 不能是 `abstract` / `open` / `sealed` / `inner`，主构造器必须至少有一个 `val` 或 `var` 参数。用 `var` 属性会带来两个后果：对象可变、`hashCode` 可能变化，一旦放进 `HashMap` / `HashSet` 就会出现「放进去就找不回来」。
+
+## 二、原理拆解
+
+### 2.1 自动生成的成员与依据
+
+| 生成成员 | 依据 | 关键细节 |
+| --- | --- | --- |
+| `equals` | 主构造器属性逐一比较 | 类体属性不参与；数组属性用引用比较 |
+| `hashCode` | 主构造器属性 | 用 `31 * result + field` 的经典算法，数组用引用哈希 |
+| `toString` | 主构造器属性 | 输出形如 `User(name=a, age=1)`，类名来自简单名 |
+| `copy` | 主构造器全部参数，默认值取当前属性 | 浅拷贝；重新走主构造器；泛型参数也会被复制 |
+| `componentN` | 主构造器顺序，从 1 开始编号 | 供解构使用，顺序由参数位置决定 |
+| 类体属性 | 不参与任何生成 | 需要手写 `equals` / `hashCode` 或挪进主构造器 |
+| 自定义同名方法 | 编译器跳过生成 | 在类体里写了 `equals` 就不会再生成，注意别再写成 `Any?` 之外的签名 |
+
+`equals` 的具体形态是「先 `this === other` 引用比较，再 `other is User`，最后逐字段 `==`」，因此判空与类型检查都是安全的，不需要调用方额外判断。
+
+### 2.2 与其它「值载体」的定位
+
+| 结构 | 相等性判定 | 可变性 | 典型用途 |
+| --- | --- | --- | --- |
+| `data class` | 主构造器字段值 | 由 `val` / `var` 决定 | DTO、UI 状态、值对象 |
+| 普通 `class` | 引用身份 | 任意 | 有生命周期与身份的对象 |
+| `enum class` | 实例身份 | 不可变 | 有限常量集合 |
+| `value class`（1.5+） | 底层值 | 不可变 | 单字段包装，避免额外对象分配 |
+| `data object`（1.9+） | 单例，恒等 | 不可变 | 无字段状态，`toString` 输出类名 |
+| `@JvmRecord`（1.5+） | 组件值 | 不可变 | 与 Java `record` 互操作，需 JVM target 15 及以上 |
+
+`data object` 解决了普通 `object` 的 `toString()` 输出 `xxx@1a2b3c` 的问题，在 sealed 层级里作为「无参状态」时日志会好读很多。
+
+### 2.3 解构依赖参数顺序
+
+`val (name, age) = user` 会被编译成 `user.component1()` 与 `user.component2()`。顺序**完全由主构造器参数位置决定**，所以调整参数顺序（尤其两个参数类型相同时）会静默改变解构语义，编译器不会报错。不需要的组件用下划线占位：`val (_, age) = user`。
+
+### 2.4 数组属性为什么破坏相等性
+
+`data class Tags(val values: IntArray)` 生成的 `equals` 对 `values` 使用引用比较 `==`（JVM 上是 `equals` 而不是 `contentEquals`），两个内容相同的数组实例被判为不等，`hashCode` 也不一致。修复方式二选一：
+
+- 改用 `List<Int>`（推荐，`List` 的 `equals` 按元素比较）；
+- 手写 `equals` 用 `values.contentEquals(other.values)`、`hashCode` 用 `values.contentHashCode()`。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["调用 user.copy 并传入部分参数"] --> B["未指定的参数取当前实例的属性值"]
+    B --> C["用全部参数调用主构造器"]
+    C --> D{"init 块里有校验吗"}
+    D -- "有" --> E["校验重新执行 不合法则抛异常"]
+    D -- "没有" --> F["直接生成新实例"]
+    E --> G["得到新对象 旧对象保持不变"]
+    F --> G
+    G --> H["两个对象分别进入 equals"]
+    H --> I{"引用相同吗"}
+    I -- "相同" --> J["直接返回 true"]
+    I -- "不同" --> K{"类型相同吗"}
+    K -- "不同" --> L["返回 false"]
+    K -- "相同" --> M["逐字段比较主构造器属性"]
+    M --> N["全部相等则返回 true"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例一：手写 `class` 的 `equals` 漏掉新加字段；反例二：用 `data class` 但把关键字段放在类体、用 `var` 装可变状态、用数组当字段。
+
+```kotlin
+// 反例 1：手写 equals/hashCode，加字段时忘了同步，集合查重直接失效
+class Point(val x: Int, val y: Int) {
+    override fun equals(other: Any?): Boolean = other is Point && other.x == x
+    override fun hashCode(): Int = x
+}
+
+// 反例 2：可变 data class，配合数组字段
+data class Tags(
+    val name: String,
+    val values: IntArray,       // 数组的 equals 是引用比较
+) {
+    var selected: Boolean = false   // 类体属性，不参与 equals 与 copy
+}
+
+fun broken() {
+    val a = Tags("t", intArrayOf(1, 2))
+    val b = Tags("t", intArrayOf(1, 2))
+    println(a == b)                 // false，内容相同但数组引用不同
+
+    val set = hashSetOf(a)
+    a.values[0] = 99                // 修改参与 hashCode 的字段后，集合里再也找不到它
+    println(set.contains(a))        // false
+}
+```
+
+正例一：用 `val` + `List`，让 `equals` 与 `hashCode` 按值生效，并用 `copy` 表达状态变化。
+
+```kotlin
+data class Tags(
+    val name: String,
+    val values: List<Int> = emptyList(),   // List 按元素比较，equals 行为正确
+)
+
+fun fixed() {
+    val a = Tags("t", listOf(1, 2))
+    val b = Tags("t", listOf(1, 2))
+    println(a == b)                        // true
+
+    // copy 只改需要改的字段，其余保持不变；浅拷贝意味着 values 仍共享同一个 List
+    val renamed = a.copy(name = "t2")
+    println(renamed.values === a.values)   // true，浅拷贝
+
+    // 需要真正隔离就显式复制集合
+    val isolated = a.copy(values = a.values.toList())
+    println(isolated.values == a.values)   // 内容相等，但不是同一实例
+}
+```
+
+正例二：必须用数组时手写相等性；需要「不参与相等性」的字段就明确排除并加注释。
+
+```kotlin
+data class Buffer(val data: ByteArray, val offset: Int) {
+    // 数组必须用 contentEquals / contentHashCode，否则相等性永远为 false
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is Buffer) return false
+        return offset == other.offset && data.contentEquals(other.data)
+    }
+
+    override fun hashCode(): Int = 31 * data.contentHashCode() + offset
+}
+
+// 无字段的状态用 data object，日志与调试信息更可读
+sealed interface LoadState {
+    data object Loading : LoadState
+    data class Success(val items: List<String>) : LoadState
+    data class Error(val message: String, val cause: Throwable? = null) : LoadState
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 类体里的属性也会参与 `equals` | 只有主构造器声明的属性参与，类体属性需要手写 `equals` / `hashCode` |
+| `copy` 会把内部集合也复制一份 | 浅拷贝，引用类型字段仍然是同一个实例，需要深拷贝要自己写 |
+| `data class` 的字段用 `var` 无所谓 | `var` 会让 `hashCode` 变化，作为 `HashMap` 的 key 时会「查不到」 |
+| 数组字段能被自动比较 | 数组用引用比较，必须 `contentEquals`，或直接改用 `List` |
+| `copy` 不会重新校验 | `copy` 走主构造器，`init` 里的 `require` 会再次执行，可能抛异常 |
+| `data class` 可以继承或被继承 | 不能 `open` / `abstract` / `sealed` / `inner`，也不能作为父类被继承 |
+
+## 六、自测清单
+
+- [ ] 能列出 `data class` 自动生成的五个成员，并说明它们各自的依据范围。
+- [ ] 能解释 `copy` 的浅拷贝语义，以及它为什么会重新执行 `init` 校验。
+- [ ] 能说出数组属性破坏 `equals` / `hashCode` 的原因，并给出两种修复方案。
+- [ ] 知道把含 `var` 字段的 `data class` 放进 `HashSet` 会出现什么问题，以及对应的设计改法。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

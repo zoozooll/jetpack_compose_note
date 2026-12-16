@@ -1,0 +1,165 @@
+---
+title: "函数进阶：默认参数、命名参数、单表达式与局部函数"
+sidebar_position: 9
+sidebar_label: "函数进阶"
+description: "讲清默认参数的合成方法与 JVM 开销、命名参数的解析规则、单表达式函数的返回类型推断，以及局部函数的可见性与递归限制。"
+---
+
+# 函数进阶
+
+> 首页条目：**函数进阶 —— 默认参数、命名参数、单表达式函数、局部函数**
+
+## 一、核心结论
+
+1. 默认参数解决 Java 的重载爆炸，但**每个带默认值参数的函数都会额外生成一个 `foo$default` 合成方法**，Java 调用方看到的仍是要传全部参数的版本，需要 `@JvmOverloads` 才会生成真正的重载。
+2. 命名参数让调用点自解释，规则是**位置参数必须在命名参数之前**；它只对 Kotlin 调用方有效，Java 端看不到参数名（除非开启 `-java-parameters` 编译选项）。
+3. 单表达式函数用 `=` 代替 `{ return }`，但**只有在显式写了返回类型时编译器才会校验函数体**；局部函数把「只在本函数用一次」的逻辑关进作用域，代价是不能跨函数复用、对外不可见。
+
+## 二、原理拆解
+
+### 2.1 默认参数的编译产物
+
+```kotlin
+fun toast(text: String, duration: Int = 2000, gravity: Int = 0)
+```
+
+编译后产生两个方法：
+
+| 方法 | 签名 | 谁在用 |
+| --- | --- | --- |
+| `toast` | `toast(String, int, int)` | Java 调用方、`@JvmOverloads` 生成的重载 |
+| `toast$default` | `toast(String, int, int, int, Object)` | Kotlin 调用方，用掩码位标记哪些参数取了默认值 |
+
+掩码是一个 `int`，第 n 位为 1 表示第 n 个参数走默认值逻辑（默认值表达式写在 `$default` 方法里，**每次调用重新求值**）。这解释了为什么默认参数不能是「只求值一次」的常量——想要一次求值请用 `by lazy` 或常量。
+
+### 2.2 四种特性对照
+
+| 特性 | 收益 | 代价 / 限制 |
+| --- | --- | --- |
+| 默认参数 | 消除重载组合爆炸 | 生成 `$default` 合成方法；Java 端需 `@JvmOverloads`；默认值每次调用重新计算 |
+| 命名参数 | 调用点可读、参数顺序无关 | 只对 Kotlin 有效；改名破坏源码兼容；位置参数必须在命名参数之前 |
+| 单表达式函数 | 少写 `return` 与花括号 | 复杂逻辑可读性下降；不写返回类型则失去函数体校验；`Unit` 函数不能这样写 |
+| 局部函数 | 作用域收敛、可访问外层局部变量 | 不能跨函数复用；不能是 `inline` 的目标；递归要先声明函数名 |
+
+### 2.3 命名参数与重载解析顺序
+
+调用 `toast(text = "hi", duration = 3000)` 时编译器按顺序做：
+
+1. 先用位置参数匹配候选函数；
+2. 再用命名参数收敛候选集；
+3. 最后用默认值补齐缺省参数。
+
+混用时的硬性规则：**一旦出现命名实参，其后的实参必须全部命名**（`f(text = "a", 2000)` 编译报错）。这条规则让「展开默认值」永远无歧义。
+
+### 2.4 局部函数与闭包
+
+局部函数可以访问外层函数的局部变量，编译后就是外层函数里的一个私有静态方法（需要捕获时把变量作为额外参数传入）。两个使用要点：
+
+- 递归局部函数必须先声明再引用（Kotlin 不支持「函数声明提升」）；
+- 局部函数不能被 `inline`，因为它本身就是函数体的一部分。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["写一个带参数的函数"] --> B{"参数过多或经常只改一部分吗"}
+    B -- "是" --> C["加默认参数"]
+    C --> D{"有 Java 调用方吗"}
+    D -- "有" --> E["同时加 JvmOverloads 生成重载"]
+    D -- "没有" --> F["仅 Kotlin 调用 Kotlin 端走 default 合成方法"]
+    B -- "否" --> G{"函数体只有一条表达式吗"}
+    G -- "是" --> H["改成等号写法并显式写返回类型"]
+    G -- "否" --> I["保持块体写法"]
+    H --> J{"这段逻辑只在当前函数用吗"}
+    I --> J
+    J -- "是" --> K["下沉为局部函数 收敛作用域"]
+    J -- "否" --> L["保持类级私有方法"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例：为了支持几种参数组合写一堆重载，调用点还要靠参数顺序猜语义。
+
+```kotlin
+// 反例：三个参数的可选组合产生 4 个重载，新增一个参数就要再写一倍
+fun showToast(context: Context) = showToast(context, "提示")
+
+fun showToast(context: Context, text: String) = showToast(context, text, 2000)
+
+fun showToast(context: Context, text: String, duration: Int) =
+    showToast(context, text, duration, Gravity.BOTTOM)
+
+fun showToast(context: Context, text: String, duration: Int, gravity: Int) {
+    // 真正的实现
+    Toast.makeText(context, text, duration).apply {
+        setGravity(gravity, 0, 0)
+        show()
+    }
+}
+
+// 反例：调用点无法看出 2000 与 0 分别是什么
+fun caller(ctx: Context) = showToast(ctx, "保存成功", 2000, 0)
+```
+
+正例一：默认参数 + `@JvmOverloads`，一份声明同时满足 Kotlin 与 Java 调用方。
+
+```kotlin
+// @JvmOverloads 会从右往左逐个丢弃带默认值的参数，生成对应的重载方法
+@JvmOverloads
+fun showToast(
+    context: Context,
+    text: String,
+    duration: Int = Toast.LENGTH_SHORT,   // Kotlin 1.4 起支持引用常量与表达式作为默认值
+    gravity: Int = Gravity.BOTTOM,
+) {
+    Toast.makeText(context, text, duration).apply {
+        setGravity(gravity, 0, 0)
+        show()
+    }
+}
+
+fun caller(context: Context) {
+    showToast(context, "保存成功")                    // 用全部默认值
+    showToast(context, "保存成功", gravity = Gravity.TOP)   // 命名参数跳过中间参数
+}
+```
+
+正例二：单表达式函数显式写返回类型，让编译器校验函数体；把只在内部使用的逻辑下沉为局部函数。
+
+```kotlin
+// 显式返回类型：一旦实现改成返回 null 或其它类型，这里立刻报错
+fun formatSize(bytes: Long): String = when {
+    bytes >= 1L shl 30 -> "%.1f GB".format(bytes.toDouble() / (1L shl 30))
+    bytes >= 1L shl 20 -> "%.1f MB".format(bytes.toDouble() / (1L shl 20))
+    else -> "$bytes B"
+}
+
+fun summarize(bytes: Long): String {
+    // 局部函数：只服务本函数，作用域最小化，同时能访问外层参数
+    fun ratio(part: Long) = "%.2f%%".format(part * 100.0 / bytes)
+    val head = formatSize(bytes / 4)
+    return "$head 占 ${ratio(bytes / 4)}"
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 默认参数在 Java 里也生效 | Java 看不到默认值，必须加 `@JvmOverloads` 或改传全部参数 |
+| 默认值表达式只求值一次 | 它写在 `$default` 方法内，每次调用都会重新执行，昂贵计算应提取为常量 |
+| 命名参数可以放在位置参数前面 | 一旦用了命名实参，其后的实参必须全部命名，否则编译报错 |
+| 单表达式函数不写返回类型也没事 | 不写返回类型时编译器无法校验函数体，实现改错要到调用点才暴露 |
+| `@JvmOverloads` 可用在接口方法上 | 它需要实际方法体，接口抽象方法上用不了；接口实现类上加才有效 |
+| 局部函数能被内联优化 | 局部函数不是内联的入参目标，只是外层函数体里的私有方法 |
+
+## 六、自测清单
+
+- [ ] 能说出默认参数在字节码里生成的 `$default` 方法与掩码参数的作用。
+- [ ] 知道 `@JvmOverloads` 生成重载的方向（从右往左）以及它的两条限制。
+- [ ] 能解释为什么单表达式函数应当显式写返回类型。
+- [ ] 能写出一个局部函数访问外层局部变量与参数的例子，并说明它为什么不能被 `inline`。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

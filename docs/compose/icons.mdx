@@ -1,0 +1,211 @@
+---
+title: "图标：Icons 系列、tint 与自定义 ImageVector"
+sidebar_position: 29
+sidebar_label: "图标"
+description: "讲清 Material 图标五套变体的差异、Icon 的尺寸与 tint 规则，以及如何手写可复用的 ImageVector。"
+---
+
+# 图标
+
+> 首页条目：**图标 —— Icons.Filled / Outlined / Rounded、自定义 ImageVector**
+
+## 一、核心结论
+
+1. `Icon` 只是一个默认 24dp 的绘制盒子：尺寸由 `Modifier.size` 决定，颜色默认取 `LocalContentColor.current`，因此放进 `TopAppBar`、`Button` 里会自动跟随前景色，手写 `tint` 反而会破坏深浅色主题。
+2. Material 图标有 `Filled / Outlined / Rounded / Sharp / TwoTone` 五套变体，`Icons.Default` 完全等价于 `Icons.Filled`；`material-icons-extended` 内置数千个矢量图，必须配合 R8/minify 使用，否则包体直线上涨。
+3. 自定义图标要写成**顶层 `val`（或 `by lazy`）的 `ImageVector`**，或导出 `vector drawable` 交给 `painterResource`；如果在 `@Composable` 函数体里 `ImageVector.Builder(...).build()`，每帧都会重新构造一遍路径数据并破坏跳过逻辑。
+
+## 二、原理拆解
+
+### 五套变体怎么选
+
+| 变体 | 视觉特征 | 典型用途 | 访问方式 |
+| --- | --- | --- | --- |
+| `Filled` | 实心填充，辨识度最高 | 底部导航选中态、强调操作 | `Icons.Filled.X` / `Icons.Default.X` |
+| `Outlined` | 仅描边，视觉更轻 | 底部导航未选中态、密集列表 | `Icons.Outlined.X` |
+| `Rounded` | 圆角实心，柔和 | 偏活泼的 C 端产品 | `Icons.Rounded.X` |
+| `Sharp` | 直角实心，硬朗 | 工具类、专业类界面 | `Icons.Sharp.X` |
+| `TwoTone` | 双层透明度填充 | 装饰性插图位 | `Icons.TwoTone.X` |
+| `AutoMirrored` | 在 RTL 语言下自动水平翻转 | 返回、前进、发送、列表项箭头 | `Icons.AutoMirrored.Filled.X` |
+
+关键点：同一套界面里不要在 `Filled` 与 `Outlined` 之间随机切换。约定俗成的做法是**选中用 `Filled`、未选中用 `Outlined`**，这样切换 Tab 时用户能感知状态而非只是颜色变化。
+
+### Icon 的两个重载
+
+| 参数 | `Icon(imageVector, ...)` | `Icon(painter, ...)` |
+| --- | --- | --- |
+| 图形来源 | `ImageVector`（Kotlin 对象，纯代码矢量） | `Painter`（`painterResource` 载入 vector drawable / png） |
+| 参数顺序 | `imageVector: ImageVector, contentDescription: String?` | `painter: Painter, contentDescription: String?` |
+| 后续参数 | `modifier: Modifier = Modifier, tint: Color = LocalContentColor.current` | 同上 |
+| 适用 | Material 内置图标、代码内联图标 | 设计稿导出的 SVG 转 XML、位图图标 |
+| 打包成本 | 打进 dex，未用到的会被 R8 裁掉 | 打进 res，未用到的会被 shrinkResources 裁掉 |
+
+`tint` 的实现方式是对绘制内容做 `ColorFilter.tint`，因此**单色矢量图会被整体染色**。多色图标（比如品牌 Logo）不要用 `Icon`，要用 `Image(painterResource(...), contentDescription = ...)`，否则颜色会被压成一种。
+
+### 尺寸与语义
+
+| 关注点 | 规则 |
+| --- | --- |
+| 默认尺寸 | `IconDefaults.Size`（24.dp），不传 `Modifier.size` 就按 24dp 绘制 |
+| 图标与文字的配比 | 正文旁图标用 16–20dp，独立按钮用 24dp，强调区可用 32dp |
+| 点击区域 | `Icon` 本身没有最小点击尺寸，必须包 `IconButton`（48dp）或自己给 `Modifier.size(48.dp)` |
+| 无障碍语义 | 纯装饰图标（旁边已有文字）必须 `contentDescription = null`，否则读屏重复播报 |
+| 语义描述内容 | 描述"做什么"而不是"是什么"：`"返回上一页"` 优于 `"左箭头"` |
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["需要一个图标"] --> B{"是 Material 标准图标吗"}
+    B -- "是" --> C{"该位置强调态还是常态"}
+    C -- "强调态" --> D["Icons.Filled 即 Icons.Default"]
+    C -- "常态" --> E["Icons.Outlined"]
+    B -- "否" --> F{"图标会被复用很多处吗"}
+    F -- "是" --> G["导出 vector drawable 用 painterResource"]
+    F -- "否" --> H["顶层 val 手写 ImageVector.Builder"]
+    D --> I["Icon 组合 默认 24dp"]
+    E --> I
+    G --> I
+    H --> I
+    I --> J{"图标旁边有文字说明吗"}
+    J -- "有" --> K["contentDescription 传 null"]
+    J -- "没有" --> L["写动作语义描述"]
+    K --> M["tint 交由 LocalContentColor 自动着色"]
+    L --> M
+    M --> N{"需要点击吗"}
+    N -- "需要" --> O["包一层 IconButton 保证 48dp 热区"]
+    N -- "不需要" --> P["保持纯展示"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例把 `ImageVector` 的构建放进了组合函数体，并且写死 `tint`、用 `Modifier.clickable` 包了一个 24dp 的小图标。
+
+```kotlin
+// 反例：每帧重建 ImageVector，颜色写死，点击热区只有 24dp
+@Composable
+fun BadRefreshEntry(onRefresh: () -> Unit) {
+    Row(modifier = Modifier.clickable { onRefresh() }) {
+        Icon(
+            imageVector = ImageVector.Builder(
+                name = "Refresh",
+                defaultWidth = 24.dp,
+                defaultHeight = 24.dp,
+                viewportWidth = 24f,
+                viewportHeight = 24f
+            ).path(fill = SolidColor(Color.Black)) {
+                moveTo(17.65f, 6.35f)
+                lineTo(19f, 5f)
+                // 每次重组都会重新解析这一段路径数据
+            }.build(),
+            contentDescription = "刷新",
+            tint = Color.Blue            // 深色模式下蓝色对比度不足
+        )
+        Text("刷新")                     // 旁边已有文字，读屏会把"刷新"读两遍
+    }
+}
+```
+
+正例一把自定义图标提到顶层，只在第一次访问时构建一次，颜色与尺寸都交给调用方。
+
+```kotlin
+// 正例一：顶层 val + lazy，路径只解析一次，颜色跟随内容色
+private val RefreshIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "Refresh",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f
+    ).path(
+        fill = SolidColor(Color.Black),      // 占位色，实际由 tint 覆盖
+        pathFillType = PathFillType.NonZero
+    ) {
+        moveTo(17.65f, 6.35f)
+        lineTo(19f, 5f)
+        curveTo(17.99f, 3.74f, 16.61f, 3f, 15f, 3f)
+        // 其余路径命令按设计稿的 SVG 逐条翻译
+        close()
+    }.build()
+}
+
+// 描边风格的图标改用 stroke 而不是 fill，可以在小尺寸下保持清晰
+private val OutlineCheckIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "OutlineCheck",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f
+    ).path(
+        stroke = SolidColor(Color.Black),
+        strokeLineWidth = 1.6f,
+        strokeLineCap = StrokeCap.Round
+    ) {
+        moveTo(5f, 12.5f)
+        lineTo(10f, 17.5f)
+        lineTo(19f, 6.5f)
+    }.build()
+}
+
+@Composable
+fun RefreshEntry(onRefresh: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(
+            imageVector = RefreshIcon,
+            contentDescription = null,            // 装饰性，语义由文字承担
+            modifier = Modifier.size(20.dp)       // 与正文基线匹配
+        )
+        Spacer(Modifier.width(8.dp))
+        Text("刷新")
+    }
+}
+```
+
+正例二展示 RTL 自动镜像与 `IconButton` 热区，以及用 `painterResource` 承接设计稿导出的 SVG。
+
+```kotlin
+// 正例二：RTL 自动镜像 + 足够大的点击热区
+@Composable
+fun BackButton(onBack: () -> Unit) {
+    IconButton(onClick = onBack) {                       // 自带 48dp 最小热区与涟漪
+        Icon(
+            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+            contentDescription = "返回上一页",            // 读屏播报的是动作
+            tint = MaterialTheme.colorScheme.onSurface
+        )
+    }
+}
+
+// 设计稿导出的 SVG 转成 vector drawable 后，用 painterResource 载入
+@Composable
+fun BrandBadge(modifier: Modifier = Modifier) {
+    Image(                                               // 多色图标用 Image，别用 Icon
+        painter = painterResource(R.drawable.ic_brand_badge),
+        contentDescription = "品牌标识",
+        modifier = modifier.size(32.dp)
+    )
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| `Icons.Default` 是另一套独立图标 | `Icons.Default` 就是 `Icons.Filled` 的别名，两者完全等价 |
+| 引入 `material-icons-extended` 没有代价 | 它包含数千个 `ImageVector`，不开 R8/minify 会让包体增加数 MB |
+| 在组合里构建 `ImageVector` 没关系 | 每次重组都会重新走一遍路径解析，且对象不等价会破坏缓存 |
+| `Icon` 的 `tint` 可以随意指定品牌色 | 写死颜色会丢失主题与禁用态表现，默认 `LocalContentColor` 才是对的 |
+| 多色图标也交给 `Icon` 处理 | `Icon` 的 `tint` 会把整个绘制内容压成一种颜色，多色请用 `Image` |
+| `contentDescription` 越详细越好 | 与文字重复的描述会让读屏重复播报，装饰性图标应传 `null` |
+
+## 六、自测清单
+
+- [ ] 能说出 `Filled` 与 `Outlined` 的使用约定，以及 `Icons.Default` 与 `Icons.Filled` 的关系。
+- [ ] 能解释 `Icon` 的 `tint` 默认值来自哪里，为什么不该写死颜色。
+- [ ] 能写一个顶层 `val` 的 `ImageVector.Builder` 并把路径翻译成 `path { }` 命令。
+- [ ] 知道什么时候该用 `contentDescription = null`，什么时候必须写动作语义。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

@@ -1,0 +1,164 @@
+---
+title: "枚举类 enum class：带属性与方法的枚举、values() 与 when 穷尽性"
+sidebar_position: 16
+sidebar_label: "枚举类 enum class"
+description: "从 JVM 编译产物讲清 enum class 的构造参数、抽象成员、values() 与 entries 的开销差异，以及 when 穷尽性带来的编译期保护。"
+---
+
+# 枚举类 enum class
+
+> 首页条目：**枚举类 enum class —— 带属性与方法的枚举、values()、when 穷尽性**
+
+## 一、核心结论
+
+1. `enum class` 编译后是一个继承 `java.lang.Enum` 的 `final` 类，每个枚举常量都是该类的**静态单例实例**，因此枚举可以带构造参数、属性和方法，而不只是一串整数常量。
+2. `values()` 每次调用都返回**数组的防御性副本**，在循环条件里写 `values()` 会产生持续分配；Kotlin 1.9 起推荐 `entries`，它返回缓存的只读 `EnumEntries` 视图。
+3. `when` 覆盖全部枚举常量且不写 `else` 时，编译器做**穷尽性检查**，新增常量会让所有相关 `when` 编译失败——这是枚举相对 `Int` 常量最大的工程收益。
+
+## 二、原理拆解
+
+### 编译产物长什么样
+
+```kotlin
+enum class Status(val code: Int) { ACTIVE(1), FROZEN(2) }
+```
+
+等价于一个 `final class Status extends Enum<Status>`，内含：
+
+- 两个 `public static final Status` 字段 `ACTIVE` / `FROZEN`；
+- 一个私有构造器 `Status(String name, int ordinal, int code)`，`name` 与 `ordinal` 由编译器自动注入；
+- 一个 `private static final Status[] $VALUES` 数组，`values()` 返回它的 clone，`valueOf(String)` 在其中线性查找。
+
+`java.lang.Enum` 自带的能力可以直接使用：
+
+| 成员 | 返回 | 说明 |
+| --- | --- | --- |
+| `name` | `String` | 常量声明名，`toString()` 默认返回它 |
+| `ordinal` | `Int` | 声明顺序，从 0 开始；**不要持久化 ordinal**，重排声明就会错位 |
+| `compareTo(other)` | `Int` | 按 ordinal 比较，可直接用于 `sortedBy` |
+| `values()` | `Array<T>` | 每次调用复制数组，O(n) 分配 |
+| `valueOf(s)` | `T` | 找不到抛 `IllegalArgumentException` |
+| `entries` | `EnumEntries<T>` | Kotlin 1.9+ 的只读缓存视图，无拷贝 |
+
+### 枚举 / 密封类 / 常量对象怎么选
+
+| 方案 | 能否携带数据 | 分支穷尽检查 | 典型场景 |
+| --- | --- | --- | --- |
+| `const val` 整数常量 | 否 | 否 | 协议里的魔法数字 |
+| `enum class` | 是，但每个常量参数固定 | 是 | 状态机、错误码、配置项枚举 |
+| `sealed class` | 是，每个子类结构可不同 | 是 | 分支携带不同字段的 UI 状态 |
+| `value class` 包装 | 单个值 | 否 | 类型安全的 ID |
+
+关键区别：枚举的**所有常量共享同一套属性签名**，常量之间只差参数值；一旦某个分支需要额外字段（比如「成功」带数据、「失败」带异常），就该换成 `sealed class`。
+
+### when 穷尽性为何有价值
+
+`when` 在**表达式位置**（有返回值）且没有 `else` 时，编译器会推导"剩余分支是否已被覆盖"。枚举常量集合在编译期是封闭的，所以能判定；一旦有人在枚举里新增 `DELETED`，所有缺分支的 `when` 立刻编译报错，错误被钉在编译期而不是运行时的 `else -> throw IllegalStateException()`。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["调用 when 对一个 Status 求值"] --> B{"是否有 else 分支"}
+    B -- "有 else" --> C["新增枚举常量时静默走进 else，无编译错误"]
+    B -- "没有 else" --> D{"所有常量都有分支吗"}
+    D -- "是" --> E["编译通过，结果类型可推导为非空"]
+    D -- "否" --> F["编译失败：when expression must be exhaustive"]
+    F --> G["开发者被迫处理新常量"]
+    C --> H["运行时才暴露漏分支的 bug"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+先看用 `String` 常量 + `else` 兜底的反例，它丢掉了全部编译期保护。
+
+```kotlin
+// 反例：用字符串常量表示状态，拼错只能在运行时发现
+object OrderStatus {
+    const val PAID = "PAID"
+    const val SHIPPED = "SHIPPED"
+}
+
+fun handle(status: String) {
+    when (status) {
+        OrderStatus.PAID -> ship()
+        OrderStatus.SHIPPED -> finish()
+        // 拼错的字符串、新增的状态都会落到 else，问题被悄悄吞掉
+        else -> throw IllegalArgumentException("unknown status: $status")
+    }
+}
+```
+
+正例一：带构造参数与派生属性的枚举，并把「展示文案」和「是否终态」内聚到枚举里。
+
+```kotlin
+enum class OrderStatus(val code: Int, val label: String) {
+    PAID(1, "已支付"),
+    SHIPPED(2, "已发货"),
+    FINISHED(3, "已完成"),
+    CANCELED(4, "已取消");
+
+    // 派生属性：状态本身的语义放在枚举内部，避免散落在各处的 if
+    val isTerminal: Boolean
+        get() = this == FINISHED || this == CANCELED
+
+    companion object {
+        // 外部协议传的是 code，需要反查；entries 是缓存的只读列表
+        fun fromCode(code: Int): OrderStatus =
+            entries.firstOrNull { it.code == code }
+                ?: throw IllegalArgumentException("未知订单状态 code=$code")
+    }
+}
+
+// 正例：不写 else，新增常量后这里会编译失败，强制补分支
+fun handle(status: OrderStatus): String = when (status) {
+    OrderStatus.PAID -> "ship()"
+    OrderStatus.SHIPPED -> "finish()"
+    OrderStatus.FINISHED, OrderStatus.CANCELED -> "ignore()"
+}
+```
+
+正例二：每个常量各自实现抽象成员，用多态替代 `when` 里的重复判断。
+
+```kotlin
+enum class Planet(val massKg: Double) {
+    MERCURY(3.303e23) {
+        // 每个常量可以覆写抽象成员，行为跟着数据一起定义
+        override fun describe(): String = "离太阳最近"
+    },
+    EARTH(5.976e24) {
+        override fun describe(): String = "唯一已知有生命的行星"
+    };
+
+    abstract fun describe(): String
+
+    // 注意：常量内部的匿名子类不能访问外部枚举的抽象成员实现
+    fun pretty(): String = "${name}: ${describe()}"
+}
+
+fun main() {
+    // entries 遍历零拷贝；不要写成 for (p in Planet.values()) 里再调 values()
+    for (p in Planet.entries) println(p.pretty())
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 枚举常量可以有不同构造参数个数 | 所有常量共享同一套构造签名，参数必须逐个给全；结构差异大的场景要用 `sealed class` |
+| `values()` 是缓存的，随便调 | 每次都 clone 数组；循环条件里调用等于每轮分配一次，应改用 `entries` 或先存到局部变量 |
+| 枚举序列化用 ordinal 更省空间 | 重排或插入常量会让历史数据全部错位，务必用 `name` 或自定义 `code` 持久化 |
+| `when` 里写了 `else` 就等于穷尽 | `else` 会屏蔽穷尽性检查，新增常量时不会报错，只在运行时走到兜底分支 |
+| 枚举常量里可以引用 `companion object` 的成员做初始化 | 常量初始化早于 companion 的初始化，可能读到 `null` 或默认值，初始化逻辑要拆到 `lazy` 或外部 |
+
+## 六、自测清单
+
+- [ ] 能说出 `enum class` 编译后继承的父类，以及 `name` / `ordinal` 由谁注入。
+- [ ] 能解释 `values()` 与 `entries` 在分配行为上的差别，并说明为什么循环里不要调 `values()`。
+- [ ] 能写出一个带构造参数、抽象成员和 `companion object` 反查方法的枚举。
+- [ ] 能说明何时应该放弃枚举改用 `sealed class`，并给出一个具体例子。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

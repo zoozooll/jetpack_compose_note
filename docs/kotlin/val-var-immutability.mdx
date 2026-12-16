@@ -1,0 +1,170 @@
+---
+title: "val / var 与不可变性：把可变性收敛成需要论证的例外"
+sidebar_position: 1
+sidebar_label: "val / var 与不可变性"
+description: "区分「引用不可重新赋值」与「对象不可变」，讲清 val / var 在字节码、智能转换、并发可见性上的差异，并给出优先 val 的落地规则。"
+---
+
+# val / var 与不可变性
+
+> 首页条目：**val / var 与不可变性 —— 优先 `val`；`var` 仅在确需变更时使用，便于推理状态**
+
+## 一、核心结论
+
+1. `val` 保证的是**引用不可重新赋值**，而不是对象不可变：`val list = mutableListOf<Int>()` 之后 `list.add(1)` 完全合法，`val` 只阻止 `list = otherList`。
+2. `val` 让编译器能做两件 `var` 做不到的事：**智能转换**（无自定义 getter 的 `val` 属性可以被安全收窄类型）和**并发可见性推理**——属性在字节码里是 `final` 字段，安全发布后对其它线程天然可见。
+3. 落地规则是「默认 `val`，`var` 需要理由」：只有循环控制、真正原地复用的缓冲、延迟初始化的注入字段才用 `var`；表达「状态更新」优先返回新对象（`copy()` / `map()` / `fold()`），这样状态的每一次变化都是一次显式赋值，便于追踪。
+
+## 二、原理拆解
+
+### 2.1 val 约束的是赋值，不是内容
+
+`val` 是「只读变量」声明：编译器要求它在声明处、`init` 块或构造函数中被初始化恰好一次。它不改变对象本身的可变性，Kotlin 也没有「深度不可变」的语法保证。
+
+| 声明 | 能否重新赋值 | 内容能否被修改 |
+| --- | --- | --- |
+| `val n = 1` | 否 | 否，`Int` 本身不可变 |
+| `val list = mutableListOf(1)` | 否 | 能，`list.add(2)` 合法 |
+| `val list: List<Int> = mutableListOf(1)` | 否 | 能，只要还持有 `MutableList` 的引用 |
+| `val user = User()` 且 `User.name` 是 `var` | 否 | 能，`user.name = "b"` |
+| `var n = 1` | 能 | 否，`Int` 本身不可变 |
+
+结论：**想要真正不可变，必须同时用 `val` 和只读类型**——属性用 `val`，集合用 `List` / `Map` 而不是 `MutableList` / `MutableMap`，`data class` 的字段全部用 `val`。
+
+### 2.2 字节码层面的差异
+
+| 维度 | `val` | `var` |
+| --- | --- | --- |
+| 局部变量 | 无修饰，仅编译期检查 | 无修饰 |
+| 类属性字段 | `private final` | `private`（非 final） |
+| 生成的访问器 | 只有 `getX()` | `getX()` + `setX()` |
+| `lateinit` | 不允许 | 允许，且不能是基本类型与可空类型 |
+| 类属性的智能转换 | `val` 且无自定义 getter 且在同模块内可 | 一律不可 |
+| 构造完成后的可见性 | final 字段，安全发布后天然可见 | 需要 `@Volatile` 或加锁 |
+| 编译期常量 | `const val` 可内联到调用点 | 不支持 |
+
+`final` 字段的可见性保证来自 Java 内存模型：在构造函数结束前写入的 `final` 字段，只要 `this` 没有在构造期间泄漏到其它线程，其它线程读到该对象引用时一定能看到字段值。这就是 Android 里「依赖都用 `val` 通过构造注入」的底层原因——不需要 `synchronized`，也不需要担心读到半初始化对象。
+
+### 2.3 只读接口不阻止修改
+
+`List` 和 `MutableList` 在 JVM 上是同一个 `java.util.List`。`listOf()` 返回 `java.util.Arrays$ArrayList`（定长、不支持 add）或 `Collections$SingletonList` 这类不可修改视图，`mutableListOf()` 返回 `java.util.ArrayList`。把 `MutableList` 赋给 `List` 只是**编译期收窄了可见接口**，运行时仍是同一个可变对象，持有原引用的一方继续改，读的一方会看到变化。
+
+因此 `val readOnly: List<Int> = backingList` 不等于「我拿到了一份快照」。需要快照要显式 `toList()` 或 `List(n) { ... }`。
+
+### 2.4 var 的合理用途
+
+| 场景 | 用 `var` 的理由 | 更优写法 |
+| --- | --- | --- |
+| 循环计数 | 需要逐次自增 | 优先 `for (i in 0 until n)` 或 `repeat(n)` |
+| 高频累加（避免每次分配） | 集合算子的中间对象有成本 | 热路径保留 `var`，但作用域收到最小 |
+| 延迟初始化的注入字段 | 框架回调时机晚于构造 | `lateinit var` 或 `by lazy` |
+| 帧内复用缓冲 | 避免每帧分配 | 保留 `var` 并标注「非线程安全」 |
+| UI 状态 | 通常不需要 | 用不可变状态 + `copy()` 生成新值 |
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["准备声明一个值"] --> B{"声明之后还要整体赋新值吗"}
+    B -- "不需要" --> C["用 val"]
+    C --> D{"内容需要被修改吗"}
+    D -- "不需要" --> E["选只读类型 List Map 与全 val 字段"]
+    D -- "需要" --> F["最小作用域内用 Mutable 类型 对外只暴露只读接口"]
+    B -- "需要" --> G{"原因只是延迟初始化吗"}
+    G -- "是" --> H["lateinit var 或 by lazy"]
+    G -- "不是" --> I{"能否改成返回新对象 copy 或 map"}
+    I -- "能" --> J["改写成 val 加新值"]
+    I -- "不能" --> K["保留 var 并把作用域收到最小"]
+```
+
+关键点是：分支「需要被修改」并不必然导向 `var`，绝大多数情况可以用「不可变值 + 重新赋值给 `val`」表达。
+
+## 四、代码：从问题写法到正确写法
+
+下面这段演示了三种典型问题：循环内用 `var` 字符串拼接、把可变字段暴露给外部、用 `var` 承载 UI 状态。
+
+```kotlin
+class OrderFormatter {
+
+    // 反例 1：可变属性被外部直接改写，任何线程都能改，无法推理状态
+    var result: String = ""
+
+    fun format(orders: List<Order>) {
+        var total = 0.0
+        var count = 0
+        for (order in orders) {
+            if (order.paid) {
+                total += order.amount
+                count += 1
+                // 反例 2：字符串每次 += 都会新建对象，循环内是 O(n²)
+                result += "${order.id}:${order.amount};"
+            }
+        }
+        // count 为 0 时直接除零，且没有编译期约束提醒
+        result = "count=$count,avg=${total / count},detail=$result"
+    }
+}
+```
+
+正例一：全部局部 `val`，用折叠与集合算子替代手工累加，除法前显式处理空集合。
+
+```kotlin
+class OrderFormatter {
+
+    fun format(orders: List<Order>): String {
+        val paid = orders.filter { it.paid }              // 产生新列表，不修改入参
+        val total = paid.sumOf { it.amount }              // sumOf 自 Kotlin 1.4 起取代 sumBy
+        val avg = if (paid.isEmpty()) 0.0 else total / paid.size
+        val detail = paid.joinToString(separator = ";") { "${it.id}:${it.amount}" }
+        return "count=${paid.size},avg=$avg,detail=$detail"
+    }
+}
+```
+
+正例二：对外暴露不可变状态，把可变性关进 `private` 字段并用 `copy()` 生成新值。
+
+```kotlin
+data class CartState(
+    val items: List<CartItem> = emptyList(),
+    val loading: Boolean = false,
+)
+
+class CartStore {
+    // 唯一可变的位置，作用域收敛到一个私有字段
+    private var state = CartState()
+
+    // 对外只读：调用方拿到的是不可变视图，无法就地修改
+    val current: CartState get() = state
+
+    fun add(item: CartItem) {
+        // copy 产生新实例，旧状态保持原样，便于对比与回滚
+        state = state.copy(items = state.items + item)
+    }
+
+    fun loadDone(list: List<CartItem>) {
+        state = state.copy(items = list.toList(), loading = false)  // toList 切断与外部列表的共享
+    }
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| `val` 等于完全不可变 | 只禁止重新赋值；`val` 装着的 `MutableList` / 可变对象照样能被修改 |
+| `List` 类型就安全了 | `List` 与 `MutableList` 是同一个 JVM 接口，只是编译期视图，`toList()` 才有快照语义 |
+| 用 `var` 会更快更省内存 | 反而多一个 `setX()` 方法，还失去了 final 字段的可见性保证与智能转换能力 |
+| `lateinit var` 与 `by lazy` 等价 | `lateinit` 不支持基本类型和可空类型，未初始化访问抛 `UninitializedPropertyAccessException`；`lazy` 默认 `SYNCHRONIZED` 且只算一次 |
+| 循环里 `str += x` 无所谓 | 每次 `+=` 都新建 `String` 与 `StringBuilder`，数据量大时是 O(n²)，应改用 `buildString` 或 `joinToString` |
+| `const val` 与 `val` 差不多 | `const val` 只能用于 `String` 与基本类型的顶层或 `object` 成员，值会内联进调用点，改值需要重新编译调用方 |
+
+## 六、自测清单
+
+- [ ] 能解释 `val` 与「不可变对象」的区别，并说出让对象真正不可变需要同时做哪两件事。
+- [ ] 知道 `val` 属性在字节码里是 `final` 字段，并能说明这给并发可见性带来什么保证。
+- [ ] 能列举至少三个必须使用 `var` 的场景，以及其中一个场景的更优替代写法。
+- [ ] 能说明 `lateinit var` 相比 `by lazy` 在类型支持、初始化时机、线程安全上的三点差异。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

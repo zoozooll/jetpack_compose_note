@@ -1,0 +1,191 @@
+---
+title: "LazyVerticalGrid：网格布局的列策略与跨列"
+sidebar_position: 19
+sidebar_label: "LazyVerticalGrid"
+description: "讲清 GridCells 三种列策略的差别、跨列 span 的计算方式，以及 stickyHeader 分组吸顶的正确用法。"
+---
+
+# LazyVerticalGrid
+
+> 首页条目：**LazyVerticalGrid —— GridCells、跨列 span、stickyHeader**
+
+## 一、核心结论
+
+1. 列数不是写死的常量，而是由 `GridCells` 决定：`Fixed(n)` 固定列数、`Adaptive(minSize)` **按最小宽度自动算列数**、`FixedSize(size)` 固定单元格宽度后自动铺满。响应式网格首选 `Adaptive`。
+2. 跨列通过 `item(span = { GridItemSpan(n) })` 实现，`span` lambda 的接收者是 `LazyGridItemSpanScope`，其中 `maxLineSpan` 就是当前行的总列数——用 `GridItemSpan(maxLineSpan)` 就能表达"占满整行"，不必关心实际算出了几列。
+3. `stickyHeader` 只在 `LazyGridScope` 上提供，属于实验性 Foundation API，需要 `@OptIn(ExperimentalFoundationApi::class)`；它依赖稳定 `key` 才能正确地在分组切换时替换吸顶内容。
+
+## 二、原理拆解
+
+### 三种 GridCells 策略
+
+| 策略 | 构造 | 列数计算 | 适用场景 |
+| --- | --- | --- | --- |
+| `GridCells.Fixed(3)` | `GridCells.Fixed(count: Int)` | 恒为 3 列，窄屏下单元格会被压扁 | 列数确定的图库、九宫格 |
+| `GridCells.Adaptive(120.dp)` | `GridCells.Adaptive(minSize: Dp)` | `floor(可用宽 / 120dp)`，至少 1 列 | 手机 / 平板 / 折叠屏通用网格 |
+| `GridCells.FixedSize(100.dp)` | `GridCells.FixedSize(size: Dp)` | 单元格宽固定 100dp，列数 = `floor(可用宽 / 100)`，剩余空间均分进间距 | 需要严格等宽卡片 |
+
+关键差别在于**剩余空间怎么处理**：`Adaptive` 保证单元格不小于 `minSize`，列数确定后剩余空间被均分到每个单元格（单元格会略宽于 `minSize`）；`FixedSize` 则让单元格宽度尽量贴近设定值。
+
+### span 的作用范围
+
+| 写法 | 含义 |
+| --- | --- |
+| `item(span = { GridItemSpan(1) })` | 占 1 列（默认） |
+| `item(span = { GridItemSpan(maxLineSpan) })` | 占满当前行 |
+| `item(span = { GridItemSpan(maxLineSpan / 2) })` | 占半行，列数为奇数时向下取整 |
+| `items(list, span = { GridItemSpan(2) })` | 批量声明，所有元素都占 2 列 |
+
+`span` 是**在测量阶段按当前列数求值**的 lambda，所以它能拿到 `maxLineSpan`；如果你把列数硬编码进 `GridItemSpan(4)`，在 3 列的窄屏上就会被夹到 3 列，不会报错但会破坏视觉节奏。
+
+### LazyVerticalGrid 与 "LazyColumn + Row" 的取舍
+
+| 维度 | `LazyColumn` + `chunked(n)` 套 `Row` | `LazyVerticalGrid` |
+| --- | --- | --- |
+| 惰性粒度 | 一行一行回收 | 一个单元格一个单元格回收 |
+| 单元格等高 | 需要手动 `IntrinsicSize` | 同行天然等高（网格按行测量） |
+| 跨列 / 跨行 | 需要自己算 | `span` 直接支持 |
+| 状态恢复 | 行索引偏移难还原 | `LazyGridState` 原生支持 |
+
+结论：只要是真正的二维网格，就该用 `LazyVerticalGrid`；`chunked` 方案在数据量大、单元格高度不一致时会明显吃亏。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["LazyVerticalGrid 收到可用宽度"] --> B["GridCells 策略计算列数<br/>Adaptive 用 floor 可用宽除以 minSize"]
+    B --> C["得到 maxLineSpan 等于列数"]
+    C --> D["按行测量可见单元格"]
+    D --> E["对每个 item 求值 span lambda"]
+    E --> F{"span 是否大于剩余列数"}
+    F -- "是" --> G["夹到当前行剩余列数"]
+    F -- "否" --> H["按声明列数占位"]
+    G --> I["同行单元格高度取最大值"]
+    H --> I
+    I --> J["摆放并绘制"]
+    J --> K{"是否到达 stickyHeader 边界"}
+    K -- "是" --> L["把当前分组头部绘制在顶部<br/>并随分组滚动切换"]
+    K -- "否" --> M["继续滚动"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例用固定列数实现，在平板或折叠屏展开后每列被拉得过宽，图片严重变形。
+
+```kotlin
+// 反例：列数写死，宽屏下单元格被拉伸，缩略图比例失衡
+@Composable
+fun BadGrid(photos: List<Photo>) {
+    LazyVerticalGrid(columns = GridCells.Fixed(2)) {
+        items(photos, key = { it.id }) { photo ->
+            Image(
+                painter = painterResource(photo.resId),
+                contentDescription = null,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(120.dp),          // 宽变高不变，比例被打乱
+                contentScale = ContentScale.Crop
+            )
+        }
+    }
+}
+```
+
+正例一用 `Adaptive` 列策略，并用 `span` 给标题和"加载更多"占满整行。
+
+```kotlin
+// 正例一：自适应列数 + 整行 span，手机与平板都能用同一份代码
+@Composable
+fun AdaptivePhotoGrid(photos: List<Photo>, onLoadMore: () -> Unit) {
+    LazyVerticalGrid(
+        columns = GridCells.Adaptive(minSize = 110.dp),
+        contentPadding = PaddingValues(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        item(
+            key = "title",
+            span = { GridItemSpan(maxLineSpan) }   // 占满整行，不关心实际列数
+        ) {
+            Text("相册", style = MaterialTheme.typography.titleLarge)
+        }
+        items(
+            items = photos,
+            key = { it.id },
+            contentType = { "photo" },
+            span = { GridItemSpan(1) }
+        ) { photo ->
+            AsyncImage(
+                model = photo.url,
+                contentDescription = null,
+                modifier = Modifier.aspectRatio(1f),   // 正方形单元格，比例天然稳定
+                contentScale = ContentScale.Crop
+            )
+        }
+        item(key = "footer", span = { GridItemSpan(maxLineSpan) }) {
+            TextButton(onClick = onLoadMore, modifier = Modifier.fillMaxWidth()) {
+                Text("加载更多")
+            }
+        }
+    }
+}
+```
+
+正例二用 `stickyHeader` 做按月分组的相册，注意它必须配合稳定 key，且需要开启实验性 API。
+
+```kotlin
+// 正例二：按月份分组吸顶，key 用月份字符串保证唯一
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun GroupedPhotoGrid(groups: List<PhotoGroup>) {
+    LazyVerticalGrid(columns = GridCells.Adaptive(110.dp)) {
+        groups.forEach { group ->
+            stickyHeader(key = "header-${group.month}") {
+                Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp) {
+                    Text(
+                        text = group.month,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+            }
+            items(
+                items = group.photos,
+                key = { it.id },
+                contentType = { "photo" }
+            ) { photo ->
+                AsyncImage(
+                    model = photo.url,
+                    contentDescription = null,
+                    modifier = Modifier.aspectRatio(1f),
+                    contentScale = ContentScale.Crop
+                )
+            }
+        }
+    }
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| `GridCells.Fixed(n)` 在任何屏幕都合理 | 固定列数在宽屏会拉伸单元格，响应式应选 `Adaptive` |
+| `span` 可以写成固定整数并跨设备通用 | 超过 `maxLineSpan` 会被夹住，占满整行应写 `GridItemSpan(maxLineSpan)` |
+| `LazyVerticalGrid` 可以嵌在 `LazyColumn` 里任意滚动 | 同方向嵌套会出现无限约束异常，需要固定高度或改用单层网格 |
+| `stickyHeader` 与普通 `item` 一样无需注意 | 它是实验性 API，且分组内部必须使用稳定 `key` |
+| 单元格高度会自动等高 | 只有同一行内的单元格会被拉到行高最大值，跨行不保证 |
+| 用 `chunked` 就能替代网格 | 惰性粒度变粗、跨列无法表达，数据量增大后滚动明显卡顿 |
+
+## 六、自测清单
+
+- [ ] 能说出 `GridCells.Fixed`、`Adaptive`、`FixedSize` 三者在列数与单元格宽度计算上的差别。
+- [ ] 能写出"占满整行"的 `span` 写法，并解释为什么不用硬编码列数。
+- [ ] 能正确使用 `stickyHeader` 做分组吸顶，并说出它的实验性 API 约束。
+- [ ] 能对比 `LazyColumn + chunked` 与 `LazyVerticalGrid`，说明为什么后者更适合大网格。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

@@ -1,0 +1,190 @@
+---
+title: "生命周期感知：LifecycleEventEffect 与 LifecycleResumeEffect"
+sidebar_position: 50
+sidebar_label: "生命周期感知"
+description: "用 lifecycle-runtime-compose 的 LifecycleEventEffect、LifecycleResumeEffect 替代手写 LifecycleEventObserver，把成对逻辑写在同一处。"
+---
+
+# 生命周期感知
+
+> 首页条目：**生命周期感知 —— LifecycleEventEffect 与 LifecycleResumeEffect 绑定事件，成对逻辑写在一处**
+
+## 一、核心结论
+
+1. `androidx.lifecycle:lifecycle-runtime-compose` 提供了三个 Effect：`LifecycleEventEffect(event) { }` 处理单个事件，`LifecycleStartEffect` / `LifecycleResumeEffect` 处理"进入 + 退出"的成对逻辑。它们比手写 `DisposableEffect` + `LifecycleEventObserver` 更短，也更难漏掉注销。
+2. `LifecycleResumeEffect` 的语义是"**每次回到 RESUMED 都执行一次主体，离开时执行 `onPauseOrDispose`**"。适合相机预览、传感器、动画、埋点曝光这类必须与可见性强绑定的资源。
+3. `ON_DESTROY` 不能传给 `LifecycleEventEffect`（会抛异常）。想感知销毁请用 `DisposableEffect`；想感知状态变化用 `Lifecycle.currentStateAsState()`，不要用事件拼状态。
+
+## 二、原理拆解
+
+### 2.1 五种写法对比
+
+| 写法 | 触发语义 | 是否自动注销 | 适用 |
+| --- | --- | --- | --- |
+| `LifecycleEventEffect(event)` | 命中单个事件时执行一次 | 是 | 一次性动作，如 `ON_START` 上报页面曝光 |
+| `LifecycleResumeEffect(key)` | 进入 RESUMED 执行，离开执行 `onPauseOrDispose` | 是 | 需要成对开始/停止的资源 |
+| `LifecycleStartEffect(key)` | 进入 STARTED 执行，离开 `onStopOrDispose` | 是 | 比 RESUMED 更宽松的可见性 |
+| `DisposableEffect` + `LifecycleEventObserver` | 完全手写 | 需自己 `removeObserver` | 需要同时监听多个事件 |
+| `collectAsStateWithLifecycle` | 状态流按生命周期收集 | 是 | Flow / StateFlow 转 UI 状态 |
+
+### 2.2 事件与状态的区别
+
+| 概念 | 例子 | 用途 |
+| --- | --- | --- |
+| 事件 `Event` | `ON_CREATE`、`ON_START`、`ON_RESUME`、`ON_PAUSE`、`ON_STOP` | 触发一次动作 |
+| 状态 `State` | `CREATED`、`STARTED`、`RESUMED`、`DESTROYED` | 条件判断、分支渲染 |
+
+用 `currentStateAsState()` 拿到 `Lifecycle.State` 后可以写 `if (state.isAtLeast(Lifecycle.State.STARTED))`。反过来，用事件去推算"当前是否可见"会漏掉**先订阅后已经处于 RESUMED**的情况——事件已经发生过，不会重放。
+
+### 2.3 key 的作用
+
+`LifecycleResumeEffect(key1 = userId)` 的 key 变化时，会先执行 `onPauseOrDispose` 再重新执行主体。这正是"切换用户时先停止旧摄像头再启动新的"所需的语义。若漏掉 key，切换数据源后旧资源不会被释放。
+
+### 2.4 与 collectAsState 的差别
+
+`collectAsState()` 在组合期间持续收集，页面进入后台也不停；`collectAsStateWithLifecycle()` 在 `STARTED` 之下才收集，后台时挂起，回到前台恢复。对 `StateFlow` 两者结果相近，但对冷流（数据库、传感器、定位）差别巨大：前者会在不可见时继续耗电。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["Composable 进入组合"] --> B["LifecycleResumeEffect 注册观察者"]
+    B --> C{"宿主生命周期是否到达 RESUMED"}
+    C -- "是" --> D["执行主体：启动相机与传感器"]
+    C -- "否" --> E["等待事件"]
+    E --> C
+    D --> F{"是否发生 ON_PAUSE 或 key 变化"}
+    F -- "否" --> G["保持资源运行"]
+    F -- "是" --> H["执行 onPauseOrDispose 释放资源"]
+    H --> I{"Composable 是否已离开组合"}
+    I -- "否" --> C
+    I -- "是" --> J["移除观察者，完成清理"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例手写观察者，忘记移除、又试图监听 `ON_DESTROY`，同时用 `collectAsState` 让冷流在后台继续跑。
+
+```kotlin
+// 反例：手写观察者易漏注销，ON_DESTROY 语义也用错了
+@Composable
+fun BadCameraScreen(flow: Flow<Frame>) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val camera = remember { CameraController() }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> camera.start()
+                Lifecycle.Event.ON_DESTROY -> camera.stop()  // 此时宿主已销毁，不可靠
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        // 缺少 removeObserver，页面反复进出会累积观察者
+        onDispose { /* 什么都没有 */ }
+    }
+
+    // 后台仍在收集，浪费电量
+    val frame by flow.collectAsState(initial = null)
+    frame?.let { FramePreview(it) }
+}
+```
+
+正例一：用 `LifecycleResumeEffect` 把成对逻辑写在一处，key 保证数据源切换时先停后启。
+
+```kotlin
+// 正例 1：进入 RESUMED 启动，离开暂停或销毁时释放
+@Composable
+fun CameraScreen(
+    cameraId: String,                     // key 变化时自动先停旧再启新
+    camera: CameraController,
+    modifier: Modifier = Modifier,
+) {
+    LifecycleResumeEffect(key1 = cameraId) {
+        camera.start(cameraId)            // 每次回到前台都会重新启动
+
+        onPauseOrDispose {
+            // 两个出口都走这里：暂停与离开组合，资源一定被释放
+            camera.stop()
+        }
+    }
+
+    PreviewSurface(camera = camera, modifier = modifier)
+}
+```
+
+正例二：一次性曝光埋点用 `LifecycleEventEffect`，销毁清理交给 `DisposableEffect`。
+
+```kotlin
+// 正例 2：事件只做一次性动作
+@Composable
+fun ArticleScreen(articleId: String, analytics: Analytics) {
+    // 每次到达 START 上报一次曝光，切后台再回来会重新上报
+    LifecycleEventEffect(Lifecycle.Event.ON_START) {
+        analytics.trackExposure(articleId)
+    }
+
+    // 真正的销毁清理用 DisposableEffect，不依赖 ON_DESTROY 事件
+    DisposableEffect(articleId) {
+        val session = analytics.beginSession(articleId)
+        onDispose { session.end() }       // 离开组合时结束会话
+    }
+
+    ArticleBody(articleId)
+}
+```
+
+正例三：状态流按生命周期收集，后台自动挂起。
+
+```kotlin
+// 正例 3：collectAsStateWithLifecycle 在 STARTED 之下才收集
+@Composable
+fun LocationBadge(locationFlow: Flow<Location>, modifier: Modifier = Modifier) {
+    // 冷流在后台不再收集，回到前台自动恢复
+    val location by locationFlow.collectAsStateWithLifecycle(initialValue = null)
+
+    Text(
+        text = location?.let { "%.4f, %.4f".format(it.lat, it.lng) } ?: "定位中",
+        modifier = modifier,
+    )
+}
+```
+
+需要按状态分支渲染时，用状态而不是事件：
+
+```kotlin
+// 状态读取：只在 STARTED 之上显示实时数据
+@Composable
+fun ThrottledTicker(ticker: Ticker) {
+    val state = LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+
+    if (state.value.isAtLeast(Lifecycle.State.RESUMED)) {
+        TickerContent(ticker)     // RESUMED 才渲染，避免后台空转
+    } else {
+        Text("已暂停")
+    }
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| "`ON_DESTROY` 也传给 `LifecycleEventEffect`" | 该事件被明确禁止，运行时会抛异常；销毁清理要用 `DisposableEffect` 的 `onDispose` |
+| "用事件拼出当前是否可见" | 订阅时若已处于 RESUMED，事件不会重放；判断状态要用 `currentStateAsState()` |
+| "`LifecycleResumeEffect` 不需要 key" | 数据源切换时旧资源不会释放，会出现两个摄像头或双份监听 |
+| "`collectAsState` 和 `collectAsStateWithLifecycle` 等价" | 前者后台继续收集冷流，后者在 STARTED 之下挂起 |
+| "`LifecycleEventEffect` 可以代替 `DisposableEffect`" | 它只处理单个事件，没有配对清理能力，资源类逻辑必须用成对 Effect |
+| "在 `onPauseOrDispose` 里做耗时操作" | 该回调位于生命周期切换路径上，阻塞会拖慢暂停流程，只做同步释放 |
+
+## 六、自测清单
+
+- [ ] 能说出 `LifecycleEventEffect`、`LifecycleResumeEffect`、`LifecycleStartEffect` 三者的触发与清理语义。
+- [ ] 知道为什么 `ON_DESTROY` 不能用于 `LifecycleEventEffect`，以及替代方案。
+- [ ] 能解释 `LifecycleResumeEffect` 的 key 在数据源切换时的作用。
+- [ ] 能说明 `collectAsStateWithLifecycle` 与 `collectAsState` 在冷流上的行为差异。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

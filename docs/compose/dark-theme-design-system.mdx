@@ -1,0 +1,197 @@
+---
+title: "暗色模式与自定义设计系统：用 CompositionLocal 注入 token"
+sidebar_position: 27
+sidebar_label: "暗色模式与自定义设计系统"
+description: "用语义化 token 加 CompositionLocalProvider 搭建一套可切换亮暗的自定义设计系统，并讲清两种 CompositionLocal 的取舍。"
+---
+
+# 暗色模式与自定义设计系统
+
+> 首页条目：**暗色模式与自定义设计系统 —— CompositionLocalProvider 注入自定义 token**
+
+## 一、核心结论
+
+1. `MaterialTheme` 只管 Material 组件需要的三套 token。业务自定义的设计系统（品牌色阶、间距、圆角、Elevation 语义）应该**自己定义 token 类型**，再用 `CompositionLocalProvider` 注入，而不是到处引用 `MaterialTheme.colorScheme` 拼。
+2. 主题类 token 用 `staticCompositionLocalOf`：它的值几乎不变，一旦变化让整棵子树重组是可以接受的，换来的是读取时**没有额外的订阅开销**。频繁变化的值（如当前 Tab、滚动进度）绝不能用它。
+3. 亮暗切换的正确形态是"**同一套语义名，两套取值**"：`AppColors.surfaceRaised` 在亮色是 `#FFFFFF`、在暗色是 `#1C1B1F`，组件只写 `AppTheme.colors.surfaceRaised`，不写任何 `if (isDark)`。
+
+## 二、原理拆解
+
+### 两种 CompositionLocal 的差别
+
+| 维度 | `staticCompositionLocalOf` | `compositionLocalOf` |
+| --- | --- | --- |
+| 值变化时的失效范围 | 所有读取该 Local 的组合**全部重组** | 只重组真正读取过的位置 |
+| 读取开销 | 无额外追踪，最快 | 需要记录读取者，略慢 |
+| 适合的值 | 主题、Locale、字体缩放、自定义 token | 会动态变化的少量状态 |
+| 典型误用 | 把滚动进度、当前选中项放进来 | 把主题放进来，导致大范围读取追踪开销 |
+
+判断标准很简单：**一年只变几次的值用 static，一秒变好几次的值用普通动态状态，不要用 CompositionLocal**。
+
+### 一套自定义 token 的最小构成
+
+| token 类别 | 示例字段 | 亮色取值 | 暗色取值 |
+| --- | --- | --- | --- |
+| 语义背景 | `surface` / `surfaceRaised` / `surfaceSunken` | `#FFFFFF` / `#F7F5FA` / `#EFEDF3` | `#121016` / `#1C1A21` / `#0B0A0E` |
+| 语义文字 | `textPrimary` / `textSecondary` / `textDisabled` | `#1B1B1F` / `#5A5A66` / `#9A9AA5` | `#E6E1E9` / `#B4B0BC` / `#6E6A76` |
+| 分割与描边 | `divider` / `outline` | `#E3E1E9` / `#C8C5D0` | `#2C2A32` / `#48454F` |
+| 状态色 | `success` / `warning` / `danger` | `#1F7A4D` / `#A66A00` / `#B3261E` | `#6FD39B` / `#F0B357` / `#F2B8B5` |
+| 品牌色阶 | `brand` / `brandContainer` / `onBrand` | 自定义 | 自定义（通常需降饱和提亮） |
+
+注意暗色不是"把亮色反相"：暗色下的品牌色要**提高明度、降低饱和度**，否则在深底上刺眼；状态色同理。
+
+### 注入结构
+
+`CompositionLocalProvider(LocalAppColors provides colors) { ... }` 只负责下发，取值通过一个 `object` 访问器暴露，这样组件里写起来和 `MaterialTheme` 完全一致：
+
+```kotlin
+object AppTheme {
+    val colors: AppColors
+        @Composable @ReadOnlyComposable get() = LocalAppColors.current
+}
+```
+
+`@ReadOnlyComposable` 让访问器不产生额外的重组范围，只做一次查表。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["AppTheme 被调用，收到 darkTheme 布尔值"] --> B{"darkTheme"}
+    B -- "true" --> C["取 DarkAppColors 实例"]
+    B -- "false" --> D["取 LightAppColors 实例"]
+    C --> E["计算 Material ColorScheme 与 Typography"]
+    D --> E
+    E --> F["MaterialTheme 包裹子树"]
+    F --> G["CompositionLocalProvider 注入 LocalAppColors 等 token"]
+    G --> H["业务组件通过 AppTheme.colors 读取"]
+    H --> I{"token 是否变化"}
+    I -- "变" --> J["staticCompositionLocalOf 让整棵子树重组"]
+    I -- "不变" --> K["不产生任何额外失效"]
+    J --> L["组件用新取值重新绘制"]
+    K --> L
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例把亮暗判断散落在每个组件里，还用 `compositionLocalOf` 承载主题，导致每次配置变化都要做读取追踪。
+
+```kotlin
+// 反例：组件内各自 if (isDark) 判断，色值散落，切主题漏改概率极高
+@Composable
+fun BadHeader(title: String) {
+    val isDark = isSystemInDarkTheme()
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(if (isDark) Color(0xFF1C1A21) else Color(0xFFF7F5FA))
+            .padding(16.dp)
+    ) {
+        Text(
+            text = title,
+            color = if (isDark) Color(0xFFE6E1E9) else Color(0xFF1B1B1F)
+        )
+    }
+}
+```
+
+正例一定义 token 类型、两个实例、`staticCompositionLocalOf` 与访问器。
+
+```kotlin
+// 正例一：语义化 token，一套命名两套取值
+@Immutable
+data class AppColors(
+    val surface: Color,
+    val surfaceRaised: Color,
+    val textPrimary: Color,
+    val textSecondary: Color,
+    val divider: Color,
+    val brand: Color,
+    val onBrand: Color,
+    val danger: Color
+)
+
+val LightAppColors = AppColors(
+    surface = Color(0xFFFFFFFF),
+    surfaceRaised = Color(0xFFF7F5FA),
+    textPrimary = Color(0xFF1B1B1F),
+    textSecondary = Color(0xFF5A5A66),
+    divider = Color(0xFFE3E1E9),
+    brand = Color(0xFF6750A4),
+    onBrand = Color(0xFFFFFFFF),
+    danger = Color(0xFFB3261E)
+)
+
+val DarkAppColors = AppColors(
+    surface = Color(0xFF121016),
+    surfaceRaised = Color(0xFF1C1A21),
+    textPrimary = Color(0xFFE6E1E9),
+    textSecondary = Color(0xFFB4B0BC),
+    divider = Color(0xFF2C2A32),
+    brand = Color(0xFFD0BCFF),      // 暗色下提亮，避免深底上发闷
+    onBrand = Color(0xFF381E72),
+    danger = Color(0xFFF2B8B5)
+)
+
+// 主题 token 几乎不变，用 static 版本换取零读取开销
+val LocalAppColors = staticCompositionLocalOf { LightAppColors }
+
+object AppTheme {
+    val colors: AppColors
+        @Composable @ReadOnlyComposable get() = LocalAppColors.current
+}
+```
+
+正例二把 token 与 `MaterialTheme` 一起注入，业务组件只读语义名。
+
+```kotlin
+// 正例二：注入 + 使用，组件里不再出现任何色值与亮暗判断
+@Composable
+fun AppTheme(darkTheme: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {
+    val appColors = if (darkTheme) DarkAppColors else LightAppColors
+
+    CompositionLocalProvider(LocalAppColors provides appColors) {
+        MaterialTheme(
+            colorScheme = if (darkTheme) darkColorScheme() else lightColorScheme(),
+            content = content
+        )
+    }
+}
+
+@Composable
+fun Header(title: String) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(AppTheme.colors.surfaceRaised)
+            .padding(16.dp)
+    ) {
+        Text(text = title, color = AppTheme.colors.textPrimary)
+        HorizontalDivider(color = AppTheme.colors.divider)
+    }
+}
+```
+
+如果确实需要在运行时改主题（例如设置页切换），把 `darkTheme` 提升为 `State<Boolean>` 再传给 `AppTheme` 即可——`staticCompositionLocalOf` 会在值变化时让整棵子树重组，这正是主题切换期望的行为。
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 暗色就是把亮色反相 | 品牌色与状态色需要提亮降饱和，否则在深底上对比过强、刺眼 |
+| 主题 token 应该用 `compositionLocalOf` | 主题极少变，用 `staticCompositionLocalOf` 才有零读取开销，普通版适合高频小状态 |
+| `CompositionLocalProvider` 可以传业务数据与回调 | 它适合"隐式环境"，业务数据应显式传参，否则组件依赖不可见、难以测试 |
+| 组件里写 `if (isSystemInDarkTheme())` 更灵活 | 判断散落会导致漏改，且无法覆盖"用户手动选亮色"的场景 |
+| 访问器不加 `@ReadOnlyComposable` 也无所谓 | 加上可避免产生额外重组范围，主题读取是最典型的只读场景 |
+| token 直接复用 `MaterialTheme.colorScheme` 字段即可 | 品牌与业务语义需要独立命名，才能在不改 Material 的前提下扩展 |
+
+## 六、自测清单
+
+- [ ] 能写出一个 `AppColors` 数据类与亮暗两套实例，并列出至少 6 个语义字段。
+- [ ] 能说明 `staticCompositionLocalOf` 与 `compositionLocalOf` 在失效范围与读取开销上的差别。
+- [ ] 能写出带 `@Composable @ReadOnlyComposable` 的 `AppTheme.colors` 访问器并正确注入。
+- [ ] 知道 `CompositionLocal` 不适合承载业务数据与回调，能说出原因。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

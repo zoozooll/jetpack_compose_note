@@ -1,7 +1,9 @@
 import Heading from '@theme/Heading';
+import Link from '@docusaurus/Link';
 import styles from './styles.module.css';
 
 // 每项格式：[知识点, 一句话说明]
+// 详情页路径按知识点名称在 detailPaths 中查找，键名必须与上面的名称完全一致
 const knowledge = [
   {
     id: 'kotlin',
@@ -164,6 +166,151 @@ const knowledge = [
   },
 ];
 
+// 知识点名称 -> 详情页路径。每个条目都对应 docs/ 下的一篇文档。
+const detailPaths = {
+  // Kotlin
+  'val / var 与不可变性': '/docs/kotlin/val-var-immutability',
+  '类型推断与显式类型': '/docs/kotlin/type-inference',
+  '字符串模板与原始字符串': '/docs/kotlin/string-templates',
+  '空安全体系': '/docs/kotlin/null-safety',
+  '智能转换（smart cast）': '/docs/kotlin/smart-cast',
+  '类型检查与转换': '/docs/kotlin/type-check-and-cast',
+  'if / when 表达式': '/docs/kotlin/if-when-expressions',
+  '循环与区间': '/docs/kotlin/loops-and-ranges',
+  '函数进阶': '/docs/kotlin/function-advanced',
+  '扩展函数与扩展属性': '/docs/kotlin/extension-functions',
+  '高阶函数与函数类型': '/docs/kotlin/higher-order-functions',
+  'inline / noinline / crossinline': '/docs/kotlin/inline-modifiers',
+  'JVM 互操作注解': '/docs/kotlin/jvm-interop-annotations',
+  '数据类 data class': '/docs/kotlin/data-class',
+  '密封类 sealed class/interface': '/docs/kotlin/sealed-class',
+  '枚举类 enum class': '/docs/kotlin/enum-class',
+  'object 与伴生对象': '/docs/kotlin/object-companion',
+  '类与构造细节': '/docs/kotlin/class-constructors',
+  '继承与接口': '/docs/kotlin/inheritance-interface',
+  '可见性修饰符': '/docs/kotlin/visibility-modifiers',
+  '属性委托': '/docs/kotlin/property-delegation',
+  '类委托 by': '/docs/kotlin/class-delegation',
+  '作用域函数': '/docs/kotlin/scope-functions',
+  '集合操作符': '/docs/kotlin/collection-operators',
+  '聚合与折叠': '/docs/kotlin/aggregate-fold',
+  'Sequence 惰性序列': '/docs/kotlin/sequences',
+  '泛型与型变': '/docs/kotlin/generics-variance',
+  '协程基础': '/docs/kotlin/coroutine-basics',
+  '调度器 Dispatchers': '/docs/kotlin/dispatchers',
+  '结构化并发': '/docs/kotlin/structured-concurrency',
+  '协程异常处理': '/docs/kotlin/coroutine-exception-handling',
+  'Flow 冷流': '/docs/kotlin/flow-cold-stream',
+  'StateFlow / SharedFlow': '/docs/kotlin/stateflow-sharedflow',
+  'Flow 背压与缓冲': '/docs/kotlin/flow-backpressure',
+  'Channel 与 produce': '/docs/kotlin/channel-produce',
+  '运算符重载': '/docs/kotlin/operator-overloading',
+  '解构声明': '/docs/kotlin/destructuring',
+  'infix 与 tailrec': '/docs/kotlin/infix-tailrec',
+  '内联类与类型别名': '/docs/kotlin/value-class-typealias',
+  '注解与反射': '/docs/kotlin/annotations-reflection',
+  '异常与断言': '/docs/kotlin/exceptions-assertions',
+  'Java 互操作': '/docs/kotlin/java-interop',
+  'DSL 与类型安全构建器': '/docs/kotlin/dsl-builders',
+  '线程与并发工具': '/docs/kotlin/threads-concurrency',
+  '测试相关': '/docs/kotlin/testing',
+  'Kotlin 2.x 与 K2': '/docs/kotlin/kotlin-2-k2',
+  // Compose
+  '@Composable 函数约定': '/docs/compose/composable-conventions',
+  '声明式 UI 与重组': '/docs/compose/declarative-ui-recomposition',
+  '组合与组合树': '/docs/compose/composition-tree',
+  'State 与 mutableStateOf': '/docs/compose/state-mutable-state-of',
+  'remember 与 rememberSaveable': '/docs/compose/remember-saveable',
+  '状态提升（state hoisting）': '/docs/compose/state-hoisting',
+  '单向数据流 UDF': '/docs/compose/udf',
+  'ViewModel + Compose': '/docs/compose/viewmodel-compose',
+  '副作用 API': '/docs/compose/side-effects',
+  'rememberCoroutineScope': '/docs/compose/remember-coroutine-scope',
+  'rememberUpdatedState': '/docs/compose/remember-updated-state',
+  'derivedStateOf': '/docs/compose/derived-state-of',
+  'produceState / snapshotFlow': '/docs/compose/produce-state-snapshot-flow',
+  '布局基础': '/docs/compose/layout-basics',
+  'Modifier 机制': '/docs/compose/modifier-mechanism',
+  '常用 Modifier': '/docs/compose/common-modifiers',
+  '约束与测量': '/docs/compose/constraints-measurement',
+  'LazyColumn / LazyRow': '/docs/compose/lazy-list',
+  'LazyVerticalGrid / LazyRow': '/docs/compose/lazy-grid',
+  'Lazy 性能要点': '/docs/compose/lazy-performance',
+  'Paging 3 集成': '/docs/compose/paging3',
+  'Scaffold 骨架': '/docs/compose/scaffold',
+  'Material 3 组件': '/docs/compose/material3-components',
+  'TopAppBar 与导航': '/docs/compose/top-app-bar',
+  'Text 与富文本': '/docs/compose/text-richtext',
+  '主题系统': '/docs/compose/theme-system',
+  '暗色模式与自定义设计系统': '/docs/compose/dark-theme-design-system',
+  '图片加载': '/docs/compose/image-loading',
+  '图标': '/docs/compose/icons',
+  '属性动画': '/docs/compose/property-animation',
+  '显示/隐藏动画': '/docs/compose/visibility-animation',
+  'Transition API': '/docs/compose/transition-api',
+  '手势处理': '/docs/compose/gestures',
+  '拖拽与滑动': '/docs/compose/drag-swipe',
+  '滚动容器': '/docs/compose/scroll-containers',
+  '输入与焦点': '/docs/compose/input-focus',
+  '无障碍支持': '/docs/compose/accessibility',
+  '测试标记': '/docs/compose/test-tags',
+  'Navigation Compose': '/docs/compose/navigation-compose',
+  '状态保存': '/docs/compose/state-saving',
+  '重组稳定性': '/docs/compose/recomposition-stability',
+  '重组范围与跳过': '/docs/compose/recomposition-scope',
+  '强跳过模式': '/docs/compose/strong-skipping',
+  '自定义 Layout': '/docs/compose/custom-layout',
+  '自定义绘制': '/docs/compose/custom-drawing',
+  '窗口适配': '/docs/compose/window-insets',
+  '下拉刷新': '/docs/compose/pull-to-refresh',
+  '弹层组件': '/docs/compose/dialogs-popups',
+  '与 View 互操作': '/docs/compose/view-interop',
+  '生命周期感知': '/docs/compose/lifecycle-aware',
+  '性能调试': '/docs/compose/performance-profiling',
+  '@Preview': '/docs/compose/preview',
+  'UI 测试': '/docs/compose/ui-testing',
+  '依赖与版本': '/docs/compose/bom-versions',
+  // OkHttp
+  'OkHttpClient 单例': '/docs/okhttp/client-singleton',
+  'Client 配置项': '/docs/okhttp/client-timeouts',
+  '重试与连接': '/docs/okhttp/retry-connection',
+  'Request / Response 模型': '/docs/okhttp/request-response-model',
+  '同步与异步请求': '/docs/okhttp/sync-async',
+  '请求取消': '/docs/okhttp/cancel-call',
+  '与协程集成': '/docs/okhttp/coroutine-integration',
+  '连接池 ConnectionPool': '/docs/okhttp/connection-pool',
+  'HTTP/2 与多路复用': '/docs/okhttp/http2-multiplexing',
+  '拦截器分类': '/docs/okhttp/interceptor-types',
+  '拦截器链': '/docs/okhttp/interceptor-chain',
+  '自定义拦截器': '/docs/okhttp/custom-interceptors',
+  'HttpLoggingInterceptor': '/docs/okhttp/logging-interceptor',
+  '认证 Authenticator': '/docs/okhttp/authenticator',
+  'CookieJar': '/docs/okhttp/cookiejar',
+  'DNS 与自定义 Dns': '/docs/okhttp/dns',
+  'TLS 与证书': '/docs/okhttp/tls-certificates',
+  '证书固定': '/docs/okhttp/certificate-pinning',
+  '代理与抓包': '/docs/okhttp/proxy-debugging',
+  '缓存 Cache': '/docs/okhttp/cache',
+  '条件请求': '/docs/okhttp/conditional-requests',
+  '压缩': '/docs/okhttp/compression',
+  '表单与文件上传': '/docs/okhttp/form-multipart-upload',
+  '文件下载': '/docs/okhttp/file-download',
+  '重定向': '/docs/okhttp/redirects',
+  'WebSocket': '/docs/okhttp/websocket',
+  'SSE 流式响应': '/docs/okhttp/sse',
+  '响应体必须关闭': '/docs/okhttp/response-body-close',
+  '异常体系': '/docs/okhttp/exception-types',
+  'EventListener 监控': '/docs/okhttp/event-listener',
+  'Dispatcher 并发控制': '/docs/okhttp/dispatcher',
+  'MockWebServer 测试': '/docs/okhttp/mockwebserver',
+  'Retrofit 集成': '/docs/okhttp/retrofit',
+  '序列化方案': '/docs/okhttp/serialization',
+  '明文流量与安全配置': '/docs/okhttp/cleartext-security',
+  '图片加载链路': '/docs/okhttp/image-pipeline',
+  '弱网与重试策略': '/docs/okhttp/weak-network-retry',
+  'OkHttp 4 → 5 迁移': '/docs/okhttp/okhttp5-migration',
+};
+
 function KnowledgeSection({section}) {
   return (
     <section id={section.id} className={styles.section}>
@@ -176,15 +323,29 @@ function KnowledgeSection({section}) {
           <span className={styles.count}>{section.items.length} 项</span>
         </div>
         <ol className={styles.grid}>
-          {section.items.map(([name, desc], idx) => (
-            <li key={name} className={styles.card}>
-              <span className={styles.index}>{idx + 1}</span>
-              <div>
-                <p className={styles.cardTitle}>{name}</p>
-                <p className={styles.cardDesc}>{desc}</p>
-              </div>
-            </li>
-          ))}
+          {section.items.map(([name, desc], idx) => {
+            const to = detailPaths[name];
+            const body = (
+              <>
+                <span className={styles.index}>{idx + 1}</span>
+                <div>
+                  <p className={styles.cardTitle}>{name}</p>
+                  <p className={styles.cardDesc}>{desc}</p>
+                </div>
+              </>
+            );
+            return (
+              <li key={name} className={styles.card}>
+                {to ? (
+                  <Link to={to} className={styles.cardLink}>
+                    {body}
+                  </Link>
+                ) : (
+                  body
+                )}
+              </li>
+            );
+          })}
         </ol>
       </div>
     </section>

@@ -1,0 +1,192 @@
+---
+title: "属性动画：animate*AsState 与 animateContentSize"
+sidebar_position: 30
+sidebar_label: "属性动画"
+description: "讲清 animateFloatAsState 这一族的返回值语义、animationSpec 的选择，以及用 lambda 版 modifier 把动画读取推迟到绘制阶段。"
+---
+
+# 属性动画
+
+> 首页条目：**属性动画 —— animate*AsState、animateContentSize、animateFloatAsState**
+
+## 一、核心结论
+
+1. `animate*AsState` 一族（`animateFloatAsState` / `animateDpAsState` / `animateColorAsState` / `animateIntAsState` / `animateOffsetAsState` …）接收目标值、返回 `State<T>`，**改变目标值不会重建动画，只改变动画终点**，所以按钮每帧换目标值也不会出现动画抖动。
+2. 它的返回值是 `State` 而不是值，这是刻意的：只有在真正读取的地方才会触发重组。写成 `Modifier.offset(dy = offset.dp)` 会在动画每一帧重组整个函数；写成 `Modifier.offset { IntOffset(0, offset.roundToInt()) }` 只在布局阶段读取，重组次数为零。
+3. `animateContentSize()` 是 `Modifier` 而不是 `State`，它给卡片高度变化做过渡，但必须作用在**尺寸真的会变**的容器上；配合 `AnimatedContent` 或 `Crossfade` 会让子内容同时重叠，导致高度抖动，两者一般不同时用。
+
+## 二、原理拆解
+
+### animate*AsState 家族
+
+| API | 目标类型 | 返回 | 典型场景 |
+| --- | --- | --- | --- |
+| `animateFloatAsState` | `Float` | `State<Float>` | 透明度、旋转角度、进度值 |
+| `animateDpAsState` | `Dp` | `State<Dp>` | 间距、圆角、位移 |
+| `animateColorAsState` | `Color` | `State<Color>` | 背景色、文字色渐变 |
+| `animateIntAsState` | `Int` | `State<Int>` | 计数值、层级 |
+| `animateOffsetAsState` | `Offset` | `State<Offset>` | 二维位移 |
+| `animateIntOffsetAsState` | `IntOffset` | `State<IntOffset>` | 像素级位移 |
+| `animateValueAsState` | 任意 `T` | `State<T>` | 自定义类型 + 自定义 `TwoWayConverter` |
+
+公共参数：`targetValue`、`animationSpec`（默认 `spring()`）、`visibilityThreshold`（判定"动画到位"的精度阈值）、`label`（给 Android Studio 动画预览用的标识）、`finishedListener: ((T) -> Unit)?`。
+
+### animationSpec 怎么选
+
+| Spec | 关键参数 | 手感 | 适用 |
+| --- | --- | --- | --- |
+| `spring()`（各 `animate*AsState` 默认） | `dampingRatio`、`stiffness` | 带轻微回弹、可被中途打断 | 绝大多数交互动画 |
+| `tween()` | `durationMillis`、`delayMillis`、`easing` | 匀速可控、固定时长 | 需要与控制时长对齐、转场 |
+| `keyframes()` | `durationMillis` + 各帧 `KeyframesSpecConfig` | 分段精确控制 | 复杂关键帧、波形 |
+| `snap()` | 无 | 立即跳变 | 关闭动画、无障碍减少动效 |
+
+`spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow)` 是"稳但不拖"的常用组合；`Spring.DampingRatioHighBouncy` 才带回弹，别在列表项上默认开。
+
+### 三种读取位置
+
+| 写法 | 读取发生在 | 代价 |
+| --- | --- | --- |
+| `Modifier.alpha(alpha)` / `Modifier.offset(x.dp)` | 组合阶段 | 动画每帧重组当前可组合项 |
+| `Modifier.offset { IntOffset(...) }` / `Modifier.graphicsLayer { alpha = ... }` | 布局 / 绘制阶段 | 只重跑布局或绘制，跳过组合 |
+| `painter` / `drawBehind` 内部读取 | 绘制阶段 | 同上，最省钱 |
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["调用 animateFloatAsState 传入 targetValue"] --> B{"targetValue 与当前动画终点相同吗"}
+    B -- "相同" --> C["返回已有动画对象 不重建"]
+    B -- "不同" --> D{"已有正在运行的动画吗"}
+    D -- "有" --> E["更新动画终点 从当前速度继续"]
+    D -- "无" --> F["按 animationSpec 新建 Animatable"]
+    E --> G["动画帧驱动内部 State 写入"]
+    F --> G
+    G --> H{"读取这个 State 的位置在哪"}
+    H -- "组合阶段" --> I["重组当前可组合项 再布局绘制"]
+    H -- "布局 lambda" --> J["只重跑 layout 与 draw"]
+    H -- "绘制 lambda" --> K["只重跑 draw 最省"]
+    I --> L["到达 visibilityThreshold 后停止并回调 finishedListener"]
+    J --> L
+    K --> L
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例在组合阶段读取动画值，并且用 `animateFloatAsState` 驱动了一个本该由 `animateContentSize` 处理的高度。
+
+```kotlin
+// 反例：动画值在组合阶段被读取，每帧重组整个函数
+@Composable
+fun BadExpandCard(expanded: Boolean) {
+    val padding by animateDpAsState(
+        targetValue = if (expanded) 24.dp else 8.dp,
+        animationSpec = tween(durationMillis = 800)   // 时长过长，交互不跟手
+    )
+    val alpha by animateFloatAsState(if (expanded) 1f else 0f)
+
+    Column(
+        modifier = Modifier
+            .padding(padding)                        // 组合阶段读取 padding
+            .alpha(alpha)                            // 又一个组合阶段读取
+            .height(if (expanded) 200.dp else 80.dp) // 硬切高度，没有任何过渡
+    ) {
+        Text("内容")
+    }
+}
+```
+
+正例一把读取挪进 lambda 版 modifier，并把高度变化交给 `animateContentSize`。
+
+```kotlin
+// 正例一：读取推迟到布局与绘制阶段，重组次数为 0
+@Composable
+fun ExpandCard(expanded: Boolean) {
+    // 展开时卡片整体上浮，用 Dp 表示位移量
+    val lift by animateDpAsState(
+        targetValue = if (expanded) 12.dp else 0.dp,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "cardLift"
+    )
+    val alpha by animateFloatAsState(
+        targetValue = if (expanded) 1f else 0f,
+        label = "cardAlpha"
+    )
+
+    Column(
+        modifier = Modifier
+            // 布局阶段读取 lift，只触发重新布局，不触发重组
+            .offset { IntOffset(0, -lift.roundToPx()) }
+            // 绘制阶段读取 alpha，只触发重绘
+            .graphicsLayer { this.alpha = alpha }
+            // 内容尺寸变化自动补间，不需要手写高度
+            .animateContentSize(
+                animationSpec = spring(stiffness = Spring.StiffnessMediumLow)
+            )
+    ) {
+        Text("内容")
+    }
+}
+```
+
+正例二演示"按钮目标值高频变化"的正确姿势：用 `InteractionSource` 驱动、用 `animateColorAsState` 做动画，并允许动画被打断。
+
+```kotlin
+// 正例二：目标值由交互状态决定，spring 会自动承接中断，无需手动取消
+@Composable
+fun PrimaryButton(text: String, onClick: () -> Unit) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+
+    val backgroundColor by animateColorAsState(
+        targetValue = if (pressed) {
+            MaterialTheme.colorScheme.primaryContainer
+        } else {
+            MaterialTheme.colorScheme.primary
+        },
+        animationSpec = tween(durationMillis = 120),   // 按压反馈要快
+        label = "buttonBackground"
+    )
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.96f else 1f,
+        animationSpec = spring(stiffness = Spring.StiffnessHigh),
+        label = "buttonScale"
+    )
+
+    Button(
+        onClick = onClick,
+        interactionSource = interactionSource,
+        modifier = Modifier.graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+        },
+        colors = ButtonDefaults.buttonColors(containerColor = backgroundColor)
+    ) {
+        Text(text)
+    }
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 每次目标值变化都会重建动画 | `animate*AsState` 内部复用 `Animatable`，只更新终点，中断也是平滑的 |
+| `animate*AsState` 返回的可以直接当值用 | 返回 `State<T>`，必须 `by` 或 `.value` 读取，读取位置决定重组范围 |
+| `animateContentSize` 可以替代所有尺寸动画 | 它只补间内容尺寸，遇到 `fillMaxHeight` 或固定尺寸的父容器不会生效 |
+| `tween` 比 `spring` 更"稳定"所以更常用 | 各 `animate*AsState` 默认 `spring`，可中断、更贴合手势；`tween` 只在需要固定时长时用 |
+| 动画时长越长越"顺滑" | 超过 300ms 的交互动画会明显拖手，按压反馈应在 100–150ms |
+| 用 `Modifier.alpha(Float)` 比 `graphicsLayer` 简单 | `alpha` 是组合阶段参数，动画每帧都会重组；`graphicsLayer` 只在绘制阶段读取 |
+
+## 六、自测清单
+
+- [ ] 能说出 `animateFloatAsState` 返回 `State<Float>` 的原因，以及它在不同读取位置的重组代价。
+- [ ] 能按场景在 `spring` / `tween` / `keyframes` / `snap` 中做正确选择并解释理由。
+- [ ] 能把 `Modifier.offset(dp)` 改写成 `Modifier.offset { }`，并说明为什么更省。
+- [ ] 知道 `animateContentSize` 的适用边界，以及它与 `AnimatedContent` 的区别。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

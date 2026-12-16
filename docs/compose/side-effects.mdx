@@ -1,0 +1,173 @@
+---
+title: "副作用 API：LaunchedEffect、SideEffect、DisposableEffect 的触发时机"
+sidebar_position: 9
+sidebar_label: "副作用 API"
+description: "composable 会被反复执行，任何\"必须只发生一次\"或\"需要成对出现\"的逻辑，都要靠副作用 API 显式表达。"
+---
+
+# 副作用 API
+
+> 首页条目：**副作用 API —— LaunchedEffect / SideEffect / DisposableEffect 的触发时机**
+
+## 一、核心结论
+
+1. 副作用 API 解决的是同一个矛盾：**composable 会被执行任意次，而有些逻辑只能执行一次、或必须成对执行**。三个 API 的区别只在"什么时候执行"与"什么时候清理"。
+2. 触发时机可以一句话记住：`LaunchedEffect` 在**进入组合或 key 变化**时启动协程、离开组合时取消；`SideEffect` 在**每次成功重组之后**同步执行、没有清理；`DisposableEffect` 与 `LaunchedEffect` 同样靠 key 重启，但清理动作由你写的 `onDispose` 负责。
+3. key 决定重启：`LaunchedEffect(Unit)` 等价于"只在第一次进入组合时执行"。**只要 effect 里读了外部变量，那个变量就应该出现在 key 里**，否则协程会一直握着一个过期闭包。
+
+## 二、原理拆解
+
+### 2.1 三者的对照表
+
+| API | 执行时机 | 是否有清理 | 是否挂起 | 典型场景 |
+| --- | --- | --- | --- | --- |
+| `LaunchedEffect(key1, block)` | 进入组合时、任一 key 变化时 | 自动取消协程 | 是 | 加载数据、动画、`snapshotFlow` 收集 |
+| `SideEffect { }` | 每次**成功**重组后，同步执行 | 无 | 否 | 把状态同步给非 Compose 对象、埋点上报 |
+| `DisposableEffect(key1)` | 进入组合时、key 变化时 | `onDispose` 必需 | 否 | 注册/注销监听、绑定生命周期观察者 |
+| `rememberCoroutineScope()` | 返回作用域，随组合取消 | 自动 | — | 在回调中启动协程 |
+| `rememberUpdatedState(v)` | 返回最新值容器 | 无 | 否 | 长生命周期 effect 读取最新 lambda |
+| `produceState(init, key)` | 进入组合时启动 | 自动取消 | 是 | 把非 Compose 数据源转成 `State` |
+
+### 2.2 为什么必须是"effect"而不是函数体
+
+Compose 把组合分成两个阶段：**组合（compose）** 与 **应用（apply）**。effect 并不在函数体执行时立即运行，而是被排进一张待执行表，等整棵子树都组合完成、变更正式生效后，再统一按顺序执行：
+
+```text
+组合阶段：执行 composable，遇到 LaunchedEffect 只是"登记"
+应用阶段：变更生效，逐个执行 SideEffect / 启动 LaunchedEffect 的协程 / 执行 onDispose
+```
+
+这带来一个关键保证：`LaunchedEffect` 里的代码看到的状态，是**这一帧最终生效的状态**，而不是半途中间态。
+
+### 2.3 key 的语义
+
+| 写法 | 语义 | 适用 |
+| --- | --- | --- |
+| `LaunchedEffect(Unit)` | 整个组合生命周期只跑一次 | 页面初始化，且不依赖任何参数 |
+| `LaunchedEffect(userId)` | `userId` 变了就取消重跑 | 依赖参数拉数据，最常用 |
+| `LaunchedEffect(true)` | 与 `Unit` 等价，但语义更模糊 | 不推荐 |
+| `DisposableEffect(owner)` | `owner` 变了先 `onDispose` 再重新注册 | 绑定生命周期、注册回调 |
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["Composable 执行到 LaunchedEffect"] --> B["登记到 effect 表，函数体不立即执行"]
+    B --> C["子树组合完成，进入 apply 阶段"]
+    C --> D{"这是首次进入组合吗"}
+    D -- "是" --> E["启动协程或执行 block，onDispose 存入表"]
+    D -- "否" --> F{"任一 key 与上次相同吗"}
+    F -- "相同" --> G["不重启，协程继续运行"]
+    F -- "不同" --> H["先执行旧 onDispose 并取消旧协程"]
+    H --> E
+    E --> I["界面稳定，等待下一次失效"]
+    I --> J{"节点离开组合"}
+    J -- "是" --> K["取消协程并执行 onDispose"]
+    J -- "否" --> I
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例把副作用直接写在函数体里，并让 `DisposableEffect` 缺少配对清理。
+
+```kotlin
+// 反例 1：函数体里直接发请求、注册监听 —— 每次重组都执行一次
+@Composable
+fun BadProfile(userId: String, analytics: Analytics) {
+    analytics.logScreenView("profile")            // 重组 10 次就上报 10 次
+
+    // 这是普通函数调用，不是协程，会阻塞组合
+    val user = runBlocking { repository.load(userId) }
+
+    // 反例 2：注册了监听但从不注销
+    DisposableEffect(Unit) {
+        sensorManager.registerListener(listener)
+        // 缺少 onDispose，离开界面后回调研判仍在跑
+    }
+
+    Text(text = user.name)
+}
+
+// 反例 3：SideEffect 里改状态，形成无限重组
+@Composable
+fun BadCounter() {
+    var count by remember { mutableStateOf(0) }
+    SideEffect { count++ }        // 每次重组都改状态，又触发重组，死循环
+}
+```
+
+正例一：用 `LaunchedEffect` 承载挂起加载，依赖参数作为 key。
+
+```kotlin
+// 正例 1：参数变化才重新加载，离开组合自动取消
+@Composable
+fun Profile(userId: String, viewModel: ProfileViewModel = viewModel()) {
+    // userId 变化 → 取消上一次请求 → 用新参数重启
+    LaunchedEffect(userId) {
+        viewModel.load(userId)      // 挂起函数，直接在协程里调用
+    }
+
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    ProfileContent(state = uiState)
+}
+```
+
+正例二演示"注册—注销"如何成对执行，以及 `SideEffect` 怎样只做同步、不写回状态。
+
+```kotlin
+// 正例 2：进入时注册，key 变化或离开组合时先注销
+@Composable
+fun SensorBanner(sensorManager: SensorManager, onShake: () -> Unit) {
+    // 用 rememberUpdatedState 让监听器始终调用最新回调，而不必重启注册
+    val currentOnShake by rememberUpdatedState(onShake)
+
+    DisposableEffect(sensorManager) {
+        val listener = object : SensorEventListener {
+            override fun onSensorChanged(event: SensorEvent) { currentOnShake() }
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+        }
+        sensorManager.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_UI)
+        onDispose {
+            sensorManager.unregisterListener(listener)   // 一定会执行
+        }
+    }
+
+    Text("摇一摇试试")
+}
+
+// 延伸：SideEffect 用于每次成功重组后同步给外部，不产生新状态，不会造成回环
+@Composable
+fun ScreenReporter(screenName: String, analytics: Analytics, screenVisible: Boolean) {
+    // 仅在成功重组后执行，且不写回状态，不会触发下一次重组
+    SideEffect {
+        analytics.setCurrentScreen(screenName, visible = screenVisible)
+    }
+
+    // 需要"只在参数变化时上报一次"时，改用 LaunchedEffect
+    LaunchedEffect(screenName) {
+        analytics.logScreenView(screenName)
+    }
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| "写在 composable 函数体里也会只执行一次" | 函数体每次重组都执行；一次性逻辑必须包进 effect |
+| "`LaunchedEffect(Unit)` 里能读到最新参数" | 协程捕获的是启动那一刻的闭包，参数变了也不会重启，应把参数写进 key 或用 `rememberUpdatedState` |
+| "`DisposableEffect` 可以只写注册不写清理" | 缺少 `onDispose` 编译通不过；即使能写，资源也会泄漏 |
+| "`SideEffect` 里可以放心改状态" | 它在每次重组后执行，改状态会引发下一次重组，容易形成死循环 |
+| "effect 的 key 用 `true` 或列表更灵活" | 用可变对象当 key 会因 `equals` 判定失效或反复重启，优先用稳定标量 |
+| "`rememberCoroutineScope` 能替代 `LaunchedEffect` 做初始加载" | 它只在回调里可用；组合期间启动副作用属于错误用法，初始加载应交给 `LaunchedEffect` |
+
+## 六、自测清单
+
+- [ ] 能用一个表格说清 `LaunchedEffect`、`SideEffect`、`DisposableEffect` 各自的执行时机与清理方式。
+- [ ] 能解释 effect 为什么在"应用阶段"而不是"组合阶段"执行，以及这带来的保证。
+- [ ] 拿到一段 `LaunchedEffect(Unit)` 的代码，能判断它是否漏掉了必要的 key。
+- [ ] 能识别 `SideEffect` 或函数体导致重复执行/无限重组的问题，并给出正确改法。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

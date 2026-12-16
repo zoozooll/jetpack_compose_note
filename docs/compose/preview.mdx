@@ -1,0 +1,190 @@
+---
+title: "预览：@Preview 多设备组合与 PreviewParameter 批量样例"
+sidebar_position: 52
+sidebar_label: "@Preview"
+description: "用可重复的 @Preview 注解覆盖深色模式、大字体与多设备，用 PreviewParameter 批量喂数据，配合 Live Edit 做到改完即见。"
+---
+
+# @Preview
+
+> 首页条目：**@Preview —— 多设备预览、PreviewParameter 参数化样例与 Live Edit 实时预览**
+
+## 一、核心结论
+
+1. `@Preview` 是**可重复注解**，同一个函数上写多个就能在预览面板里得到多个变体（浅色/深色、手机/平板、不同语言）。用 `group` 把它们归到一组，面板里会折叠显示。
+2. 预览函数必须无业务依赖：不取 `ViewModel`、不发请求、不读磁盘。所有数据通过 `@PreviewParameter` 注入，用一个 `PreviewParameterProvider` 提供正常、空、超长、异常四种样例。
+3. 预览能渲染的前提是组件**无状态可构造**。预览写不出来，通常意味着组件的状态耦合过深，这本身就是设计信号，而不是预览工具的问题。
+
+## 二、原理拆解
+
+### 2.1 常用参数
+
+| 参数 | 示例 | 作用 |
+| --- | --- | --- |
+| `name` | `name = "深色"` | 面板里显示的名字 |
+| `group` | `group = "主题"` | 分组折叠，避免变体过多 |
+| `showBackground` | `showBackground = true` | 画上背景，否则透明底看不清 |
+| `backgroundColor` | `0xFF121212` | 自定义背景色，长整型 ARGB |
+| `uiMode` | `Configuration.UI_MODE_NIGHT_YES` | 深色模式 |
+| `widthDp` / `heightDp` | `widthDp = 320` | 指定画布尺寸，测窄屏溢出 |
+| `fontScale` | `fontScale = 1.5f` | 大字体无障碍场景 |
+| `locale` | `locale = "en-rUS"` | 多语言文案长度 |
+| `device` | `device = Devices.PIXEL_7` | 具体机型边框与状态栏 |
+| `showSystemUi` | `showSystemUi = true` | 带状态栏与导航栏，检查 insets |
+| `apiLevel` | `apiLevel = 34` | 指定渲染所用 API 级别 |
+
+### 2.2 三层的预览策略
+
+| 层次 | 目标 | 推荐做法 |
+| --- | --- | --- |
+| 组件级 | 单组件各形态 | 一个函数多个 `@Preview`，覆盖禁用、选中、超长文本 |
+| 屏幕级 | 整页视觉 | 无状态 `XxxContent` 加假数据，配深色与大字体两个变体 |
+| 回归级 | 防视觉走样 | Preview Screenshot Testing 或 Roborazzi 截图对比 |
+
+### 2.3 PreviewParameter 的工作方式
+
+`@PreviewParameter(provider = X::class, limit = 3)` 让 IDE 用 provider 的 `values` 逐条渲染多个预览实例。`values` 是 `Sequence<T>`，支持 `generateSequence` 造长列表。`limit` 限制条数，避免数据过多导致面板卡住。要点：**一个预览函数最多只能有一个 `@PreviewParameter` 参数**，其余参数必须无默认值之外的可解析类型——实际上只能是这一个参数。
+
+### 2.4 Live Edit 能做什么、不能做什么
+
+Live Edit 在编辑代码时直接把改动推送到正在运行的预览或设备，省去重装 APK。它支持函数体内部的改动（布局、颜色、属性、条件分支），但对**结构性改动**（新增/修改函数签名、新增类、修改 `@Composable` 的参数）会退化为常规重编译，需要重新部署。预览里改了不生效时，先怀疑是不是改了签名。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["编写无状态 Composable"] --> B["添加多个 Preview 注解"]
+    B --> C["IDE 解析注解并构造参数"]
+    C --> D{"是否有 PreviewParameter"}
+    D -- "是" --> E["遍历 provider 提供的样例值逐个渲染"]
+    D -- "否" --> F["按默认或无参方式渲染一次"]
+    E --> G["预览面板展示各变体"]
+    F --> G
+    G --> H["编辑代码并保存"]
+    H --> I{"改动是否在函数体内部"}
+    I -- "是" --> J["Live Edit 直接刷新预览，无需重装"]
+    I -- "否" --> K["走常规增量编译后重新部署"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例在预览里直接构造 `ViewModel` 并触发网络，预览面板要么报错，要么只能看到一个假的空状态。
+
+```kotlin
+// 反例：预览里依赖 ViewModel 与网络，必然渲染失败或只显示加载态
+@Preview(showBackground = true)
+@Composable
+fun BadPreview() {
+    val viewModel: FeedViewModel = viewModel()   // 预览环境没有真实依赖
+    val state by viewModel.uiState.collectAsState()
+
+    FeedScreen(
+        items = state.items,                     // 永远是空表
+        isRefreshing = state.loading,
+        onRefresh = viewModel::refresh,
+    )
+}
+```
+
+正例一：给组件套一层无状态入口，预览只喂数据。
+
+```kotlin
+// 正例 1：无状态组件才能被任意构造
+@Composable
+fun FeedContent(
+    items: List<FeedItem>,
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    LazyColumn(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        items(items, key = { it.id }) { item -> FeedRow(item) }
+    }
+}
+
+@Preview(name = "常规", showBackground = true, group = "列表")
+@Composable
+private fun FeedContentPreview() {
+    AppTheme {
+        FeedContent(
+            items = listOf(
+                FeedItem(1, "Jetpack Compose 重组机制", unread = true),
+                FeedItem(2, "自定义 Layout 实战", unread = false),
+            ),
+            isRefreshing = false,
+            onRefresh = {},
+        )
+    }
+}
+```
+
+正例二：一个 `PreviewParameterProvider` 覆盖关键边界，用 `@PreviewParameter` 批量渲染。
+
+```kotlin
+// 正例 2：边界数据集中在一处维护
+class FeedSamples : PreviewParameterProvider<List<FeedItem>> {
+    override val values: Sequence<List<FeedItem>> = sequenceOf(
+        emptyList(),                                            // 空态
+        List(3) { FeedItem(it.toLong(), "标题 $it", it % 2 == 0) }, // 常规
+        List(2) { FeedItem(100L + it, "超长标题".repeat(10), false) }, // 溢出测试
+    )
+}
+
+@Preview(name = "边界样例", showBackground = true, group = "列表")
+@Composable
+private fun FeedContentSamplesPreview(
+    @PreviewParameter(provider = FeedSamples::class, limit = 3) items: List<FeedItem>,
+) {
+    AppTheme { FeedContent(items = items, isRefreshing = false, onRefresh = {}) }
+}
+```
+
+正例三：用可重复注解一次性覆盖深色、大字体与窄屏，三者是线上最常见的布局走样来源。
+
+```kotlin
+// 正例 3：同一函数多注解，得到三个独立变体
+@Preview(name = "浅色 常规", showBackground = true, group = "适配", device = Devices.PIXEL_7)
+@Preview(
+    name = "深色 大字体",
+    showBackground = true,
+    group = "适配",
+    uiMode = Configuration.UI_MODE_NIGHT_YES,
+    fontScale = 1.5f,
+)
+@Preview(name = "窄屏 320dp", showBackground = true, group = "适配", widthDp = 320, heightDp = 640)
+@Composable
+private fun ProfileHeaderPreview() {
+    AppTheme {
+        // LocalInspectionMode 可用来在预览里替换掉真实图片加载器
+        ProfileHeader(
+            avatar = if (LocalInspectionMode.current) ColorPainter(Color.Gray) else rememberAsyncImage(),
+            name = "林深",
+            bio = "在写一个关于 Compose 的笔记站",
+        )
+    }
+}
+```
+
+依赖分工要清楚：注解来自 `ui-tooling-preview`（可进 `implementation`），渲染器来自 `ui-tooling`（只能 `debugImplementation`）。
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| "预览里可以正常取 `ViewModel`" | 预览没有真实依赖图与网络，通常在构造或请求阶段就失败，必须走无状态入口 |
+| "一个组件只写一个预览就够" | 深色、大字体、窄屏、空数据是四类高频走样场景，需要分别覆盖 |
+| "`@PreviewParameter` 可以配多个参数" | 每个预览函数最多一个参数化参数，且必须是 provider 提供的那一个 |
+| "预览函数可以带业务参数" | 除 `@PreviewParameter` 参数外不能有其他参数，否则 IDE 无法构造 |
+| "Live Edit 能改任何代码" | 函数签名、类型结构等改动仍需重新编译部署，只有函数体改动是实时的 |
+| "`ui-tooling` 可以打进正式包" | 它体积大且仅用于渲染，只能 `debugImplementation`，注解库才可进 release |
+
+## 六、自测清单
+
+- [ ] 能写出一个函数上叠加三个 `@Preview` 注解的写法，并说明 `group` 的作用。
+- [ ] 能实现 `PreviewParameterProvider` 并列出应覆盖的四类边界样例。
+- [ ] 知道 `LocalInspectionMode` 的用途，并能给出一个替换图片加载器的例子。
+- [ ] 能分清 `ui-tooling-preview` 与 `ui-tooling` 的依赖位置差异。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

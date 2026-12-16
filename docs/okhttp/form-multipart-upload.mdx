@@ -1,0 +1,175 @@
+---
+title: "表单与文件上传：FormBody、MultipartBody 与进度回调"
+sidebar_position: 23
+sidebar_label: "表单与文件上传"
+description: "讲清 urlencoded 与 multipart 两种请求体的构造方式、boundary 生成规则，以及流式上传进度回调的实现。"
+---
+
+# 表单与文件上传
+
+> 首页条目：**表单与文件上传 —— FormBody、MultipartBody、上传进度回调**
+
+## 一、核心结论
+
+1. `FormBody` 是 `application/x-www-form-urlencoded`，`add(name, value)` 会自动做百分号编码，编码规则与 `HttpUrl` 一致（空格编成 `+`）；`addEncoded()` 用于传入已经编码好的值，两者**不能混用**同一个参数。
+2. `MultipartBody` 是 `multipart/form-data`，boundary 由 OkHttp 生成（`UUID.randomUUID()` 风格），`MultipartBody.FORM` 就是 `"multipart/form-data".toMediaType()`；用 `addFormDataPart(name, filename, body)` 才能带上 `filename`，不带文件名的字段应使用两参重载。
+3. 上传进度只能靠**自己包装 `RequestBody`**：`contentLength()` 返回总字节、`writeTo(sink)` 里用 `ForwardingSink` 按块累加已写字节；OkHttp 本身不提供任何进度回调。
+
+## 二、原理拆解
+
+两种请求体的结构差异：
+
+| 对比项 | `FormBody` | `MultipartBody` |
+| --- | --- | --- |
+| `Content-Type` | `application/x-www-form-urlencoded` | `multipart/form-data; boundary=xxx` |
+| 是否支持文件 | 不支持（值必须能编成字符串） | 支持，每个 part 自己的 `Content-Type` |
+| 体积开销 | 小，`a=1&b=2` | 大，每部分都有 boundary 与头部 |
+| 默认提交方式 | 服务端按表单参数解析 | 需要服务端按 multipart 解析 |
+| 典型用途 | 登录、简单表单 | 上传图片、附件、混合字段 |
+
+构造 API 一览：
+
+| API | 签名要点 | 说明 |
+| --- | --- | --- |
+| `FormBody.Builder.add` | `add(name: String, value: String)` | 自动编码，值可以为空串 |
+| `FormBody.Builder.addEncoded` | `addEncoded(name, value)` | 值已是编码态，不再处理 |
+| `MultipartBody.Builder.setType` | `setType(type: MediaType)` | 必须是 `multipart/*`，否则抛异常 |
+| `addFormDataPart` | `(name, filename, body)` / `(name, value)` | 生成 `Content-Disposition: form-data; name=..; filename=..` |
+| `Part.createFormData` | `(name, filename, body)` | 等价于单独构造一个 part |
+| `Part.create` | `(headers: Headers, body: RequestBody)` | 需要自定义 `Content-Transfer-Encoding` 时使用 |
+
+上传时的几个硬性约束：
+
+- `RequestBody.contentLength()` 必须准确，返回 -1 会退化成 `Transfer-Encoding: chunked`，部分服务端不接受。
+- 文件要用 `File.asRequestBody(contentType)` 走流式，**不要** `readBytes()` 读成 `ByteArray`，否则大文件直接 OOM。
+- 重试需要 body **可重复读**：`asRequestBody` 可以重复 `writeTo`；如果 body 来自一次性流，要显式声明 `isOneShot() = true`。
+
+## 三、执行流程图
+
+```mermaid
+sequenceDiagram
+    participant App as 业务层
+    participant MB as MultipartBody
+    participant PB as ProgressBody
+    participant OK as OkHttp 编码器
+    participant S as 服务器
+
+    App->>MB: addFormDataPart 字段与文件
+    MB->>PB: 包一层进度包装
+    PB-->>MB: contentLength 为总字节数
+    App->>OK: newCall 发起请求
+    OK->>MB: 写入 boundary 与各 part 头部
+    OK->>PB: 分块调用 writeTo
+    PB-->>App: 每写一块回调 onProgress
+    OK->>S: 按 Content-Length 流式发送
+    S-->>OK: 200 或 413
+    OK-->>App: Response
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例：手拼 boundary 与 `\r\n`，一旦换行符或结尾 boundary 写错，服务端就报解析失败。
+
+```kotlin
+// 反例：手工拼 multipart 报文
+val boundary = "----my-boundary"
+val body = buildString {
+    append("--$boundary\r\n")
+    append("Content-Disposition: form-data; name=\"avatar\"; filename=\"a.png\"\r\n")
+    append("Content-Type: image/png\r\n\r\n")
+    append(pngBytes.decodeToString())          // 二进制当字符串，文件必损坏
+    append("\r\n--$boundary--\r\n")
+}
+val request = Request.Builder()
+    .url("$BASE/upload")
+    .post(body.toRequestBody("multipart/form-data; boundary=$boundary".toMediaType()))
+    .build()
+```
+
+正例一：登录表单用 `FormBody`，编码交给 OkHttp。
+
+```kotlin
+// 正例一：表单提交，自动百分号编码
+val form = FormBody.Builder()
+    .add("username", "张三 01")        // 空格与中文会被正确编码
+    .add("password", "p@ssw0rd")
+    .add("grant_type", "password")
+    .build()
+
+val request = Request.Builder()
+    .url("$BASE/oauth/token")
+    .post(form)                        // FormBody 本身就是一个 RequestBody
+    .build()
+```
+
+正例二：多字段 + 文件上传，并用包装类提供进度回调。
+
+```kotlin
+// 正例二：multipart 上传 + 进度
+class ProgressRequestBody(
+    private val delegate: RequestBody,
+    private val onProgress: (written: Long, total: Long) -> Unit,
+) : RequestBody() {
+
+    override fun contentType(): MediaType? = delegate.contentType()
+
+    override fun contentLength(): Long = delegate.contentLength()
+
+    override fun writeTo(sink: BufferedSink) {
+        val total = contentLength()
+        var written = 0L
+        val counting = object : ForwardingSink(sink) {
+            override fun write(source: Buffer, byteCount: Long) {
+                super.write(source, byteCount)
+                written += byteCount
+                // 回调频率与 buffer 大小相关，业务层自行做节流
+                onProgress(written, total)
+            }
+        }
+        val buffered = counting.buffer()
+        delegate.writeTo(buffered)   // 交给原始 body 写入
+        buffered.flush()
+    }
+}
+
+fun upload(file: File, onProgress: (Long, Long) -> Unit): Response {
+    val fileBody = ProgressRequestBody(file.asRequestBody("image/png".toMediaType()), onProgress)
+
+    val multipart = MultipartBody.Builder()
+        .setType(MultipartBody.FORM)
+        .addFormDataPart("userId", "10086")                        // 纯文本字段
+        .addFormDataPart("avatar", file.name, fileBody)            // 文件字段带 filename
+        .build()
+
+    val request = Request.Builder()
+        .url("$BASE/upload")
+        .post(multipart)
+        .build()
+
+    return client.newCall(request).execute()
+}
+```
+
+进度回调运行在 OkHttp 的写线程上，更新 UI 必须切回主线程；同时建议按 1% 或 100ms 节流，避免高频回调拖慢上传。
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 用 `add` 传已编码的值 | 会被二次编码；已编码的值必须用 `addEncoded` |
+| 把文件读成 `ByteArray` 再上传 | 大文件直接 OOM；必须用 `File.asRequestBody` 流式写 |
+| 手写 boundary 与结尾 `--` | 结尾必须是 `--boundary--`，少一个连字符服务端就解析失败 |
+| `contentLength()` 返回 -1 | 会退化成 chunked，某些网关与对象存储会直接拒绝 |
+| 在 `writeTo` 里做重活或阻塞 | 它会随请求多次调用，重活拖慢整个上传；进度计算要保持轻量 |
+| 认为 body 可以无限重试 | 一次性流 body 需要 `isOneShot() = true`，否则 OkHttp 会在跟随重定向时报错 |
+
+## 六、自测清单
+
+- [ ] 能写出 `FormBody.Builder().add()` 与 `addEncoded()` 的差异，并解释为什么会二次编码。
+- [ ] 能用 `MultipartBody.Builder().setType(MultipartBody.FORM).addFormDataPart(...)` 完成文件上传。
+- [ ] 知道 `contentLength()` 返回 -1 的后果是退化为 chunked。
+- [ ] 能基于 `ForwardingSink` 实现上传进度，并说明回调线程与节流处理。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

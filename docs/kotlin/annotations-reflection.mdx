@@ -1,0 +1,193 @@
+---
+title: "注解与反射：@Target / @Retention、KClass 与 kotlin-reflect 的成本"
+sidebar_position: 40
+sidebar_label: "注解与反射"
+description: "讲清 Kotlin 注解的默认保留策略与使用点目标、KClass 与 java.lang.Class 的差异，以及引入 kotlin-reflect 的真实包体积与性能代价。"
+---
+
+# 注解与反射
+
+> 首页条目：**注解与反射 —— @Target / @Retention、KClass、kotlin-reflect 成本**
+
+## 一、核心结论
+
+1. Kotlin 注解的默认保留策略是 **`AnnotationRetention.RUNTIME`**（与 Java 默认 `CLASS` 不同），所以没写 `@Retention` 的注解默认能被反射读到，也就默认增加了注解信息的方法数。
+2. `@Target` 决定注解能贴在哪些位置；Kotlin 还额外提供**使用点目标**（`@field:`、`@get:`、`@param:`、`@file:`），用来精确控制注解落到字节码的哪个元素上。
+3. 反射有两套：`java.lang.Class`（JDK 自带，零依赖）与 `KClass`（需要 `kotlin-reflect`，约 2.5MB、数千方法）；**只在确实需要读 Kotlin 特有信息（可空性、KProperty、主构造器参数）时才引入**。
+
+## 二、原理拆解
+
+### 1. 保留策略与可见性
+
+| `AnnotationRetention` | 字节码中的位置 | 能否被反射读取 | 典型用途 |
+| --- | --- | --- | --- |
+| `SOURCE` | 不写入 class 文件 | 不能 | 编译期检查，如 `@Suppress`、`@Deprecated` 的部分场景 |
+| `BINARY` | 写入 class 文件，但不可通过反射读取 | 不能 | 供编译器插件、字节码工具使用 |
+| `RUNTIME` | 写入 class 文件且进入 `RuntimeVisibleAnnotations` | 能 | 序列化、DI、路由表等运行时扫描 |
+
+Android 上要特别注意：**`RUNTIME` + 被 R8 裁剪**是注解丢失的头号原因。需要在 `proguard-rules.pro` 中保留注解类与目标类：
+
+```
+-keepattributes *Annotation*
+-keep @interface com.example.MyAnnotation
+```
+
+### 2. @Target 与使用点目标
+
+| 使用点目标 | 注解落到哪里 | 例子 |
+| --- | --- | --- |
+| `@field:` | 背后字段 | `@field:JvmField`、序列化框架读字段 |
+| `@get:` / `@set:` | getter / setter 方法 | `@get:JsonName("n")` |
+| `@param:` | 构造器参数 | 多数 DI 框架需要 |
+| `@property:` | Kotlin 属性本身（仅对 Kotlin 可见） | 需要 `kotlin-reflect` 才能读到 |
+| `@file:` | 文件级，生成 `FileKt` 类上的注解 | `@file:JvmName("Utils")` |
+| `@receiver:` | 扩展函数 / 属性的接收者 | `@receiver:ColorInt` |
+
+不写使用点时，Kotlin 按 `@Target` 允许的优先级选一个默认位置（通常是 `param`、`property`、`field` 中最靠前的），这个"默认"经常与框架期望不一致，所以**给 Java 框架用的注解一定要显式写使用点**。
+
+### 3. KClass 与 Class 的关系
+
+`KClass<T>` 是 Kotlin 的反射门面，`obj::class` 得到 `KClass`，`KClass.java` 得到 `java.lang.Class`。两者的能力差别：
+
+| 能力 | `java.lang.Class` | `KClass`（需 kotlin-reflect） |
+| --- | --- | --- |
+| 获取类名、方法、字段 | 支持 | 支持（多了 Kotlin 视图） |
+| 读取主构造器参数 | 需靠 `@Metadata` 解析或额外注解 | `primaryConstructor` 直接可用 |
+| 遍历属性（`KProperty`） | 只能拿到字段/getter | `memberProperties`、`declaredMemberProperties` |
+| 判断可空性 | 不能 | `returnType.isMarkedNullable` |
+| 调用 `invoke` / 读写属性 | 需 `Method.invoke` | `callBy`、`get` / `set` |
+| 依赖体积 | 0（JDK 内置） | 约 2.5MB，数千方法 |
+
+### 4. 编译期替代方案
+
+反射的三种替代路线，按成本从低到高：
+
+1. **注解处理器 / KSP**：编译期生成代码，运行时零反射（Room、Moshi、Hilt 走这条路）。
+2. **手工注册表**：显式 `Map<String, Factory>`，最快最笨但最可控。
+3. **`kotlin-reflect`**：最灵活，但体积与首次调用延迟都最高（首次反射调用需要解析 `@Metadata`，冷启动常见 10~50ms 抖动）。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["运行时需要读取注解信息"] --> B{"项目里有 kotlin-reflect 吗"}
+    B -- "没有" --> C["只能用 java.lang.Class 反射"]
+    C --> D{"需要 Kotlin 特有信息吗"}
+    D -- "不需要" --> E["getAnnotation 直接读取，成本最低"]
+    D -- "需要主构造器参数或可空性" --> F["需要引入 kotlin-reflect 依赖"]
+    B -- "有" --> G["obj::class 拿到 KClass"]
+    G --> H["findAnnotation 读取注解，只扫描 Kotlin 视图"]
+    F --> H
+    H --> I["首次调用解析 Metadata 注解，有冷启动延迟"]
+    I --> J["结果可缓存到 Map 复用"]
+    E --> J
+    J --> K["注意 R8 裁剪导致注解丢失，需要 keep 规则"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+### 反例 1：注解没写保留策略，误以为不会被反射看到
+
+```kotlin
+// 反例：Kotlin 默认 RUNTIME，注解进入了 class 文件，增加了方法数
+// 而且被 R8 裁剪后运行时可能读不到，行为变得不可预测
+@Target(AnnotationTarget.CLASS)
+annotation class Route(val path: String)
+```
+
+### 反例 2：给 Java 框架用的注解没写使用点
+
+```kotlin
+// 反例：不写 @field:，注解可能落到构造器参数上，Gson 这类字段型框架就读不到
+class User(
+    @SerializedName("user_name") val name: String
+)
+```
+
+### 正例 1：显式声明保留策略与使用点
+
+```kotlin
+// 编译期校验用，不需要进入字节码
+@Target(AnnotationTarget.CLASS)
+@Retention(AnnotationRetention.SOURCE)
+annotation class InternalApi
+
+// 运行时扫描用，必须 RUNTIME，并在 proguard 中保留
+@Target(AnnotationTarget.CLASS)
+@Retention(AnnotationRetention.RUNTIME)
+@MustBeDocumented
+annotation class Route(val path: String)
+
+data class User(
+    // 明确指定注解落在字段上，Java 侧反射能读到
+    @field:SerializedName("user_name") val name: String
+)
+```
+
+### 正例 2：只用 java.lang.Class，不引入 kotlin-reflect
+
+```kotlin
+// 只需要类上的注解，完全不需要 kotlin-reflect 的 2.5MB
+object RouteRegistry {
+
+    private val cache = mutableMapOf<Class<*>, String>()
+
+    fun pathOf(clazz: Class<*>): String = cache.getOrPut(clazz) {
+        clazz.getAnnotation(Route::class.java)?.path
+            ?: error("类 ${clazz.name} 缺少 @Route 注解")
+    }
+}
+
+// 使用处
+val path = RouteRegistry.pathOf(ProfileActivity::class.java)
+```
+
+### 正例 3：确实需要 Kotlin 信息时才用 KClass
+
+```kotlin
+// 需要读取主构造器参数与可空性，此时 kotlin-reflect 不可省
+fun <T : Any> create(clazz: KClass<T>, args: Map<String, Any?>): T {
+    val ctor = clazz.primaryConstructor
+        ?: error("${clazz.simpleName} 没有主构造器")
+
+    // 只传入非空且不为 null 的参数，null 交给默认值处理
+    val callArgs = ctor.parameters
+        .filter { p -> args[p.name] != null || !p.type.isMarkedNullable }
+        .associateWith { p -> args[p.name] }
+
+    return ctor.callBy(callArgs)   // callBy 支持省略带默认值的参数
+}
+```
+
+### 正例 4：缓存反射结果，避免重复解析
+
+```kotlin
+// 反射的第一次调用最贵，把结果存下来，后续几乎是 Map 查找
+private val cache = ConcurrentHashMap<Class<*>, List<Field>>()
+
+fun fieldsOf(clazz: Class<*>): List<Field> = cache.getOrPut(clazz) {
+    clazz.declaredFields.onEach { it.isAccessible = true }
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| Kotlin 注解默认是 `SOURCE` | 默认是 `RUNTIME`，会进入字节码；纯编译期检查应显式写 `SOURCE` |
+| `@Target` 写了就够 | Java 框架读的是字节码元素，必须配合使用点目标如 `@field:`、`@get:` |
+| 反射读到注解后就一定稳定 | R8 / ProGuard 会移除注解，需要 `-keepattributes *Annotation*` 与 keep 规则 |
+| `KClass` 就是 `Class` 的包装，不额外依赖 | `primaryConstructor`、`memberProperties`、`isMarkedNullable` 都需要 `kotlin-reflect` |
+| 反射性能可以忽略 | 首次调用要解析 `@Metadata`，冷启动有毫秒级抖动；高频路径应缓存或改用 KSP |
+| `isAccessible = true` 在 `KClass` 上不需要 | 访问私有成员仍需 `kotlin.reflect.jvm.isAccessible`，且受 JDK 模块系统限制 |
+
+## 六、自测清单
+
+- [ ] 能说出 `SOURCE` / `BINARY` / `RUNTIME` 三种保留策略在字节码中的差异。
+- [ ] 能解释为什么给 Java 框架的注解要写 `@field:` 或 `@get:`，并列出四个使用点目标。
+- [ ] 能对比 `java.lang.Class` 与 `KClass` 的能力边界与依赖成本。
+- [ ] 知道注解在 R8 下丢失的原因，并能写出对应的 keep 规则。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

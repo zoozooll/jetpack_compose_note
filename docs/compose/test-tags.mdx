@@ -1,0 +1,211 @@
+---
+title: "测试标记：Modifier.testTag 与 onNodeWithTag 定位"
+sidebar_position: 38
+sidebar_label: "测试标记"
+description: "讲清 testTag 与语义树的关系、useUnmergedTree 的使用时机，以及测试里定位、操作、断言的完整写法。"
+---
+
+# 测试标记
+
+> 首页条目：**测试标记 —— Modifier.testTag 与 onNodeWithTag 定位**
+
+## 一、核心结论
+
+1. `Modifier.testTag("login")` 只是给语义节点加了一个 `testTag` 属性，它不是 View 的 ID，**不参与读屏**；测试通过 `onNodeWithTag("login")` 在语义树里查找，所以标记必须贴在**最终被合并的那个节点**上。
+2. 默认查找用的是**合并后的语义树**：可点击行里子 `Text` 的 `testTag` 会被合并进父节点，导致 `onNodeWithTag` 匹配不到。此时要么把标记移到父节点，要么查询时加 `useUnmergedTree = true`。
+3. 标签值必须集中成常量（如 `object TestTags { const val Login = "login" }`），散落的字符串字面量会在重构时静默失效——测试不会报错，只会"找不到节点"，排查成本极高。
+
+## 二、原理拆解
+
+### 定位 API 一览
+
+| 匹配器 | 匹配依据 | 备注 |
+| --- | --- | --- |
+| `onNodeWithTag(tag, useUnmergedTree = false)` | `testTag` | 最稳定，不受文案改动影响 |
+| `onAllNodesWithTag(tag)` | `testTag`，返回全部 | 用于列表项数量断言 |
+| `onNodeWithText(text, substring = false, ignoreCase = false)` | 可见文本 | 文案会变，只适合校验展示 |
+| `onNodeWithContentDescription(label)` | 无障碍描述 | 与 `contentDescription` 一致 |
+| `onNode(matcher, useUnmergedTree)` | 任意 `SemanticsMatcher` | 组合条件时使用 |
+| `hasTestTag(tag) and hasText("…")` | 组合匹配 | `and` / `or` 可叠加 |
+
+### 常用操作与断言
+
+| 操作 | 作用 |
+| --- | --- |
+| `performClick()` | 点击节点，触发语义 `onClick` |
+| `performTextInput("x")` | 向输入框写入文本 |
+| `performTextReplacement("x")` | 替换全部文本 |
+| `performScrollTo()` | 滚动容器内滚到该节点 |
+| `performScrollToNode(matcher)` | 在懒加载列表里定位并滚动 |
+| `assertIsDisplayed()` | 已显示且可见 |
+| `assertIsNotDisplayed()` | 未显示 |
+| `assertExists()` / `assertDoesNotExist()` | 存在性 |
+| `assertTextEquals("…")` | 文本完全相等 |
+| `assertIsEnabled()` / `assertIsNotEnabled()` | 可用性 |
+| `assertCountEquals(n)` | 配合 `onAllNodes` 断言数量 |
+
+### 合并树与未合并树
+
+| 查询方式 | 看到的节点 | 适用 |
+| --- | --- | --- |
+| `useMergedTree = true`（默认） | 只有合并后的可聚焦节点 | 模拟真实用户操作 |
+| `useUnmergedTree = true` | 每个语义节点单独可见 | 断言装饰性子节点、内部图标 |
+
+判断标准很简单：**测"用户能做什么"用合并树，测"界面渲染了什么细节"用未合并树。**
+
+还有一个特殊开关：`Modifier.semantics { testTagsAsResourceId = true }`（需 `@OptIn(ExperimentalComposeUiApi::class)`），它把 `testTag` 暴露成 `resource-id`，供 UI Automator / Espresso 跨进程查找。这个开关要放在**根节点**上并向下继承，只在混合测试体系里用。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["测试调用 onNodeWithTag"] --> B{"useUnmergedTree 参数"}
+    B -- "false 默认" --> C["在合并后的语义树中查找"]
+    B -- "true" --> D["在未合并的原始语义树中查找"]
+    C --> E{"找到几个匹配节点"}
+    D --> E
+    E -- "0 个" --> F["抛出 AssertionError 找不到节点"]
+    E -- "多于 1 个" --> G["抛出异常 匹配不唯一"]
+    E -- "恰好 1 个" --> H["返回 SemanticsNodeInteraction"]
+    F --> I{"标记是否贴在子节点上被合并了"}
+    I -- "是" --> J["改用父节点标记 或开启 useUnmergedTree"]
+    I -- "否" --> K["检查条件渲染与懒加载是否还没出现"]
+    H --> L["执行 perform 系列操作"]
+    L --> M["触发语义动作 如 onClick 或文本输入"]
+    M --> N["推进重组与主时钟"]
+    N --> O["执行 assert 系列断言"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例把 `testTag` 贴在被合并的子节点上，并用字面量而不是常量。
+
+```kotlin
+// 反例：标记在可点击行的子节点上，默认合并树里查不到
+@Composable
+fun BadLoginScreen(onLogin: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onLogin() }        // clickable 会合并子节点语义
+            .padding(16.dp)
+    ) {
+        Text("登录", modifier = Modifier.testTag("login"))  // 被合并进 Row
+    }
+}
+```
+
+```kotlin
+// 反例测试：断言失败，报 "Failed to find node with tag login"
+@Test
+fun badLoginTest() {
+    composeTestRule.setContent { BadLoginScreen(onLogin = {}) }
+    composeTestRule.onNodeWithTag("login").performClick()   // 匹配 0 个节点
+}
+```
+
+正例一把标签集中管理，标记贴在交互节点上，测试按合并树操作。
+
+```kotlin
+// 正例一：标签集中定义，测试与实现共享同一常量
+object TestTags {
+    const val LoginButton = "login_button"
+    const val AccountField = "account_field"
+    const val MessageList = "message_list"
+    fun messageItem(id: String) = "message_item_$id"
+}
+
+@Composable
+fun LoginScreen(onLogin: () -> Unit) {
+    var account by rememberSaveable { mutableStateOf("") }
+
+    Column(modifier = Modifier.padding(16.dp)) {
+        BasicTextField(
+            value = account,
+            onValueChange = { account = it },
+            singleLine = true,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag(TestTags.AccountField)
+        )
+        Button(
+            onClick = onLogin,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag(TestTags.LoginButton)   // 贴在真正响应用户操作的节点
+        ) {
+            Text("登录")
+        }
+    }
+}
+```
+
+```kotlin
+// 正例一测试：合并树即可完成定位与操作
+@Test
+fun loginFlow() {
+    composeTestRule.setContent { LoginScreen(onLogin = { clicked = true }) }
+
+    composeTestRule.onNodeWithTag(TestTags.AccountField).performTextInput("alice")
+    composeTestRule.onNodeWithTag(TestTags.LoginButton).assertIsDisplayed().performClick()
+
+    assertTrue(clicked)
+}
+```
+
+正例二演示未合并树的用法、懒加载列表的定位，以及等待异步内容。
+
+```kotlin
+// 正例二之一：断言子节点的装饰细节，必须用未合并树
+@Test
+fun messageItemShowsUnreadBadge() {
+    composeTestRule.setContent { MessageRow(message = fakeMessage, unread = true) }
+
+    // 父节点已合并语义，子图标只能在未合并树里找到
+    composeTestRule
+        .onNodeWithTag(TestTags.messageItem("42"), useUnmergedTree = true)
+        .assertExists()
+
+    composeTestRule.onNodeWithTag(TestTags.MessageList).performScrollToNode(
+        hasTestTag(TestTags.messageItem("42"))
+    )
+    composeTestRule.onNodeWithTag(TestTags.messageItem("42")).performClick()
+}
+
+// 正例二之二：等待异步数据到位后再断言数量
+@Test
+fun listLoadsFromNetwork() {
+    composeTestRule.setContent { MessageListScreen(viewModel) }
+
+    composeTestRule.waitUntil(timeoutMillis = 3_000) {
+        composeTestRule
+            .onAllNodesWithTag(TestTags.MessageList)
+            .fetchSemanticsNodes()
+            .isNotEmpty()
+    }
+
+    composeTestRule.onAllNodesWithTag(TestTags.messageItem("42")).assertCountEquals(1)
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| `testTag` 相当于 View 的 ID | 它只是语义属性，不参与读屏，也不会出现在无障碍信息里 |
+| 标记贴在哪个节点都能查到 | 父节点开启语义合并后，子节点标记会被吸收，默认查询不到 |
+| `useUnmergedTree = true` 更适合所有场景 | 它绕过真实交互路径，会让"用户点不到"的问题在测试里测不出来 |
+| 测试里直接写字面量更快 | 重构后字符串不一致，测试只会报"找不到节点"，不会报"标记改名了" |
+| `performClick` 能点击任意节点 | 节点必须带 `onClick` 语义动作，纯装饰节点会报无可用动作 |
+| 断言失败时加 `waitForIdle` 就能解决 | 异步数据要靠 `waitUntil` 轮询条件，`waitForIdle` 只等组合与动画空闲 |
+
+## 六、自测清单
+
+- [ ] 能解释 `testTag` 与语义树的关系，以及为什么它不影响读屏。
+- [ ] 能判断某个标签该贴在父节点还是子节点，并知道何时需要 `useUnmergedTree = true`。
+- [ ] 会把测试标签集中成常量对象，并写出按标签定位、操作、断言的完整测试。
+- [ ] 会用 `performScrollToNode` 在懒加载列表里定位，用 `waitUntil` 等待异步内容。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

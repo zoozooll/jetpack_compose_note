@@ -1,0 +1,195 @@
+---
+title: "Channel 与 produce：生产者消费者模型、容量策略与和 Flow 的取舍"
+sidebar_position: 35
+sidebar_label: "Channel 与 produce"
+description: "讲清 Channel 的四种容量语义、produce / consumeEach 的协程结构化保证、扇出与扇入模式，以及 Channel 与 Flow 各自该在什么场景使用。"
+---
+
+# Channel 与 produce
+
+> 首页条目：**Channel 与 produce —— 生产者-消费者、容量策略、与 Flow 的取舍**
+
+## 一、核心结论
+
+1. `Channel` 是**协程间的一次性队列**：每个元素只会被**一个**接收者拿到（点对点），这是它与 `SharedFlow`（广播给所有订阅者）最本质的区别。
+2. 容量策略决定 `send` 何时挂起：`RENDEZVOUS`（0，必须双方同时就绪）、`BUFFERED`（64）、`CONFLATED`（1，覆盖旧值）、`UNLIMITED`（无界，可能 OOM）。
+3. `produce { }` 把生产者绑定到父协程的结构化作用域：父协程取消时生产者自动取消，生产者抛异常时父协程跟着失败；用完必须 `close()` 或让作用域自然结束，否则接收方会一直挂起等待。
+
+## 二、原理拆解
+
+### 1. Channel 与 Flow 的本质分工
+
+Flow 是"**数据的描述**"，收集才开始执行，天然支持每个收集者独立一份；Channel 是"**已经存在的队列**"，创建就开始积累元素，与有没有接收者无关。所以：
+
+- 需要"冷启动、每个订阅者独立请求一次" → Flow；
+- 需要"多个消费者竞争同一批任务、任务只被处理一次" → Channel；
+- 需要"热的多播" → `SharedFlow`（`BroadcastChannel` 已在 coroutines 1.5 起废弃）。
+
+### 2. 容量策略对照
+
+| 容量 | 常量值 | `send` 行为 | 溢出行为 | 适用场景 |
+| --- | --- | --- | --- | --- |
+| `Channel.RENDEZVOUS` | 0 | 必须等到有接收者调用 `receive` 才继续 | 无缓冲，不会溢出 | 强同步、握手式传递 |
+| `Channel.BUFFERED` | 64（`DEFAULT_BUFFER_SIZE`） | 缓冲未满立即返回 | 满了挂起 | 通用默认值 |
+| `Channel.CONFLATED` | 1 | 立即返回 | 新值覆盖未被取走的旧值 | 只要最新状态 |
+| `Channel.UNLIMITED` | `Int.MAX_VALUE` | 立即返回 | 永不挂起，可能 OOM | 生产远快于消费且数据不可丢、量可预估 |
+
+`Channel(capacity, onBufferOverflow)` 还允许显式指定 `BufferOverflow.SUSPEND`、`DROP_OLDEST`、`DROP_LATEST`；`RENDEZVOUS` 不能用丢弃策略（会抛 `IllegalArgumentException`）。
+
+### 3. 三种关闭语义
+
+| 方法 | 作用 | 后续 `send` | 后续 `receive` |
+| --- | --- | --- | --- |
+| `close()` | 正常关闭，接收方把缓冲里的元素收完后 `receive` 返回 `ClosedReceiveChannelException` | 抛 `ClosedSendChannelException` | 收完缓冲后抛异常 |
+| `close(cause)` | 带异常关闭 | 同上 | 收完缓冲后抛指定 `cause` |
+| `cancel(cause)` | 立即丢弃缓冲并关闭 | 同上 | 立即抛异常，缓冲元素丢失 |
+
+`consumeEach` 会**在结束或异常时自动 `cancel` 通道**，所以它不能被调用两次；`for (x in channel)` 不会取消通道，可以多次遍历（但元素已被消费完）。
+
+### 4. 扇出与扇入
+
+- **扇出（fan-out）**：多个消费者 `for (x in channel)` 竞争同一个 Channel，每个元素只被一个消费者拿到，天然实现任务分发。
+- **扇入（fan-in）**：多个生产者向同一个 Channel `send`，接收方按到达顺序处理。
+
+`produce` 的好处是：`ProducerScope` 继承 `CoroutineScope`，生产者内部的 `launch` 会被 `produce` 作用域管理；`produce` 的返回值是一个 `ReceiveChannel`，取消它就会取消整个生产者协程。
+
+## 三、执行流程图
+
+```mermaid
+sequenceDiagram
+    participant P as "生产者 produce"
+    participant CH as "Channel 缓冲区"
+    participant C1 as "消费者 A"
+    participant C2 as "消费者 B"
+    P->>CH: "send 元素 1"
+    CH-->>C1: "receive 元素 1，元素被取走"
+    P->>CH: "send 元素 2"
+    CH-->>C2: "receive 元素 2，另一个消费者拿到"
+    P->>CH: "send 元素 3"
+    Note over CH: "缓冲已满时 send 挂起等待空位"
+    P->>CH: "close 关闭通道"
+    CH-->>C1: "缓冲取完后抛出关闭异常"
+    CH-->>C2: "缓冲取完后抛出关闭异常"
+```
+
+## 四、代码：从问题写法到正确写法
+
+### 反例 1：全局 Channel 不关闭，接收方永久挂起
+
+```kotlin
+// 反例：通道是顶层单例，生产者出错退出后不 close，接收方永远等下去
+val eventChannel = Channel<Event>(Channel.BUFFERED)
+
+fun startProducer(scope: CoroutineScope) {
+    scope.launch {
+        while (true) {
+            eventChannel.send(pollEvent()) // 一旦这里抛异常，通道仍然打开
+        }
+    }
+}
+```
+
+### 反例 2：用已废弃的 BroadcastChannel
+
+```kotlin
+// 反例：coroutines 1.5 起 BroadcastChannel 已废弃，多播请改用 SharedFlow
+@OptIn(DelicateCoroutinesApi::class)
+val bus = GlobalScope.broadcast<Event> { }
+```
+
+### 正例 1：produce 绑定结构化作用域
+
+```kotlin
+fun CoroutineScope.launchWorker(limit: Int): ReceiveChannel<Task> = produce(
+    capacity = Channel.BUFFERED // 缓冲 64，生产快于消费时不会立刻挂起
+) {
+    for (i in 1..limit) {
+        send(Task(i))           // 缓冲满时挂起，形成背压
+    }
+    // 块结束自动 close，接收方不会永久挂起
+}
+
+// 使用端：produce 与消费都在同一个父作用域，父协程取消时一起取消
+suspend fun run() = coroutineScope {
+    val jobs = launchWorker(100)
+    for (task in jobs) {        // 收完自动退出，不会抛多余异常
+        handle(task)
+    }
+}
+```
+
+### 正例 2：扇出，多消费者竞争同一批任务
+
+```kotlin
+suspend fun dispatch(tasks: List<Task>) = coroutineScope {
+    val queue = Channel<Task>(capacity = 32)
+
+    // 生产者：投递完就关闭，让消费者能自然退出
+    launch {
+        for (t in tasks) queue.send(t)
+        queue.close()          // 必须关闭，否则消费者一直挂起
+    }
+
+    // 三个消费者竞争，每个任务只会被其中一个处理
+    repeat(3) {
+        launch {
+            for (task in queue) {   // for 循环在 close 后正常结束
+                process(task)
+            }
+        }
+    }
+}
+```
+
+### 正例 3：用 trySend 在非挂起上下文投递
+
+```kotlin
+// 界面回调里不能挂起，用 trySend 并处理失败分支
+fun onEvent(e: Event) {
+    val result = channel.trySend(e)
+    if (result.isFailure) {
+        // 通道已关闭或缓冲满，明确记录而不是静默丢弃
+        Log.w("TAG", "事件丢弃: $e", result.exceptionOrNull())
+    }
+}
+```
+
+### 正例 4：需要"每个订阅者都收到"时改用 SharedFlow
+
+```kotlin
+// 事件需要广播给所有订阅者，Channel 是错误的工具
+private val _bus = MutableSharedFlow<Event>(extraBufferCapacity = 8)
+val bus: SharedFlow<Event> = _bus.asSharedFlow()
+```
+
+### 正例 5：用 awaitClose 把回调桥接成通道
+
+```kotlin
+fun callbacks(): ReceiveChannel<Callback> = GlobalScope.produce {
+    val listener = Listener { trySend(it) }
+    register(listener)
+    awaitClose { unregister(listener) } // 通道关闭时一定会执行
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| Channel 也能广播给多个接收者 | 每个元素只会被一个接收者拿走；广播要用 `SharedFlow` |
+| `produce` 结束不会自动关闭通道 | `produce` 的块执行完会 close，但异常路径下需要确认取消传播，接收方一般收到关闭异常 |
+| `consumeEach` 可以重复调用 | 它在结束时 `cancel` 通道，第二次调用会抛 `IllegalStateException` |
+| `UNLIMITED` 容量最省心 | 无界缓冲在消费跟不上时会持续吃内存，最终 OOM |
+| `trySend` 失败无所谓 | 失败意味着数据丢失，必须显式处理或改用带缓冲/重试的策略 |
+| `Channel` 可以替代 Flow 做数据流 | 缺少操作符体系与生命周期感知，冷数据流应优先用 Flow |
+
+## 六、自测清单
+
+- [ ] 能说出 Channel 与 SharedFlow 在"一个元素能被几个消费者拿到"上的区别。
+- [ ] 能列出四种容量策略的常量值与 `send` 挂起条件。
+- [ ] 能写出扇出模式，并解释为什么生产者必须 `close()`。
+- [ ] 能判断一个需求该用 `Channel`、`produce` 还是 `Flow`，并说明理由。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

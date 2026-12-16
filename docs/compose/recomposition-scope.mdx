@@ -1,0 +1,193 @@
+---
+title: "重组范围与跳过：restartable、skippable 与延迟读取"
+sidebar_position: 42
+sidebar_label: "重组范围与跳过"
+description: "讲清重组作用域的边界由什么决定、为什么读取位置比数据结构更影响性能，以及 deferReads 的三种落地写法。"
+---
+
+# 重组范围与跳过
+
+> 首页条目：**重组范围与跳过 —— restartable / skippable、deferReads、lambda 参数延迟读取**
+
+## 一、核心结论
+
+1. 每个**可组合函数调用点**都是一个重组作用域，状态变化只会让"读了它的最小作用域"失效并重启，不会顺着父链全量重跑。所以"在哪读"比"存成什么"更决定性能。
+2. `restartable` 表示该函数可作为作用域被独立重启，`skippable` 表示参数都没变时可以整体跳过。编译器报告里两者都标上的函数才是最省的状态；只有 `restartable` 没有 `skippable`，说明参数里混了不稳定类型。
+3. 把 `State` 的读取从组合阶段推迟到布局/绘制阶段（`Modifier.offset { }`、`Modifier.graphicsLayer { }`、`drawBehind { }`），就是官方说的 deferReads：动画与滚动这类高频变化因此**完全不触发重组**，只重跑布局或绘制。
+
+## 二、原理拆解
+
+### 同一个值，不同读取位置
+
+| 写法 | 读取阶段 | 高频变化时的代价 |
+| --- | --- | --- |
+| `val y = scrollState.value; Modifier.offset(y.dp)` | 组合 | 每帧重组该作用域及其子项 |
+| `Modifier.offset { IntOffset(0, scrollState.value) }` | 布局 | 每帧只重新布局 |
+| `Modifier.graphicsLayer { translationY = scrollState.value.toFloat() }` | 绘制 | 每帧只重绘，最省 |
+| `Modifier.drawBehind { drawCircle(radius = size.minDimension / 2) }` | 绘制 | 同上 |
+| `Text("${scrollState.value}")` | 组合 | 文本节点必须重建，无法避免 |
+
+注意最后一行：有些读取**无法推迟**，因为文本内容本身就是组合产物。这时要做的不是硬推迟，而是缩小读取它的作用域——把 `Text` 抽成独立的、只接收 `Int` 的小函数。
+
+### 常见修饰符的两套版本
+
+| 组合阶段版 | 延迟版 | 延迟到 |
+| --- | --- | --- |
+| `Modifier.alpha(a)` | `Modifier.graphicsLayer { alpha = a }` | 绘制 |
+| `Modifier.offset(x.dp, y.dp)` | `Modifier.offset { IntOffset(x, y) }` | 布局 |
+| `Modifier.background(color)` | `Modifier.drawBehind { drawRect(color) }` | 绘制 |
+| `Modifier.rotate(deg)` | `Modifier.graphicsLayer { rotationZ = deg }` | 绘制 |
+| `Modifier.scale(s)` | `Modifier.graphicsLayer { scaleX = s; scaleY = s }` | 绘制 |
+
+### 作用域是怎么被"划小"的
+
+| 手段 | 原理 |
+| --- | --- |
+| 抽出子可组合函数 | 调用点形成新作用域，状态只在子作用域里被读 |
+| lambda 参数延迟读取 | 把 `() -> Float` 传进去，读取发生在子作用域或布局阶段 |
+| `derivedStateOf` | 把高频原始值折叠成低频结果，只在结果变化时触发 |
+| 传 `State<T>` 而非 `T` | 让接收方自己决定何时读，父作用域不再因值变化而失效 |
+| `rememberUpdatedState` | 让长生命周期协程读最新回调，而不必把回调放进 key 重启 |
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["状态被写入 如 scrollState.value 改变"] --> B["Snapshot 系统记录该状态的读取者列表"]
+    B --> C["向读取者所在的重组作用域发出失效通知"]
+    C --> D{"读取发生在哪个阶段"}
+    D -- "组合阶段" --> E["标记对应作用域为需重组"]
+    D -- "布局阶段" --> F["只标记需重新布局"]
+    D -- "绘制阶段" --> G["只标记需重绘"]
+    E --> H["下一帧 Flush 时按失效列表重组"]
+    H --> I{"该作用域每个参数是否都未变"}
+    I -- "是 且可跳过" --> J["跳过函数体 直接复用上次结果"]
+    I -- "否 或不可跳过" --> K["执行函数体 生成新的节点更新指令"]
+    K --> L["子作用域若参数未变则继续被跳过"]
+    F --> M["执行 measure 与 layout"]
+    G --> N["执行 draw 不触碰组合"]
+    J --> M
+    L --> M
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例在顶层组合里读滚动位置，把整页都变成了高频重组的受害者。
+
+```kotlin
+// 反例：滚动位置在组合阶段被读取，滚动一下整页都在重组
+@Composable
+fun BadParallaxHeader(listState: LazyListState) {
+    val offset = listState.firstVisibleItemScrollOffset   // 组合阶段读取
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(200.dp)
+                .offset(y = (offset / 2).dp)                // dp 版 offset，也是组合阶段
+                .background(MaterialTheme.colorScheme.primaryContainer)
+        )
+        LazyColumn(state = listState) {
+            items(50) { index -> Text("第 $index 行", modifier = Modifier.padding(16.dp)) }
+        }
+    }
+}
+```
+
+正例一把读取推进到布局与绘制阶段，滚动时组合阶段完全不动。
+
+```kotlin
+// 正例一：延迟读取，滚动只触发布局或绘制
+@Composable
+fun ParallaxHeader(listState: LazyListState) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(200.dp)
+                // 布局阶段读取，只触发 remeasure
+                .offset { IntOffset(0, -listState.firstVisibleItemScrollOffset / 2) }
+                // 绘制阶段读取透明度，只触发重绘
+                .graphicsLayer {
+                    alpha = (1f - listState.firstVisibleItemScrollOffset / 400f)
+                        .coerceIn(0.3f, 1f)
+                }
+                .background(MaterialTheme.colorScheme.primaryContainer)
+        )
+        LazyColumn(state = listState) {
+            items(50) { index -> Text("第 $index 行", modifier = Modifier.padding(16.dp)) }
+        }
+    }
+}
+```
+
+正例二用"缩小作用域 + 延迟读取"处理无法推迟的文本更新，并用 `derivedStateOf` 折叠高频状态。
+
+```kotlin
+// 正例二之一：文本必须重建，就把读取限制在最小的子作用域里
+@Composable
+fun ScrollIndicator(listState: LazyListState) {
+    // 只有这个很小的函数会因为滚动而重组，兄弟节点不受影响
+    Text(
+        text = "已滚动 ${listState.firstVisibleItemIndex} 项",
+        style = MaterialTheme.typography.labelMedium
+    )
+}
+
+// 正例二之二：把高频 Int 折叠成低频 Boolean
+@Composable
+fun ScrollToTopButton(listState: LazyListState, onToTop: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val visible by remember {
+        // 只在跨越阈值时输出新值，其余帧不产生失效
+        derivedStateOf { listState.firstVisibleItemIndex > 5 }
+    }
+
+    AnimatedVisibility(visible = visible) {
+        Button(onClick = { scope.launch { listState.animateScrollToItem(0) } }) {
+            Text("回到顶部")
+        }
+    }
+}
+
+// 正例二之三：把 Setter 作为 lambda 传下去，读取留在子作用域
+@Composable
+fun ProgressSlider(progress: () -> Float, onProgressChange: (Float) -> Unit) {
+    // progress 是函数而非值，本作用域不会因为进度变化而失效
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(8.dp)
+            .drawBehind {
+                drawRect(Color.LightGray)
+                drawRect(
+                    color = Color.Blue,
+                    size = size.copy(width = size.width * progress().coerceIn(0f, 1f))
+                )
+            }
+    )
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 缩小数据结构就能减少重组 | 决定重组范围的是读取位置，不是数据容器本身 |
+| `Modifier.offset(dp)` 和 `offset { }` 只是写法差异 | 前者组合阶段读取，后者布局阶段读取，高频动画下差一个数量级 |
+| 把状态传成 `State<T>` 是"更底层的写法" | 它把读取权交给接收方，是主动缩小作用域的手段，但会增加内层重组的隐蔽性 |
+| `derivedStateOf` 用来替代 `remember` | 它解决的是"高频输入折叠为低频输出"，无变化时用 `remember` 即可 |
+| 所有读取都应该塞进 `graphicsLayer` | 它只影响绘制，会改变布局的必须用 `offset { }` 或 `layout { }` |
+| 可跳过重组等于不执行子项 | 父项被跳过时子项也不会被重新调用，但子项若自己读了 State 仍会独立重组 |
+
+## 六、自测清单
+
+- [ ] 能说出一个可组合函数调用点为什么就是一个重组作用域。
+- [ ] 能列出至少三种把状态读取从组合阶段推迟到布局/绘制阶段的写法。
+- [ ] 会用 `derivedStateOf` 与"传 `State` / 传 lambda"两种方式缩小失效范围。
+- [ ] 能读懂编译器报告里的 `restartable` 与 `skippable` 标记，并判断缺少 `skippable` 的原因。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

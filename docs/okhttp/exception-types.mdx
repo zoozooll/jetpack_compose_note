@@ -1,0 +1,158 @@
+---
+title: "异常体系：UnknownHostException、ConnectException、SocketTimeoutException 的分层与归因"
+sidebar_position: 29
+sidebar_label: "异常体系"
+description: "按 DNS、TCP、TLS、读写四个阶段梳理 OkHttp 抛出的 IOException 子类，以及哪些能重试、哪些必须改配置。"
+---
+
+# 异常体系
+
+> 首页条目：**异常体系 —— UnknownHostException、ConnectException、SocketTimeoutException**
+
+## 一、核心结论
+
+1. OkHttp 的网络失败几乎都表现为 `java.io.IOException` 的子类，异常类型本身就编码了"失败发生在上游哪一段"：DNS 解析、TCP 建连、TLS 握手、请求写出、响应读入。
+2. 默认的 `retryOnConnectionFailure(true)` 也**只在少数情况下重试**：连接阶段的 `SocketTimeoutException` 会尝试下一条路由，而读超时、`ProtocolException`、证书校验失败都不会重试，只能靠业务层处理。
+3. 工程上必须区分三类结果：**可重试的临时故障**（超时、连接重置）、**必须改配置的确定性故障**（证书、明文流量策略、DNS 域名写错）、**业务级失败**（HTTP 4xx/5xx，它根本不是异常）。
+
+## 二、原理拆解
+
+### 2.1 异常树与发生阶段
+
+`UnknownHostException`、`ConnectException`、`SocketTimeoutException` 都继承自 `IOException`，但触发位置完全不同：
+
+| 异常 | 继承关系 | 触发阶段 | 典型原因 |
+| --- | --- | --- | --- |
+| `UnknownHostException` | `IOException` | DNS 解析 | 域名拼错、无网络、DNS 被劫持或私有 DNS 未生效 |
+| `ConnectException` | `SocketException` → `IOException` | TCP 建连 | 端口不通、服务未启动、防火墙丢包、内网地址不可达 |
+| `SocketTimeoutException` | `InterruptedIOException` → `IOException` | 建连 / 读 / 写 | `connectTimeout` 或 `readTimeout` 到期 |
+| `SSLHandshakeException` | `SSLException` → `IOException` | TLS 握手 | 证书过期、自签名、CA 未信任、TLS 版本不匹配 |
+| `SSLPeerUnverifiedException` | `SSLException` → `IOException` | 证书校验 | 证书 hostname 与域名不一致、证书链不完整 |
+| `ProtocolException` | `IOException` | 报文交互 | 响应不符合 HTTP 规范、代理返回异常内容 |
+| `InterruptedIOException` | `IOException` | 整体调用 | `callTimeout` 触发，message 为 `timeout` |
+
+注意 `SocketTimeoutException` 同时也是 `InterruptedIOException`，所以捕获顺序必须**先子类后父类**，否则子类分支永远进不去。
+
+### 2.2 可恢复性由 RetryAndFollowUpInterceptor 判定
+
+`RetryAndFollowUpInterceptor.recover()` 的逻辑决定了"这个异常会不会被自动重试"：
+
+- `ProtocolException` → 不重试；
+- `InterruptedIOException`（含 `SocketTimeoutException`）→ 仅当**尚未开始发送请求体**且属于连接超时时才换路由重试，读超时不重试；
+- `SSLHandshakeException` 且 `cause is CertificateException` → 不重试；
+- `SSLPeerUnverifiedException` → 不重试；
+- 其余 `IOException`（如连接被重置）→ 换路由重试。
+
+所以"读超时偶尔发生一次就失败"是设计行为，需要业务层用幂等重试兜住，而不是指望 `retryOnConnectionFailure`。
+
+### 2.3 取消与超时的区分
+
+`Call.cancel()` 会让正在阻塞的调用抛出 message 为 `Canceled` 的 `IOException`，它不是网络故障；`callTimeout` 到期抛 `InterruptedIOException("timeout")`。若把这两者和真实网络错误混在同一个 `catch` 分支里，用户会看到"网络异常"提示，但实际是页面退出或主动取消——这类误报在线上排查中极为常见。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["call.execute 或 await"] --> B{"DNS 是否解析成功"}
+    B -- "否" --> C["UnknownHostException 提示检查网络或域名"]
+    B -- "是" --> D{"TCP 建连是否成功"}
+    D -- "否 拒绝或无路由" --> E["ConnectException 下方服务不可达"]
+    D -- "否 建连超时" --> F["SocketTimeoutException 检查 connectTimeout 与弱网"]
+    D -- "是" --> G{"TLS 握手是否通过"}
+    G -- "否 证书问题" --> H["SSLHandshakeException 或 SSLPeerUnverifiedException"]
+    G -- "是" --> I{"读写是否超时"}
+    I -- "读超时" --> J["SocketTimeoutException 读超时 业务层重试"]
+    I -- "callTimeout 到期" --> K["InterruptedIOException message timeout"]
+    I -- "请求被取消" --> L["IOException message Canceled 属正常控制流"]
+    I -- "正常返回" --> M{"状态码是否 2xx"}
+    M -- "否" --> N["非异常 走 code 分支或 HttpException"]
+    M -- "是" --> O["解析 body"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+下面这种"一把梭"捕获把网络故障、取消、解析错误压缩成同一句提示，既误导用户也无法指导重试。
+
+```kotlin
+// 反例：所有异常统一当成网络错误
+suspend fun loadWrong(url: String): String {
+    return try {
+        withContext(Dispatchers.IO) {
+            client.newCall(Request.Builder().url(url).build()).execute().use { it.body.string() }
+        }
+    } catch (e: Exception) {
+        // 取消、DNS 错误、证书错误、解析错误全部显示为"网络异常"
+        throw RuntimeException("网络异常，请稍后重试")
+    }
+}
+```
+
+正确写法一：按阶段分类，映射成可判断的业务错误类型。
+
+```kotlin
+// 正例：按异常子类归因，保留 cause 便于埋点
+sealed class NetError(val userMessage: String, val retryable: Boolean) {
+    class Dns(cause: Throwable) : NetError("域名解析失败，请检查网络", false)
+    class Connect(cause: Throwable) : NetError("无法连接服务器", true)
+    class Timeout(cause: Throwable) : NetError("请求超时，请稍后重试", true)
+    class Tls(cause: Throwable) : NetError("安全连接失败", false)
+    class Unknown(cause: Throwable) : NetError("网络异常", false)
+}
+
+fun Throwable.toNetError(): NetError = when (this) {
+    is UnknownHostException -> NetError.Dns(this)
+    is ConnectException -> NetError.Connect(this)
+    is SocketTimeoutException -> NetError.Timeout(this)   // 必须写在 InterruptedIOException 之前
+    is SSLException -> NetError.Tls(this)
+    is InterruptedIOException -> NetError.Timeout(this)   // callTimeout 走这里
+    else -> NetError.Unknown(this)
+}
+```
+
+正确写法二：把"可重试"判断抽出来，供重试组件复用。
+
+```kotlin
+// 正例：显式判定是否值得重试，避免对幂等性敏感请求盲目重放
+fun isRetryable(e: IOException, requestSent: Boolean): Boolean = when (e) {
+    is UnknownHostException -> false        // 域名写错，重试无意义
+    is SSLException -> false                // 证书问题，重试必然再次失败
+    is SocketTimeoutException -> true       // 弱网抖动，换路由或退避后可能成功
+    is ConnectException -> !requestSent     // 建连失败说明请求没发出去，重放安全
+    is ProtocolException -> false
+    else -> !requestSent
+}
+
+suspend fun safeCall(callFactory: () -> Call): Response {
+    var attempt = 0
+    while (true) {
+        val call = callFactory()
+        try {
+            return call.execute()
+        } catch (e: IOException) {
+            if (!isRetryable(e, requestSent = false) || ++attempt >= 3) throw e
+            delay(300L * (1 shl attempt))
+        }
+    }
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 先用 `catch (e: InterruptedIOException)` 再捕 `SocketTimeoutException` | 捕获顺序错误会导致超时永远走父类分支，拿不到精确类型 |
+| 认为 `retryOnConnectionFailure(true)` 会重试一切失败 | 读超时、`ProtocolException`、证书错误明确不重试 |
+| 把 `Call.cancel()` 抛出的 `IOException` 当成网络错误上报 | 其 message 为 `Canceled`，属于主动取消的控制流，不该计入失败率 |
+| 用 `HttpException` 之外的方式判断 404 | HTTP 状态码不是异常，`execute()` 会正常返回；只有 Retrofit 的 `suspend` 接口才包装为 `HttpException` |
+| 在 `UnknownHostException` 上做多次重试 | 域名解析失败是确定性错误，重试只会放大延迟，应给出检查网络的提示 |
+
+## 六、自测清单
+
+- [ ] 能说出 `UnknownHostException`、`ConnectException`、`SocketTimeoutException` 分别发生在哪个阶段。
+- [ ] 知道 `SocketTimeoutException` 继承自 `InterruptedIOException`，并据此写出正确的 `catch` 顺序。
+- [ ] 能列举 `retryOnConnectionFailure` 覆盖与不覆盖的异常类型。
+- [ ] 能区分 `Canceled`、`timeout` 与真实网络故障，并给出不同的 UI 文案。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

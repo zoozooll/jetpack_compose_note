@@ -1,0 +1,162 @@
+---
+title: "Sequence 惰性序列：generateSequence 与 asSequence 的取舍"
+sidebar_position: 26
+sidebar_label: "Sequence 惰性序列"
+description: "讲清 Sequence 的惰性求值机制、中间操作与终止操作的边界，以及什么规模下用序列反而更慢。"
+---
+
+# Sequence 惰性序列
+
+> 首页条目：**Sequence 惰性序列 —— generateSequence、asSequence、大数据量避免中间集合**
+
+## 一、核心结论
+
+1. `Sequence` 的中间操作（`map`、`filter`、`flatMap`）只**记录**变换而不执行，直到遇到终止操作（`toList`、`first`、`count`、`sum`、`forEach`）才逐个元素流水线式求值。
+2. 惰性带来的最大收益是**短路**：`asSequence().map { }.first { }` 只处理到第一个满足条件的元素，而 `Iterable` 版本会先把整个列表映射完。
+3. 序列不是默认更快的银弹：元素少（几十个以内）时，序列的 lambda 调用与迭代器开销反而超过中间集合的分配成本，**小集合直接用 `Iterable`**。
+
+## 二、原理拆解
+
+### 求值模型的差异
+
+| 维度 | `Iterable` / `List` 操作 | `Sequence` 操作 |
+| --- | --- | --- |
+| 求值时机 | 立即，每个操作符执行完就产出新集合 | 惰性，终止操作才触发 |
+| 中间集合 | 每步一个，共 N 个 | 0 个，元素逐个流过管道 |
+| 短路能力 | 无（`first` 之前已全部算完） | 有（找到即停） |
+| 能否重复遍历 | 可以，结果已缓存 | 每次终止操作都重新求值 |
+| 无限数据 | 不支持 | 支持（配合 `generateSequence` / `sequence {}`） |
+| 元素少时开销 | 分配集合 | 迭代器 + lambda 调用，可能更慢 |
+
+### 流水线怎么流动
+
+`list.asSequence().map { it * 2 }.filter { it > 4 }.first()` 的执行顺序不是「先全部 map，再全部 filter」，而是**按元素纵向流动**：取第 1 个元素 → `map` → `filter` → 不满足 → 取第 2 个 → …，直到 `first` 拿到结果立即停止。
+
+这解释了为什么 `first` / `take` / `any` / `find` 这类**可短路**的终止操作用序列收益最大；而 `toList` / `sorted` 需要全量结果，序列只能省掉中间集合，省不掉遍历。
+
+### 创建序列的三种方式
+
+| 方式 | 写法 | 适用 |
+| --- | --- | --- |
+| 集合转换 | `list.asSequence()` | 已有集合，需要对链式操作做惰性化 |
+| 生成函数 | `generateSequence(seed) { next -> ... }` | 有递推关系；返回 `null` 即结束 |
+| 生成函数（无种子） | `generateSequence { nextValue() }` | 每次调用取下一个，返回 `null` 即结束 |
+| 构建器 | `sequence { yield(1); yieldAll(...) }` | 需要 `suspend` 风格的分段产出 |
+| 区间 | `(1..10).asSequence()` | 数值范围做惰性处理 |
+
+`generateSequence` 必须能**返回 `null` 终止**，否则就是无限序列；无限序列只能接可短路的终止操作，`toList()` 会直接 OOM。
+
+### 什么时候该切回 Iterable
+
+判断标准可以量化：
+
+| 场景 | 建议 |
+| --- | --- |
+| 链式操作 ≥ 2 步且元素数超过约 1000 | `asSequence()` |
+| 需要短路（`first` / `take` / `any`） | `asSequence()` |
+| 数据源无限或需要惰性读取（大文件逐行） | 必须 `Sequence` |
+| 元素数少于 100 且只有 1~2 步操作 | 直接用集合操作符 |
+| 链式结果要被多次遍历 | 先 `toList()` 转回集合，避免重复计算 |
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["构建序列 asSequence 或 generateSequence"] --> B["登记中间操作 map filter flatMap"]
+    B --> C{"遇到终止操作了吗"}
+    C -- "否" --> B
+    C -- "是" --> D["从源头取下一个元素"]
+    D --> E["依次穿过各个中间操作"]
+    E --> F{"终止操作已满足吗"}
+    F -- "是，如 first 找到目标" --> G["立即停止，剩余元素不再处理"]
+    F -- "否" --> H{"源头还有元素吗"}
+    H -- "有" --> D
+    H -- "没有" --> I["结束并返回结果"]
+    G --> I
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例：用集合操作链处理海量数据，每个操作符都生成一个完整中间集合。
+
+```kotlin
+// 反例：三个中间集合全部生成，且 first 之前所有元素都被处理过
+fun firstActiveAdmin(users: List<User>): User? =
+    users
+        .filter { it.active }        // 集合 1：全部活跃用户
+        .map { it.toProfile() }      // 集合 2：全部 profile 对象
+        .filter { it.isAdmin }       // 集合 3：全部管理员
+        .firstOrNull()               // 只要第一个，前面全白算
+
+// 反例：用 map 先构造 10 万个对象再找最大值
+val maxLength = lines.map { it.toRecord() }.maxByOrNull { it.length }
+```
+
+正例一：`asSequence` 让流水线短路，只处理到第一个满足条件的元素。
+
+```kotlin
+// 正例：零中间集合，找到第一个即停
+fun firstActiveAdmin(users: List<User>): User? =
+    users.asSequence()
+        .filter { it.active }
+        .map { it.toProfile() }      // 只有通过 filter 的元素才会被转换
+        .firstOrNull { it.isAdmin }
+
+// 大文件逐行读取：序列天然支持惰性，不必把整个文件读进内存
+fun grepLargeFile(path: String, keyword: String): List<String> =
+    File(path).useLines { lines ->
+        lines.filter { it.contains(keyword) }
+            .take(20)                // 最多取 20 条，后面的行不会被读取
+            .toList()
+    }
+
+// 只需要前若干个结果时，take 让上游提前结束
+val topThree = (1..1_000_000).asSequence()
+    .map { it * it }
+    .filter { it % 7 == 0 }
+    .take(3)
+    .toList()
+```
+
+正例二：`generateSequence` 表达递推与无限序列，靠 `null` 终止。
+
+```kotlin
+// 有种子：从 1 开始不断翻倍，超过 1000 时返回 null 结束
+val powers = generateSequence(1) { if (it < 1000) it * 2 else null }.toList()
+// [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+
+// 无种子：每次拉取下一个，读不到就返回 null
+fun readTokens(reader: BufferedReader): List<String> =
+    generateSequence { reader.readLine() }
+        .filter { it.isNotBlank() }
+        .take(100)
+        .toList()
+
+// 斐波那契：典型的递推关系，用 Pair 携带两个状态
+val fib = generateSequence(0 to 1) { (a, b) -> b to a + b }
+    .map { it.first }
+    .take(10)
+    .toList()
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 序列一定比集合操作快 | 小集合下序列的迭代器与 lambda 调用开销更大；元素少时集合操作更划算 |
+| 序列会缓存计算结果 | 不缓存，每次终止操作都重新求值；要多次遍历必须先 `toList()` |
+| `generateSequence` 无限序列也能 `toList()` | 会一直求值直到 OOM，无限序列只能接 `take` / `first` 等可短路的终止操作 |
+| 序列里可以调用 `suspend` 函数 | 不能，`Sequence` 不是协程构建器；需要挂起用 `sequence {}` 构建器或 Flow |
+| `asSequence()` 之后 `sorted` 也是惰性的 | `sorted` 是**有状态**操作，必须缓冲全部元素才能排序，仍是 O(n) 内存 |
+| 序列的 `map` 一定先于 `filter` 执行 | 顺序由链式书写决定，先 `filter` 后 `map` 能减少无谓的变换；写成 `map` 再 `filter` 会多算 |
+
+## 六、自测清单
+
+- [ ] 能说出 `Sequence` 的中间操作与终止操作分别有哪些，并解释「惰性」到底延迟了什么。
+- [ ] 能举例说明序列的短路收益：同样的 `firstOrNull`，集合版多做了哪些工作。
+- [ ] 能写出 `generateSequence` 的有种子与无种子两种用法，并说明终止条件。
+- [ ] 能给出「小集合不要用序列」的具体判断依据，并解释原因。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

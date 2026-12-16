@@ -1,0 +1,177 @@
+---
+title: "结构化并发：coroutineScope、supervisorScope 与取消传播"
+sidebar_position: 30
+sidebar_label: "结构化并发"
+description: "讲清父子协程的生命周期绑定、子协程失败如何沿父子链传播，以及 supervisorScope 隔离失败的边界。"
+---
+
+# 结构化并发
+
+> 首页条目：**结构化并发 —— coroutineScope / supervisorScope、父子关系、取消传播**
+
+## 一、核心结论
+
+1. 结构化并发意味着**协程只能在其作用域内启动，作用域必须等所有子协程结束后才能结束**：父协程会挂起等待全部子协程，同时「结构化」地收集它们的异常。
+2. 子协程失败默认**向上取消父协程并连带取消所有兄弟协程**；不想要这种连带取消时，用 `supervisorScope {}` 或 `SupervisorJob()` 把失败限制在单个子协程内部。
+3. `CancellationException` 是「正常取消」的协作信号，**不参与失败传播**，也绝不能被 `catch (e: Exception)` 吞掉，否则取消链会断裂、协程泄漏。
+
+## 二、原理拆解
+
+### coroutineScope 与 supervisorScope 的差别
+
+| 维度 | `coroutineScope { }` | `supervisorScope { }` |
+| --- | --- | --- |
+| 自身失败时 | 异常抛给调用方 | 异常抛给调用方（自身逻辑出错仍会中断） |
+| 子协程失败时 | 取消其他所有子协程，并把自己标记为失败 | 只有失败的那个子协程结束，兄弟继续运行 |
+| 等待子协程 | 全部完成才返回 | 全部完成才返回 |
+| 异常收集 | 第一个异常被抛出，其余被压制（suppressed） | 子协程异常不进父作用域，需自行处理 |
+| 典型场景 | 一组必须「同生共死」的并行任务 | UI 里多个互不依赖的请求卡片 |
+
+注意：`supervisorScope` 的「隔离」只作用于**子协程**。如果 `supervisorScope` 自己的 lambda 体内直接抛异常（不在子协程里），仍会传播出去。
+
+### 父子关系的三条规则
+
+| 规则 | 说明 |
+| --- | --- |
+| 生命周期绑定 | 父 `Job` 完成前必须等所有子 `Job` 完成，`launch` 返回后父协程不会提前退出 |
+| 取消向下传播 | 父被取消时，所有子协程收到即时的取消信号 |
+| 失败向上传播 | 子协程失败先取消父，父再取消其余兄弟，最终由作用域的异常处理器或调用方接手 |
+
+这三条规则带来的最重要结论是：**你永远不会「忘记」一个协程**。只要它由结构化的 `scope` 启动，就一定有人等它结束、也一定有人负责它的异常。
+
+### Job 与 SupervisorJob 的差异
+
+`Job()` 创建的是普通根 Job；`SupervisorJob()` 创建的是「失败不向上传播」的根 Job。用 `CoroutineScope(SupervisorJob() + Dispatchers.Main)` 时，多个 `launch` 之间互不牵连，但**取消父 Job 依然会取消全部子协程**——supervisor 只影响异常传播方向，不影响取消方向。
+
+### 取消是协作式的
+
+`cancel()` 只是把 Job 置为 cancelling 状态，真正停止取决于协程是否检查取消：`delay`、`yield`、`ensureActive`、以及所有 kotlinx 提供的挂起函数都是可取消点；纯计算循环不检查取消就永远不会响应。因此清理逻辑要放在 `finally`，且其中调用挂起函数必须使用 `withContext(NonCancellable)`。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["父协程启动子协程 A 与 B"] --> B{"子协程 A 抛异常吗"}
+    B -- "否" --> C["A 与 B 都正常完成"]
+    C --> D["父协程等全部子协程结束后继续"]
+    B -- "是" --> E{"作用域是 supervisorScope 吗"}
+    E -- "是" --> F["只结束 A，B 继续执行，异常由 A 自己处理"]
+    F --> D
+    E -- "否" --> G["A 的异常取消父协程"]
+    G --> H["父协程取消兄弟协程 B"]
+    H --> I["父协程以失败状态结束并抛出首个异常"]
+    I --> J["若 CancellationException 则不视为失败，仅标记取消"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例：用 `GlobalScope` 让每个请求各自为战，或者用 try-catch 吞掉 `CancellationException`。
+
+```kotlin
+// 反例一：任务之间没有任何父子关系，页面销毁时无法统一取消
+fun loadDashboard() {
+    GlobalScope.launch { loadUser() }     // 三个游离协程
+    GlobalScope.launch { loadOrders() }
+    GlobalScope.launch { loadCoupons() }
+    // 谁先完成不知道，谁失败了没人管，退出页面后仍在跑
+}
+
+// 反例二：吞掉 CancellationException，取消链断裂，后续代码继续执行
+suspend fun work() {
+    try {
+        delay(1000)
+    } catch (e: Exception) {
+        log(e)          // CancellationException 被吃掉，协程以为自己还活着
+    }
+    doMoreWork()        // 被取消后仍继续执行，造成资源泄漏
+}
+```
+
+正例一：`coroutineScope` 让一组任务「同生共死」，任一失败整体回滚。
+
+```kotlin
+suspend fun loadDashboard(): Dashboard = coroutineScope {
+    // 三个任务并行，任一抛异常都会取消其余两个
+    val user = async { api.getUser() }
+    val orders = async { api.getOrders() }
+    val coupons = async { api.getCoupons() }
+
+    // await 在 coroutineScope 内汇合，全部成功才构造结果
+    Dashboard(user.await(), orders.await(), coupons.await())
+}
+
+// coroutineScope 也会等待所有子协程结束，不会因为提前 return 而泄漏
+suspend fun warmUp() = coroutineScope {
+    launch { cache.warm() }
+    launch { prefetchImages() }
+    // 这里不需要 join，coroutineScope 退出时会等两个 launch 完成
+}
+```
+
+正例二：`supervisorScope` 隔离失败，某个卡片出错不影响其他卡片。
+
+```kotlin
+// 每个请求互相独立：一个失败只影响自己那一块 UI
+suspend fun loadCards(): List<CardState> = supervisorScope {
+    val cards = listOf<suspend () -> CardState>(
+        { CardState.User(api.getUser()) },
+        { CardState.Orders(api.getOrders()) },
+        { CardState.Coupons(api.getCoupons()) },
+    )
+
+    cards.map { loader ->
+        // 每个子协程自己 try，父作用域不会因它失败而取消兄弟
+        async {
+            try {
+                loader()
+            } catch (e: CancellationException) {
+                throw e                       // 取消信号必须继续向上传
+            } catch (e: Exception) {
+                CardState.Error(e.message ?: "未知错误")
+            }
+        }
+    }.awaitAll()
+}
+
+// 取消方向的正确写法：finally 里清理要包 NonCancellable
+suspend fun streamDownload(url: String) = coroutineScope {
+    val job = launch { downloadLoop(url) }
+    delay(5_000)
+    job.cancelAndJoin()          // 取消并等它真正结束
+}
+
+suspend fun downloadLoop(url: String) {
+    try {
+        while (true) {
+            downloadChunk(url)
+            yield()              // 可取消点，让 cancel 生效
+        }
+    } finally {
+        withContext(NonCancellable) {
+            releaseConnection()  // 清理逻辑不能被取消打断
+        }
+    }
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| `supervisorScope` 里所有异常都不会外抛 | 只隔离**子协程**的失败；lambda 体内直接抛的异常照样传播给调用方 |
+| `SupervisorJob` 能阻止父取消子 | 它只改变异常传播方向，取消仍是从父向下传播到全部子协程 |
+| `catch (e: Exception)` 能兜住所有异常 | 会连 `CancellationException` 一起吞，破坏取消传播；必须先 `if (e is CancellationException) throw e` |
+| `coroutineScope` 提前 return 会泄漏子协程 | 不会，它必须等所有子协程结束才返回，这正是结构化并发的保证 |
+| `cancel()` 之后协程立刻停止 | 协作式取消，需要协程执行到检查点（`delay` / `yield` / 挂起调用）；纯计算循环不会响应 |
+| `withTimeout` 的异常是普通 `Exception` | 抛的是 `TimeoutCancellationException`，属于 `CancellationException` 子类，不要当业务异常重试 |
+
+## 六、自测清单
+
+- [ ] 能说出父子协程之间的三条约束：生命周期绑定、取消向下、失败向上。
+- [ ] 能区分 `coroutineScope` 与 `supervisorScope` 在「子协程失败」时的行为差异。
+- [ ] 能解释为什么 `CancellationException` 不能进业务 catch，以及正确写法。
+- [ ] 能写出 `finally` 中执行挂起清理逻辑时必须使用 `NonCancellable` 的原因。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

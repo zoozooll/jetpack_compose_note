@@ -1,0 +1,174 @@
+---
+title: "StateFlow 与 SharedFlow：热流、stateIn / shareIn 与重放策略"
+sidebar_position: 33
+sidebar_label: "StateFlow / SharedFlow"
+description: "对比 StateFlow 与 SharedFlow 的缓冲、重放与去重语义，讲清 stateIn / shareIn 的三种启动策略与 WhileSubscribed 超时参数的真实含义。"
+---
+
+# StateFlow / SharedFlow
+
+> 首页条目：**StateFlow / SharedFlow —— 热流、stateIn / shareIn、初始值与重放策略**
+
+## 一、核心结论
+
+1. `StateFlow` 是**永远有值、永远只保留最新值**的热流：必须提供 `initialValue`，内部等价于 `conflate + distinctUntilChanged`，且 `value` 可同步读取。
+2. `SharedFlow` 是**可配置重放与缓冲**的热流：`replay` 决定新订阅者能看到几条历史，`extraBufferCapacity` 决定发射方能超前缓冲多少条，`onBufferOverflow` 决定缓冲满了是挂起还是丢弃。
+3. `stateIn` / `shareIn` 是冷转热的**唯一正确方式**，启动策略用 `SharingStarted.WhileSubscribed(5_000)` 才能在屏幕旋转等短时无订阅场景下不重复请求上游。
+
+## 二、原理拆解
+
+### 1. 热流与冷流的根本差别
+
+冷流（`flow { }`）的每个收集者都对应一份独立执行；热流有一个**共享的内部状态/缓冲**，所有收集者读的是同一份。`SharedFlowImpl` 内部维护 `buffer: Array<Any?>` 加 `replayIndex`，新订阅者从 `replayIndex` 开始读，因此订阅之前的发射只能靠 `replay` 补。
+
+`StateFlowImpl` 更进一步：它继承了 `SharedFlowImpl`，但把 `replay` 固定为 1，并在 `value` 的 setter 里用 `equals` 判等，值没变就不会通知下游（`distinctUntilChanged` 是内建的）。
+
+### 2. 两种热流的参数对照
+
+| 维度 | StateFlow | SharedFlow |
+| --- | --- | --- |
+| 初始值 | 必须有 `initialValue` | 默认 `replay = 0`，订阅前无值 |
+| 读取当前值 | `value` 同步可读 | 无 `value`，只能收集 |
+| 重放 | 固定 1（最新值） | `replay` 可配 0..n |
+| 去重 | 内建 `equals` 去重 | 不去重，相同值也会发射 |
+| 缓冲溢出 | 天然 conflate，永不阻塞发射方 | 由 `extraBufferCapacity` + `onBufferOverflow` 决定 |
+| 完成 | 永不完成，`collect` 不会自然结束 | 可 `emit` 完再 `SharedFlow` 保持活动；上游结束后收集者才结束 |
+| 典型用途 | UI 状态 | 一次性事件、多播通知 |
+
+`MutableSharedFlow` 的一个细节：`extraBufferCapacity = 0 && replay = 0` 时只能 `emit` 给已存在的订阅者，用 `tryEmit` 一定会返回 `false`（因为没有缓冲也无法挂起）。想用 `tryEmit` 做"事件总线"，至少要 `extraBufferCapacity = 1`。
+
+### 3. StateFlow 不做的事
+
+- **不做事件分发**：`StateFlow` 有"粘性"，界面重建会拿到最后一个值。Toast、导航这类一次性事件应使用 `SharedFlow(replay = 0)` 或 `Channel(BUFFERED)`。
+- **不保证多次更新都被看到**：两次 `value` 修改太快，收集者可能只看到最后一次（conflate 语义）。
+
+### 4. stateIn / shareIn 的三种启动策略
+
+| 策略 | 何时启动上游 | 何时停止上游 | 适用场景 |
+| --- | --- | --- | --- |
+| `Eagerly` | 立即（在 `stateIn` 调用时） | 随 scope 结束 | 状态需要一直保持最新，如全局配置 |
+| `Lazily` | 第一个订阅者出现时 | 随 scope 结束（永不因无订阅而停） | 一次启动后长期共享 |
+| `WhileSubscribed(stopTimeout, replayExpiration)` | 第一个订阅者出现时 | 无订阅后经过 `stopTimeout` 停止 | UI 层首选，如 `WhileSubscribed(5_000)` |
+
+`WhileSubscribed` 的两个参数含义不同：`stopTimeoutMillis` 是"最后一个订阅者消失后等多久再取消上游"，用来跨越旋转屏幕的空窗；`replayExpirationMillis` 是"再等多久清空缓存的重放值"，默认等于 `Long.MAX_VALUE` 即永不清空。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["冷流 upstream 数据源"] --> B{"选择转换方式"}
+    B -- "需要同步读取 value" --> C["stateIn，必须给 initialValue"]
+    B -- "需要重放多条或事件语义" --> D["shareIn，配置 replay 与 extraBufferCapacity"]
+    C --> E["按 SharingStarted 策略启动上游"]
+    D --> E
+    E --> F{"当前有订阅者吗"}
+    F -- "没有" --> G["继续等待，不执行上游"]
+    F -- "有" --> H["执行一次上游，结果写入共享缓冲"]
+    H --> I["所有订阅者从各自位置读取"]
+    I --> J{"订阅者全部离开"}
+    J -- "是" --> K["等待 stopTimeout 后取消上游"]
+    K --> L["按 replayExpiration 决定是否清空重放缓存"]
+    J -- "否" --> I
+```
+
+## 四、代码：从问题写法到正确写法
+
+### 反例 1：每次访问都新建 Flow，多订阅者重复请求
+
+```kotlin
+// 反例：没有 stateIn，UI 的多个组件各自 collect 就会各自发一次网络请求
+class ProfileViewModel(private val repo: Repo) : ViewModel() {
+    val profile: Flow<Profile> = flow { emit(repo.load()) } // 冷流
+}
+```
+
+### 反例 2：用 StateFlow 发一次性事件
+
+```kotlin
+// 反例：导航事件用 StateFlow，旋转屏幕后会重复触发一次跳转
+private val _nav = MutableStateFlow<Route?>(null)
+val nav = _nav.asStateFlow()
+```
+
+### 正例 1：stateIn + WhileSubscribed 做真实的状态共享
+
+```kotlin
+class ProfileViewModel(private val repo: Repo) : ViewModel() {
+
+    val uiState: StateFlow<UiState> = repo.observeProfile()   // 冷流
+        .map { UiState.Ready(it) }
+        .catch { emit(UiState.Error(it.message)) }            // 只捕获上游异常
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),   // 旋转屏幕 5s 内不断流
+            initialValue = UiState.Loading
+        )
+}
+```
+
+### 正例 2：SharedFlow 做事件总线，重放为 0
+
+```kotlin
+// replay = 0 表示新订阅者拿不到历史事件，避免重复消费
+// extraBufferCapacity = 1 让 tryEmit 有机会成功而不挂起
+private val _events = MutableSharedFlow<UiEvent>(
+    replay = 0,
+    extraBufferCapacity = 1,
+    onBufferOverflow = BufferOverflow.DROP_OLDEST
+)
+val events: SharedFlow<UiEvent> = _events.asSharedFlow()
+
+fun onRetryClick() {
+    // tryEmit 不会挂起，界面回调里可以安全调用
+    val ok = _events.tryEmit(UiEvent.Retry)
+    if (!ok) Log.w("TAG", "事件被丢弃：没有订阅者且缓冲已满")
+}
+```
+
+### 正例 3：shareIn 多播高成本上游
+
+```kotlin
+// 上游是一次昂贵的传感器采集，多个消费者共享同一份数据
+val sensorStream: SharedFlow<Sample> = rawSensorFlow()
+    .shareIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(1_000),
+        replay = 3                                    // 新订阅者补最近 3 条
+    )
+```
+
+### 正例 4：在 Compose / 生命周期里按生命周期收集
+
+```kotlin
+// Activity：避免在后台仍然收集，造成无谓计算
+lifecycleScope.launch {
+    repeatOnLifecycle(Lifecycle.State.STARTED) {
+        viewModel.uiState.collect { render(it) }
+    }
+}
+
+// Compose：collectAsStateWithLifecycle 内部同样是 repeatOnLifecycle
+val state by viewModel.uiState.collectAsStateWithLifecycle()
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| `StateFlow` 能保证每次更新都被收集到 | 它是 conflate 语义，快速连续更新时中间值会被跳过；需要全量请用带缓冲的 `SharedFlow` |
+| 用 `StateFlow<Event?>` 发导航事件 | 有粘性，界面重建会重复消费；应使用 `replay = 0` 的 `SharedFlow` 或 `Channel` |
+| `MutableSharedFlow()` 默认就能 `tryEmit` 成功 | 默认 `replay = 0` 且 `extraBufferCapacity = 0`，无订阅者时 `tryEmit` 直接返回 `false` |
+| `stateIn` 的 `initialValue` 只是占位 | 它是真实的当前状态，任何时刻 `value` 都可能返回它，必须是一个语义上合法的状态 |
+| `WhileSubscribed()` 不传参也一样 | 不传 `stopTimeoutMillis` 时默认 0，无订阅者立刻停上游，旋转屏幕会重复请求 |
+| `shareIn` 与 `stateIn` 可随意互换 | `shareIn` 没有 `value`，且不去重；需要同步读取当前状态只能用 `stateIn` |
+
+## 六、自测清单
+
+- [ ] 能说出 `StateFlow` 与 `SharedFlow` 在初始值、重放、去重、缓冲这四项上的差异。
+- [ ] 能解释 `WhileSubscribed(5_000)` 的 5000 毫秒防的是什么问题，第二个参数又控制什么。
+- [ ] 能判断一个场景该用 `StateFlow` 还是 `SharedFlow(replay = 0)`，并说明理由。
+- [ ] 能写出在 Activity 与 Compose 中按生命周期安全收集的两种写法。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

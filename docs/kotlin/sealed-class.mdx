@@ -1,0 +1,189 @@
+---
+title: "密封类 sealed class / interface：用受限继承换取穷尽检查"
+sidebar_position: 15
+sidebar_label: "密封类 sealed class/interface"
+description: "讲清 sealed 的继承层级限制、与 when 穷尽检查的配合、Kotlin 1.5 与 1.7 的关键版本变化，以及与 enum、抽象类的选择依据。"
+---
+
+# 密封类 sealed class/interface
+
+> 首页条目：**密封类 sealed class/interface —— 受限继承层级，配合 `when` 实现穷尽分支**
+
+## 一、核心结论
+
+1. `sealed class` / `sealed interface` 把所有直接子类型限制在**同一模块、同一包**（Kotlin 1.5 之前必须在同一文件），编译器因此掌握完整子类型集合，`when` 能做穷尽性检查。
+2. 穷尽检查只在 `when` **作为表达式**（赋值、`return`、实参）时是硬性要求；作为纯语句时，自 Kotlin 1.7 起对 `sealed`、枚举、`Boolean` 的非穷尽写法直接报错（1.6 只是警告）。
+3. 它的定位介于 `enum` 与开放继承之间：比 `enum` 灵活（每个子类可以带不同字段），比 `open` 安全（新增子类型会在所有 `when` 处编译报错，而不是静默走 `else`）。
+
+## 二、原理拆解
+
+### 2.1 四种建模方式对比
+
+| 维度 | `enum class` | `sealed class` | `sealed interface` | `open` / `abstract` |
+| --- | --- | --- | --- | --- |
+| 子类型数量 | 固定常量，且每个常量结构相同 | 固定类集合 | 固定类集合 | 无限，可跨模块扩展 |
+| 能否各带不同字段 | 不能 | 能 | 能 | 能 |
+| 能否多实现 | 可实现多个接口 | 单继承 | 可实现多个接口 | 单继承 |
+| 能否跨模块新增子类 | 不能 | 不能 | 不能 | 能 |
+| `when` 穷尽检查 | 有 | 有 | 有 | 无，必须写 `else` |
+| 能否直接实例化 | 不能 | 不能，构造器 `private` 或 `protected` | 不适用 | 能 |
+| 相等性 | 实例恒等 | 由各子类决定 | 由各子类决定 | 引用身份 |
+
+选择顺序通常是：结构完全相同 → `enum`；结构不同但成员有限 → `sealed`；需要被第三方扩展 → `open` / 接口。
+
+### 2.2 版本变化带来的行为差异
+
+| 版本 | 变化点 |
+| --- | --- |
+| 1.0 | `sealed` 的直接子类必须与密封类在**同一文件** |
+| 1.1 | 允许子类为 `data class` |
+| 1.5 | 允许子类位于**同模块同包的其他文件**，并新增 `sealed interface` |
+| 1.6 | 非穷尽的 `when` 语句对 `sealed`、枚举、`Boolean` 报**警告** |
+| 1.7 | 上述情况升级为**编译错误** |
+| 1.9 | 新增 `data object`，无字段子类型的 `toString` 输出稳定的类名 |
+
+这几条直接决定「同一份代码在不同 Kotlin 版本下能否编译」，升级 AGP / Kotlin 时最容易在这里踩到。
+
+### 2.3 编译器是怎么知道「全集」的
+
+密封类的子类型列表在编译期被记录进类元数据。使用方编译 `when` 时读取这份元数据，逐个检查分支是否覆盖：
+
+- 全覆盖 → 表达式合法，不生成 `else` 分支；
+- 有遗漏 → `when` 表达式报错；`when` 语句在 1.7 起也报错；
+- 一旦写了 `else` → 保护彻底失效，新增子类型被静默吞掉。
+
+所以「不写 `else`」不是风格偏好，而是这个机制生效的前提。
+
+### 2.4 常见建模套路
+
+| 场景 | 建议的层级结构 |
+| --- | --- |
+| 网络/UI 状态 | `sealed interface UiState` + `data object Loading` + `data class Success(val data: T)` + `data class Error(val message: String)` |
+| 单向事件流 | `sealed interface Event` + 若干 `data object` / `data class` |
+| 表单校验结果 | `sealed interface Valid` + `data class Invalid(val field: String, val reason: String)` |
+| 需要再分层 | 子类型本身可以继续 `sealed`，形成嵌套的穷尽树 |
+
+无字段的状态一律用 `data object`（1.9+）而不是 `object`：前者有可读的 `toString()` 与按类型的 `equals`，日志里不会出现 `State$Loading@3f9a`。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["新增一个 sealed 子类型"] --> B["重新编译使用方模块"]
+    B --> C["编译器读取密封类元数据中的子类型全集"]
+    C --> D["逐个检查每个 when 分支"]
+    D --> E{"分支覆盖全部子类型吗"}
+    E -- "覆盖" --> F["编译通过 不生成 else 分支"]
+    E -- "有遗漏 且无 else" --> G["表达式位置报错 when must be exhaustive"]
+    E -- "有遗漏 但有 else" --> H["编译通过 新状态被静默吞掉"]
+    G --> I["补上缺失分支"]
+    H --> J["删掉 else 让遗漏暴露出来"]
+    I --> F
+    J --> G
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例：用字符串常量 + 抽象类表达状态，`when` 必须写 `else`，新增状态时没有任何编译期提醒。
+
+```kotlin
+// 反例 1：字符串常量区分状态，拼错也不报错，且无法携带各自的数据结构
+const val STATE_LOADING = "loading"
+const val STATE_SUCCESS = "success"
+
+abstract class UiState {
+    // 反例 2：开放继承 + 必须写 else，新增子类时这里静默返回默认文案
+    fun describe(): String = when (this) {
+        is LoadingState -> "加载中"
+        is SuccessState -> "成功"
+        else -> ""                       // 新状态被吞掉，线上表现为空白页
+    }
+}
+
+class LoadingState : UiState()
+class SuccessState : UiState()
+class NewlyAddedState : UiState()        // 新增后 describe 返回空串，且没有编译错误
+```
+
+正例一：`sealed interface` + `when` 表达式不写 `else`，新增子类型立刻编译失败。
+
+```kotlin
+sealed interface UiState {
+    data object Loading : UiState                       // 无字段状态用 data object
+    data class Success(val items: List<String>) : UiState
+    data class Error(val message: String, val cause: Throwable? = null) : UiState
+}
+
+// 表达式位置，无 else：新增子类型时编译器在这里报非穷尽
+fun UiState.describe(): String = when (this) {
+    UiState.Loading -> "加载中"
+    is UiState.Success -> "成功，共 ${items.size} 项"
+    is UiState.Error -> "失败：$message"
+}
+```
+
+正例二：用 `when` 的返回值直接渲染，把「状态 → UI」的映射收敛成一处，避免状态判断散落。
+
+```kotlin
+sealed interface CheckResult {
+    data object Ok : CheckResult
+    data class Warn(val code: Int, val msg: String) : CheckResult
+    data class Fatal(val msg: String) : CheckResult
+}
+
+// 每个分支都可以拿到子类自己的字段，这是 enum 做不到的
+fun render(result: CheckResult): String = when (result) {
+    CheckResult.Ok -> ""
+    is CheckResult.Warn -> "[W$code] $msg"
+    is CheckResult.Fatal -> "[E] $msg"
+}
+
+// 需要"部分共享"逻辑时，把共用部分抽成函数，而不是给 when 加 else
+fun isBlocking(result: CheckResult): Boolean = when (result) {
+    CheckResult.Ok -> false
+    is CheckResult.Warn -> result.code >= 500
+    is CheckResult.Fatal -> true
+}
+```
+
+正例三：嵌套 sealed 表达两级状态，仍然保持穷尽性。
+
+```kotlin
+sealed interface PageState {
+    data object Loading : PageState
+    sealed interface Loaded : PageState {          // 子层级自身也是 sealed
+        data class Empty(val query: String) : Loaded
+        data class Content(val items: List<String>) : Loaded
+    }
+    data class Failed(val reason: String) : PageState
+}
+
+fun label(state: PageState): String = when (state) {
+    PageState.Loading -> "加载中"
+    is PageState.Loaded.Empty -> "无结果：${state.query}"
+    is PageState.Loaded.Content -> "共 ${state.items.size} 条"
+    is PageState.Failed -> "失败：${state.reason}"
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 写了 `else` 更稳 | `else` 会让新增子类型不再报错，状态被静默吞掉，应删掉 |
+| sealed 子类可以放在别的模块 | 必须同模块同包（1.5 前还要同文件），跨模块会直接编译失败 |
+| sealed class 可以被实例化 | 不能，构造器只能是 `private` 或 `protected` |
+| `when` 语句不写 `else` 也能过 | 1.7 起对 sealed、枚举、`Boolean` 的非穷尽语句会报错（1.6 只是警告） |
+| sealed 与 enum 可以互换 | `enum` 每个常量结构相同，sealed 子类可以各带不同字段，也能多实现接口 |
+| 无字段子类型用 `object` 就行 | 普通 `object` 的 `toString` 输出实例地址，日志很难读，1.9 起优先用 `data object` |
+
+## 六、自测清单
+
+- [ ] 能说出 sealed 的继承位置限制，以及 Kotlin 1.5 相对 1.0 放宽了什么。
+- [ ] 能解释 `when` 表达式与 `when` 语句在穷尽性检查上的差异，以及 1.6 → 1.7 的变化。
+- [ ] 能给出至少三个「选 sealed 而不是 enum，也不是 open class」的判断依据。
+- [ ] 能说明为什么在 sealed 的 `when` 里不应该写 `else`，以及删掉 `else` 后新增子类型会发生什么。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

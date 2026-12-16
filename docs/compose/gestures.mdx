@@ -1,0 +1,198 @@
+---
+title: "手势处理：clickable、combinedClickable 与 pointerInput"
+sidebar_position: 33
+sidebar_label: "手势处理"
+description: "讲清 Modifier.clickable 家族与 pointerInput 的分工，以及点击热区、涟漪、语义在实际写法中的取舍。"
+---
+
+# 手势处理
+
+> 首页条目：**手势处理 —— clickable、combinedClickable、pointerInput、detectTapGestures**
+
+## 一、核心结论
+
+1. 能用 `Modifier.clickable` 就不要用 `pointerInput`：`clickable` 一次性把**指针输入、涟漪反馈、语义动作、键盘与读屏支持、焦点**全部装好，而 `pointerInput { detectTapGestures { } }` 只会拿到一个裸回调，其余全要自己补。
+2. 需要长按或双击时用 `combinedClickable(onClick = ..., onLongClick = ..., onDoubleClick = ...)`，别自己用 `pointerInput` 拼 `detectTapGestures` 加计时器；`combinedClickable` 内部已经处理了长按与点击的互斥判定。
+3. `Modifier` 在链上的**顺序决定命中区域**：`Modifier.padding(16.dp).clickable { }` 的点击区不含 padding，`Modifier.clickable { }.padding(16.dp)` 的点击区包含 padding。视觉内边距必须能被点到时，`clickable` 要写在 `padding` 之前。
+
+## 二、原理拆解
+
+### 四种点击方式的定位
+
+| 写法 | 涟漪 | 语义动作 | 键盘 / 读屏 | 长按 / 双击 | 适用 |
+| --- | --- | --- | --- | --- | --- |
+| `Modifier.clickable` | 有 | 有（含 `onClickLabel`） | 有 | 无 | 绝大多数可点击区域 |
+| `Modifier.combinedClickable` | 有 | 有 | 有 | 有 | 列表项长按菜单、双击点赞 |
+| `Modifier.toggleable` / `selectable` | 有 | 有（`Role.Switch` / `Role.RadioButton`） | 有 | 无 | 开关、单选 |
+| `Modifier.pointerInput { detectTapGestures { } }` | 无 | 无 | 无 | 有（需自行组合） | 画布、涂鸦、自定义命中测试 |
+
+结论很清楚：`pointerInput` 是给"Canvas 上某个坐标点被点了"这种场景用的，不是按钮的替代品。
+
+### clickable 的重载与参数
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `enabled` | `Boolean` | 同时控制事件与语义禁用态 |
+| `onClickLabel` | `String?` | 读屏播报的动作名，如 `"打开详情"` |
+| `role` | `Role?` | `Role.Button` / `Role.Checkbox` / `Role.Tab` 等 |
+| `onClick` | `() -> Unit` | 点击回调 |
+| `interactionSource` | `MutableInteractionSource?` | 自定义涟漪、做按压动画时传入 |
+| `indication` | `Indication?` | 传 `null` 可关闭涟漪（要自己保证有反馈） |
+
+`combinedClickable` 在此基础上多出 `onLongClickLabel`、`onLongClick`、`onDoubleClick`。注意 `onDoubleClick` 一旦提供，**单击回调会被延迟约 300ms** 等双击判定，列表项上不要随便加。
+
+### detectTapGestures 的回调
+
+| 回调 | 触发时机 | 注意 |
+| --- | --- | --- |
+| `onPress` | 手指按下 | 必须自己 `tryAwaitRelease()`，否则无法区分抬起与取消 |
+| `onTap` | 按下并在同一手势内抬起 | 与 `onDoubleTap` 并存时会等待双击窗口 |
+| `onDoubleTap` | 两次快速点击 | 会拖慢 `onTap` |
+| `onLongPress` | 超过 `viewConfiguration.longPressTimeoutMillis` | 只在未移动时触发 |
+
+`pointerInput(key1)` 的 `key` 决定协程何时重启：**闭包里读到的状态如果会变，必须放进 key**，否则读到的永远是首次组合时的旧值（经典"点击回调里数据不更新"问题）。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["用户手指按下 ACTION_DOWN"] --> B{"是否命中该节点的布局区域"}
+    B -- "否" --> C["事件继续交给下层或兄弟节点"]
+    B -- "是" --> D["clickable 进入按压判定"]
+    D --> E["InteractionSource 发出 Press 事件"]
+    E --> F["涟漪指示器开始扩散"]
+    F --> G{"手指抬起还是移出边界"}
+    G -- "在区域内抬起" --> H["判定为点击 发出 Release"]
+    G -- "移出边界或被父容器拦截" --> I["手势取消 发出 Cancel 并收缩涟漪"]
+    H --> J["在下一个输入帧调用 onClick"]
+    J --> K["读屏与键盘路径同样走语义 onClick"]
+    I --> L["不触发回调"]
+    C --> M["pointerInput 分支只拿到原始坐标 没有涟漪与语义"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例用 `pointerInput` 造按钮，既没有涟漪也没有语义，且 `pointerInput` 的 key 没跟状态走，回调读到旧值。
+
+```kotlin
+// 反例：自己拼点击、内边距挡在点击区外、闭包读到旧值
+@Composable
+fun BadActionRow(count: Int, onIncrease: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .padding(16.dp)              // padding 在前，点击区不含这 16dp
+            .pointerInput(Unit) {        // key 为 Unit，协程永不重启
+                detectTapGestures {
+                    // 这里的 count 是首次组合时的值，永远是 0
+                    println("count = $count")
+                    onIncrease()
+                }
+            }
+    ) {
+        Text("加一")
+    }
+}
+```
+
+正例一用 `combinedClickable` 一次拿全涟漪、语义、长按与双击，并把 `Role` 与动作标签给到读屏。
+
+```kotlin
+// 正例一：clickable 在前保证内边距可点，语义与涟漪都由框架提供
+@Composable
+fun MessageItem(
+    message: Message,
+    onClick: (Message) -> Unit,
+    onLongClick: (Message) -> Unit
+) {
+    val haptic = LocalHapticFeedback.current
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .combinedClickable(
+                enabled = true,
+                onClickLabel = "查看详情",
+                role = Role.Button,
+                onLongClickLabel = "更多操作",
+                onLongClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongClick(message)
+                },
+                onClick = { onClick(message) }   // message 来自参数，天然是最新值
+            )
+            .padding(horizontal = 16.dp, vertical = 12.dp)   // 写在 clickable 之后
+    ) {
+        Text(message.title, style = MaterialTheme.typography.bodyLarge)
+    }
+}
+```
+
+正例二展示 `pointerInput` 的正确用法：Canvas 上的坐标命中测试，以及在需要时手动维护最新状态。
+
+```kotlin
+// 正例二：Canvas 命中测试，闭包依赖放进 key 或配合 rememberUpdatedState
+@Composable
+fun DotCanvas(
+    dots: List<Offset>,
+    onDotTap: (Int) -> Unit
+) {
+    // 回调可能是新 lambda，用 rememberUpdatedState 避免每次重启手势协程
+    val latestOnDotTap by rememberUpdatedState(onDotTap)
+
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(200.dp)
+            .pointerInput(dots) {              // 圆点位置变了才重启
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val hit = dots.indexOfFirst { dot ->
+                        (dot - down.position).getDistance() < 24.dp.toPx()
+                    }
+                    down.consume()             // 命中就消费，避免父容器滚动抢事件
+                    waitForUpOrCancellation()
+                    if (hit >= 0) latestOnDotTap(hit)
+                }
+            }
+    ) {
+        dots.forEach { drawCircle(Color.Blue, radius = 12.dp.toPx(), center = it) }
+    }
+}
+
+// 需要自定义涟漪反馈时，显式传 interactionSource 与 indication
+@Composable
+fun FlatTapArea(onClick: () -> Unit, content: @Composable () -> Unit) {
+    val interactionSource = remember { MutableInteractionSource() }
+    Box(
+        modifier = Modifier.clickable(
+            interactionSource = interactionSource,
+            indication = ripple(),
+            onClick = onClick
+        )
+    ) {
+        content()
+    }
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| `pointerInput` 和 `clickable` 都是点击，随便用 | `pointerInput` 不提供涟漪、语义与键盘支持，只适合自定义命中测试 |
+| `pointerInput(Unit)` 里能读到最新状态 | key 为 `Unit` 时协程只启动一次，闭包捕获的是首次组合的变量 |
+| `padding` 写在 `clickable` 前后没区别 | 命中区域取决于修饰符链上的节点尺寸，内边距在前的部分点不到 |
+| 加了 `onDoubleClick` 只是多了双击 | 单击会被延迟一个双击超时窗口，列表项上会明显变"迟钝" |
+| `clickable` 没法关闭涟漪 | 传 `indication = null` 即可，但要自行提供其他按压反馈 |
+| `enabled = false` 只影响点击 | 它同时把语义标记为禁用，读屏会播报"不可用"，这是正确行为 |
+
+## 六、自测清单
+
+- [ ] 能说清 `clickable` 比 `pointerInput { detectTapGestures { } }` 多提供了哪些能力。
+- [ ] 能判断 `padding` 与 `clickable` 的先后顺序对点击区域的影响。
+- [ ] 知道 `pointerInput(key)` 的 key 何时必须包含状态，以及 `rememberUpdatedState` 的作用。
+- [ ] 能给 `combinedClickable` 配上 `onClickLabel`、`onLongClickLabel` 与 `role`。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

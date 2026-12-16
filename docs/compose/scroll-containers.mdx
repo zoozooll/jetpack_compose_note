@@ -1,0 +1,219 @@
+---
+title: "滚动容器：verticalScroll、horizontalScroll 与嵌套滚动"
+sidebar_position: 35
+sidebar_label: "滚动容器"
+description: "讲清 ScrollState 的读取代价、modifier 滚动与懒加载容器的分工，以及 nestedScroll 的四段拦截时机。"
+---
+
+# 滚动容器
+
+> 首页条目：**滚动容器 —— verticalScroll、horizontalScroll、nestedScroll 嵌套滚动**
+
+## 一、核心结论
+
+1. `Modifier.verticalScroll` 是"一次性测量全部子项"的容器，子内容全部参与组合与测量，只适合内容固定的表单、详情页；长列表必须用 `LazyColumn`，两者**不能嵌套**，否则运行时抛 `Vertically scrollable component was measured with an infinity maximum height constraints`。
+2. `ScrollState.value` 每帧都在变，只在组合阶段读它做判断（比如"是否显示回到顶部按钮"）会让整个可组合项每帧重组；正确做法是 `derivedStateOf { scrollState.value > 100 }` 或 `remember { derivedStateOf }`，把布尔结果作为唯一触发源。
+3. 嵌套滚动通过 `Modifier.nestedScroll(connection)` 实现，回调顺序固定：`onPreScroll`（父先拦截）→ 子消费 → `onPostScroll`（父补消费）；惯性阶段则是 `onPreFling` → `onPostFling`。粘性头部、下拉刷新都靠这里。
+
+## 二、原理拆解
+
+### 三种滚动容器怎么选
+
+| 容器 | 组合方式 | 子项数量 | 能否嵌套滚动容器 | 典型场景 |
+| --- | --- | --- | --- | --- |
+| `Modifier.verticalScroll` | 全部组合并测量 | 固定、较少（少于 50） | 不能嵌套 `LazyColumn` | 表单、设置页、详情页 |
+| `LazyColumn` | 按需组合可见项 | 任意 | 不能再套 `verticalScroll` | 信息流、消息列表 |
+| `LazyVerticalGrid` | 按需组合，多列 | 任意 | 不能再套 `verticalScroll` | 商品宫格、相册 |
+| `Column` + `fillMaxHeight` | 不滚动 | 固定 | — | 单屏布局 |
+
+有一个容易忽略的点：`Modifier.verticalScroll` 给子项的是**无限高度约束**，因此子项不能再用 `fillMaxHeight()` 或 `weight()`，否则运行时报"无限约束"错误。
+
+### ScrollState 的成员
+
+| 成员 | 类型 | 含义 |
+| --- | --- | --- |
+| `value` | `Int` | 当前滚动位置（像素），每帧变化 |
+| `maxValue` | `Int` | 可滚动的最大距离，内容不足时为 0 |
+| `viewportSize` | `Int` | 可视区尺寸（像素） |
+| `canScrollForward` / `canScrollBackward` | `Boolean` | 是否还能继续滚动 |
+| `isScrollInProgress` | `Boolean` | 是否正在滚动或被拖动 |
+| `animateScrollTo(value)` | `suspend` | 带减速动画滚动到指定位置 |
+| `scrollTo(value)` | `suspend` | 直接跳到指定位置 |
+| `scrollBy(value)` | `suspend` | 相对滚动 |
+
+`rememberScrollState(initial = 0)` 创建的 `ScrollState` 可以提升到 ViewModel 之外的上层，用于"点击底部导航回到顶部"这类跨组件控制。
+
+### NestedScrollConnection 的四个回调
+
+| 回调 | 时机 | 返回值语义 |
+| --- | --- | --- |
+| `onPreScroll(available, source)` | 子节点消费**之前** | 返回父节点吃掉的量，剩余量才轮到子节点 |
+| `onPostScroll(consumed, available, source)` | 子节点消费**之后** | 返回父节点补吃的量 |
+| `onPreFling(available: Velocity)` | 惯性开始前 | 父节点先消耗速度 |
+| `onPostFling(consumed, available)` | 惯性结束后 | 父节点收尾，必须返回 `Velocity.Zero` 否则手势不结束 |
+
+`NestedScrollSource` 区分 `UserInput`（手指拖动）与 `SideEffect`（程序触发，如 `animateScrollTo`），在 `onPreScroll` 里做位移联动时通常只处理 `UserInput`，否则程序滚动也会带动头部。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["用户在子容器里滑动"] --> B["子容器向上派发 onPreScroll"]
+    B --> C{"父节点是否吃掉部分位移"}
+    C -- "吃掉" --> D["父节点更新自身偏移 如折叠头部"]
+    C -- "不吃" --> E["位移原样向下传递"]
+    D --> F["剩余位移交给子容器消费"]
+    E --> F
+    F --> G["子容器滚动自身内容"]
+    G --> H["子容器向上派发 onPostScroll"]
+    H --> I{"还有剩余位移吗"}
+    I -- "有" --> J["父节点补消费 用于边界拉伸等效果"]
+    I -- "无" --> K["进入惯性阶段"]
+    J --> K
+    K --> L["onPreFling 父节点先消耗速度"]
+    L --> M["onPostFling 父节点收尾并返回 Velocity.Zero"]
+    M --> N["惯性结束 停稳"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例在 `verticalScroll` 里套 `LazyColumn`，并且直接在组合阶段读 `scrollState.value`。
+
+```kotlin
+// 反例：滚动容器嵌套 + 每帧读取滚动位置
+@Composable
+fun BadFeed(items: List<Item>) {
+    val scrollState = rememberScrollState()
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(scrollState)   // 给子项无限高度约束
+    ) {
+        Text("头部说明", modifier = Modifier.padding(16.dp))
+        LazyColumn {                   // 运行时报无限约束异常
+            items(items) { ItemRow(it) }
+        }
+    }
+
+    // value 每帧变化，这里在组合阶段读取，导致整段 UI 每帧重组
+    if (scrollState.value > 100) {
+        BackToTopButton()
+    }
+}
+```
+
+正例一给出两种正确形态：固定内容用 `verticalScroll` + 提升状态，长列表用 `LazyColumn` 并把"显示回到顶部"改成派生状态。
+
+```kotlin
+// 正例一之一：固定内容的滚动页，状态提升到调用方便于外部控制
+@Composable
+fun SettingsScreen(
+    scrollState: ScrollState = rememberScrollState(),
+    onOpenAbout: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(scrollState)      // 只用一次，内部不再有懒加载容器
+            .padding(16.dp)
+    ) {
+        SettingsSection(title = "账户") { Text("昵称、头像、密码") }
+        SettingsSection(title = "通知") { Text("推送、免打扰") }
+        SettingsSection(title = "关于", onClick = onOpenAbout) { Text("版本信息") }
+    }
+}
+
+// 正例一之二：长列表用 LazyColumn，滚动位置只在派生状态里读取
+@Composable
+fun Feed(items: List<Item>) {
+    val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
+
+    // 把 Int 折叠成 Boolean，只有跨越阈值时才重组
+    val showBackToTop by remember { derivedStateOf { listState.firstVisibleItemIndex > 3 } }
+
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(state = listState, contentPadding = PaddingValues(16.dp)) {
+            items(items, key = { it.id }) { ItemRow(it) }
+        }
+
+        AnimatedVisibility(
+            visible = showBackToTop,
+            modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp)
+        ) {
+            FloatingActionButton(onClick = {
+                coroutineScope.launch { listState.animateScrollToItem(0) }
+            }) { Text("顶部") }
+        }
+    }
+}
+```
+
+正例二用 `nestedScroll` 做一个跟随滚动的折叠头部，只响应手指输入。
+
+```kotlin
+// 正例二：在子列表滚动前先吃掉位移来折叠头部
+@Composable
+fun CollapsibleHeaderFeed(items: List<Item>) {
+    val headerHeightPx = with(LocalDensity.current) { 200.dp.toPx() }
+    var headerOffset by remember { mutableFloatStateOf(0f) }
+
+    val connection = remember(headerHeightPx) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                // 只处理手指拖动，避免程序滚动也带动头部
+                if (source != NestedScrollSource.UserInput) return Offset.Zero
+                val delta = available.y
+                val newOffset = (headerOffset + delta).coerceIn(-headerHeightPx, 0f)
+                val consumed = newOffset - headerOffset
+                headerOffset = newOffset
+                return Offset(0f, consumed)   // 返回真正吃掉的部分
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                return Velocity.Zero          // 必须返回 Zero，手势才会结束
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .nestedScroll(connection)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(200.dp)
+                .offset { IntOffset(0, headerOffset.roundToInt()) }
+                .background(MaterialTheme.colorScheme.primaryContainer)
+        )
+        LazyColumn(modifier = Modifier.weight(1f)) {
+            items(items, key = { it.id }) { ItemRow(it) }
+        }
+    }
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 在 `verticalScroll` 里放 `LazyColumn` 只是"不推荐" | 它会因无限高度约束直接崩溃，报 `infinity maximum height constraints` |
+| `verticalScroll` 里可以用 `fillMaxHeight` / `weight` | 子项拿到的最大高度是无限，这两个修饰符会失效或抛异常 |
+| 读 `scrollState.value` 做显隐判断没问题 | 它每帧都在变，在组合阶段读取会导致逐帧重组，应改用 `derivedStateOf` |
+| `horizontalScroll` 和 `verticalScroll` 能交叉嵌套做二维滚动 | 可以嵌套但手势会打架，需要 `nestedScroll` 或 `draggable` 明确优先级 |
+| `onPostFling` 不返回值也无所谓 | 返回值驱动惯性收尾，不返回 `Velocity.Zero` 会让滚动"停不下来" |
+| `onPreScroll` 返回值可以随便给 | 返回的是"父节点消费掉的量"，给错会导致子容器少滚或多滚 |
+
+## 六、自测清单
+
+- [ ] 能说清 `verticalScroll` 与 `LazyColumn` 的组合与测量差异，以及为什么不能嵌套。
+- [ ] 会写 `derivedStateOf { scrollState.value > 100 }` 并解释它相比直接读取省了什么。
+- [ ] 能按 `onPreScroll` / `onPostScroll` / `onPreFling` / `onPostFling` 说出嵌套滚动的四个拦截点。
+- [ ] 知道 `NestedScrollSource.UserInput` 与 `SideEffect` 的区别，以及为什么只处理前者。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

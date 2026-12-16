@@ -1,0 +1,178 @@
+---
+title: "扩展函数与扩展属性：静态解析带来的能力与陷阱"
+sidebar_position: 10
+sidebar_label: "扩展函数与扩展属性"
+description: "从字节码层面解释扩展为什么是静态解析、为什么不能被覆写、为什么访问不到私有成员，并给出避免污染调用点的使用规范。"
+---
+
+# 扩展函数与扩展属性
+
+> 首页条目：**扩展函数与扩展属性 —— 静态解析、不可覆写；谨慎使用以免污染调用点**
+
+## 一、核心结论
+
+1. 扩展函数编译后就是**顶层静态方法**：`fun String.lastChar()` 变成 `UtilsKt.lastChar(String)`，接收者作为第一个参数传入。所以它**不修改原类**，也不能被覆写，完全不参与多态。
+2. 调用哪个扩展由**调用点的静态类型**决定，而不是运行时类型。把 `Dog` 实例赋给 `Animal` 类型的变量后，调用的仍是 `Animal` 上的扩展；同名成员函数存在时，扩展永远被遮蔽。
+3. 扩展访问不到接收者的 `private` / `protected` 成员；扩展属性**没有 backing field**，不能初始化，只能写 getter/setter，每次读取都会执行计算。
+
+## 二、原理拆解
+
+### 2.1 编译产物
+
+| 声明 | 生成的字节码 | Kotlin 调用 | Java 调用 |
+| --- | --- | --- | --- |
+| `fun String.lastChar(): Char` | `static char lastChar(String)` | `"abc".lastChar()` | `UtilsKt.lastChar("abc")` |
+| `val View.dp: Int` | `static int getDp(View)` | `view.dp` | `UtilsKt.getDp(view)` |
+| `var View.tag: String` | `getTag(View)` + `setTag(View, String)` | `view.tag = "x"` | 两个静态方法 |
+| `fun String?.orDash(): String` | 接收者参数可接受 null | `nullable.orDash()` | `UtilsKt.orDash(null)` |
+| `fun <T> List<T>.second(): T` | 泛型被擦除为 `List` | 同普通方法 | 同普通方法 |
+
+因为接收者只是普通参数，所以「扩展能访问私有成员」是不成立的——它和任何外部静态方法一样受访问控制限制。
+
+### 2.2 静态解析与成员优先
+
+| 维度 | 成员函数 | 扩展函数 |
+| --- | --- | --- |
+| 解析时机 | 运行时按实际类型虚分派 | 编译时按静态类型确定 |
+| 能否 `override` | 能 | 不能 |
+| 同名冲突 | 成员优先 | 被成员遮蔽，调用点根本不看扩展 |
+| 访问 `private` 成员 | 能 | 不能 |
+| 可空接收者 | 不能 | 可以，写 `String?.foo()` |
+| 属性 backing field | 有 | 没有，不能初始化 |
+| 泛型实化 | 需 `inline` + `reified` | 同样需要 |
+| 对 Java 的可见性 | 直接方法 | 只能 `UtilsKt.xxx(obj)` 静态调用 |
+
+编译器的查找顺序是：**成员 → 当前文件可见的扩展 → 同包扩展 → 显式 import 的扩展**。所以「加了扩展却没生效」几乎总是因为同名成员已经存在。
+
+### 2.3 可空接收者是扩展独有的能力
+
+`fun String?.orEmpty2(): String = this ?: ""` 让可空类型也能直接调方法，这是成员函数做不到的。代价是调用点很容易被误认为「这个值一定非空」，反而隐藏了空值来源。
+
+### 2.4 使用规范
+
+| 场景 | 建议 |
+| --- | --- |
+| 给自己项目里的第三方类加便利方法 | 用 `internal` 或 `private` 扩展，避免变成全局 API |
+| 想改变类的运行时行为 | 不要用扩展，用接口 + 多态或委托 |
+| 扩展属性 | 只做轻量计算，不要在 getter 里做 I/O 或遍历 |
+| 扩展与成员同名 | 直接改名，别依赖解析优先级 |
+| 跨模块共用扩展 | 收敛到一个 `Extensions.kt`，并用 `@JvmName` 避免签名冲突 |
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["写下一个 obj.foo 调用"] --> B{"obj 的类型里有同名成员函数吗"}
+    B -- "有" --> C["绑定成员 运行时按实际类型虚分派"]
+    B -- "没有" --> D["在调用点可见的扩展中查找"]
+    D --> E{"找到匹配的扩展吗"}
+    E -- "找到" --> F["按静态类型静态绑定 生成静态方法调用"]
+    E -- "没找到" --> G["编译错误 unresolved reference"]
+    F --> H{"静态类型与实际类型不同吗"}
+    H -- "相同" --> I["行为符合预期"]
+    H -- "不同 如父类型变量装子类实例" --> J["仍调用父类型上的扩展 不会多态"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+反例一：指望扩展具备多态行为；反例二：在扩展里访问私有成员；反例三：扩展属性里做重计算却被当成字段反复读取。
+
+```kotlin
+open class Animal
+class Dog : Animal()
+
+// 反例 1：以为按运行时类型选择，实际按静态类型选择
+fun Animal.speak() = "某种声音"
+fun Dog.speak() = "汪汪"
+
+class Repository {
+    fun load(): String = "from member"
+
+    private val secret = "hidden"
+}
+
+// 反例 2：扩展访问不到私有成员，这一行编译报错
+fun Repository.secretLength(): Int = secret.length
+
+// 反例 3：扩展属性没有字段，每次读取都会重新执行字符串拼接
+val Repository.summary: String
+    get() = load().uppercase() + "!" + load().uppercase()
+
+fun demo(animal: Animal) {
+    println(animal.speak())          // 输出「某种声音」，不是「汪汪」
+}
+```
+
+正例一：把「会变化的行为」交给接口与多态，扩展只承载静态的能力。
+
+```kotlin
+interface Speaker {
+    fun speak(): String
+}
+
+class Dog : Speaker {
+    override fun speak() = "汪汪"     // 真正的多态在这里
+}
+
+class Cat : Speaker {
+    override fun speak() = "喵"
+}
+
+// 扩展只做与类型无关的展示逻辑，不承载多态语义
+fun Speaker.describe(): String = "[${this::class.simpleName}] ${speak()}"
+```
+
+正例二：扩展收发窄可见性，配合可空接收者与 `@JvmName` 解决签名冲突。
+
+```kotlin
+// 私有扩展：只在本文件可用，不会污染整个工程
+private fun String?.orDash(): String = this?.takeIf { it.isNotBlank() } ?: "-"
+
+// 两个同名扩展的可空性不同，JVM 签名会冲突，用 JvmName 区分
+@JvmName("formatNullable")
+internal fun String?.format(): String = orDash()
+
+@JvmName("formatNotNull")
+internal fun String.format(): String = this
+
+fun show(name: String?): String = name.format()   // 编译期按静态类型选中可空版本
+```
+
+正例三：扩展属性只做轻量派生，重计算显式改成函数并缓存。
+
+```kotlin
+// 轻量派生：直接读字段，开销可忽略
+val View.isGone: Boolean
+    get() = visibility == View.GONE
+
+// 有明显开销的逻辑不要写成属性，函数名提醒调用方「这里在干活」
+fun List<Item>.totalPrice(): Long = sumOf { it.price }
+
+// 需要多次使用同一个重结果时，由调用方自己缓存成 val，而不是让 getter 每次重算
+fun render(items: List<Item>): String {
+    val total = items.totalPrice()
+    return "共 ${items.size} 项，合计 $total"
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 扩展函数可以覆写成员函数 | 静态解析，无法覆写；同名时成员优先，扩展被遮蔽 |
+| 扩展能给类添加字段 | 扩展属性没有 backing field，不能初始化，每次访问都执行 getter |
+| 扩展可以访问接收者的私有成员 | 接收者只是普通参数，访问控制与外部静态方法完全一致 |
+| 把子类实例传给父类型变量，仍会调子类扩展 | 编译期按静态类型选择，父类型变量只会命中父类型的扩展 |
+| 扩展函数 Java 端也能写成 `obj.ext()` | Java 只能调 `UtilsKt.ext(obj)` 这样的静态方法 |
+| 扩展是「零成本」的语法糖 | 确实没有额外对象，但 `this` 作为第一个参数传入，且丢失了虚分派能力 |
+
+## 六、自测清单
+
+- [ ] 能写出扩展函数编译后的静态方法签名，并说明接收者去了参数列表的第几位。
+- [ ] 能解释为什么同样的代码在「父类型变量 + 子类实例」下扩展不会多态。
+- [ ] 能说出扩展属性的三条限制，并给出「什么时候该写成函数」的判断。
+- [ ] 知道如何限制扩展的可见性来避免污染调用点，以及同名扩展的 JVM 签名冲突怎么解决。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)

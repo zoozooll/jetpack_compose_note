@@ -1,0 +1,203 @@
+---
+title: "infix 与 tailrec：中缀调用提升可读性，尾递归避免栈溢出"
+sidebar_position: 38
+sidebar_label: "infix 与 tailrec"
+description: "讲清 infix 函数的四条硬性约束与运算符优先级陷阱，以及 tailrec 的优化条件、限制场景与误用风险。"
+---
+
+# infix 与 tailrec
+
+> 首页条目：**infix 与 tailrec —— 中缀调用提升可读性；尾递归优化避免栈溢出**
+
+## 一、核心结论
+
+1. `infix` 让单参数函数可以写成 `a f b`，但要求**成员函数或扩展函数、恰好一个参数、无默认值、非可变参数**，四条缺一编译报错。
+2. `tailrec` 要求递归调用处于**尾位置**（函数的最后一个动作），编译器会把它改写成 `while (true)` 循环，从而把栈深度从 O(n) 降到 O(1)。
+3. `tailrec` 只优化**直接递归**：互相递归、`try/catch` 内的递归、`open` / `override` 成员、以及带默认参数的函数都不会被优化，编译器只会给出警告而不是报错——这是最容易"以为优化了其实没有"的地方。
+
+## 二、原理拆解
+
+### 1. infix 的四条硬性约束
+
+| 约束 | 说明 | 违反时的报错 |
+| --- | --- | --- |
+| 必须是成员函数或扩展函数 | 顶层函数不能声明为 `infix` | `'infix' modifier is not allowed on top-level functions` |
+| 恰好一个参数 | 参数个数必须为 1 | `'infix' modifier is inapplicable on this function: must have a single parameter` |
+| 参数不能有默认值 | 默认值会让"单参数"语义失效 | 同上，修饰符不适用 |
+| 参数不能是 `vararg` | 可变参数本质是数组 | 同上，修饰符不适用 |
+
+标准库里的经典例子：`to`（构造 `Pair`）、`and`、`or`、`shl`、`shr`、`until`、`step`、`downTo`、`in`（语言级）。可以看出它们的共同点：**语义是"关系"而不是"动作"**，写成中缀最贴近自然语言。
+
+### 2. 运算符优先级陷阱
+
+`infix` 调用的优先级介于算术运算符与布尔运算符之间，具体是：
+
+```
+高 →  一元 / 乘除 / 加减 / 区间 rangeTo / infix 函数 / 类型转换 as / 比较 in is / && / ||  → 低
+```
+
+所以：
+
+| 表达式 | 实际解析 | 是否需要括号 |
+| --- | --- | --- |
+| `1 shl 2 + 3` | `1 shl (2 + 3)` = 32 | 不需要，符合直觉 |
+| `1..10 step 2` | `(1..10) step 2` | 不需要，`rangeTo` 优先级高于 infix |
+| `a to b + c` | `a to (b + c)` | 不需要 |
+| `foo(x) and bar(y) == 1` | `foo(x) and (bar(y) == 1)` | 混用比较时建议加括号 |
+| `a to b to c` | `(a to b) to c` | 左结合，能编译但语义常被误解 |
+
+### 3. tailrec 的优化条件
+
+编译器做的是"**把递归改写成跳回函数开头并重新赋值参数**"。要做到这一点，递归调用必须是最后一步——调用返回后不能再有任何计算、`try/catch` 包裹或 `finally` 处理。
+
+| 场景 | 能否优化 | 原因 |
+| --- | --- | --- |
+| `fun f(n: Int): Int = if (n == 0) 0 else f(n - 1) + 1` | 不能 | 返回值后还有 `+ 1`，不是尾位置 |
+| `fun f(n: Int, acc: Int = 0): Int = if (n == 0) acc else f(n - 1, acc + n)` | 不能 | 带默认值，递归调用会被路由到合成方法 |
+| `fun f(n: Int, acc: Int): Int { return if (n == 0) acc else f(n - 1, acc + n) }` | 能 | 纯尾位置，无默认参数 |
+| `try { return f(n - 1) } catch (e: Exception) { ... }` | 不能 | 递归被 `try` 包裹 |
+| `open fun f(n: Int)` 上标注 `tailrec` | 不能 | 虚函数可能被重写，编译器无法内联为循环 |
+| `a()` 与 `b()` 互相递归 | 不能 | 只处理直接自递归 |
+
+**尾递归的正确姿势是把中间结果放进累加器参数**，这也叫"尾递归 + 累加器展开"。阶乘、斐波那契、链表求和、目录遍历都是典型受益场景。
+
+## 三、执行流程图
+
+```mermaid
+flowchart TD
+    A["调用 tailrec 函数 f 传入 n"] --> B{"递归调用是否在尾位置"}
+    B -- "否" --> C["编译器发出警告，不优化"]
+    C --> D["按普通递归处理，每次调用压栈"]
+    D --> E["n 大时抛 StackOverflowError"]
+    B -- "是" --> F["编译为 while true 循环"]
+    F --> G["把新参数赋值给局部变量"]
+    G --> H{"满足终止条件吗"}
+    H -- "否" --> I["跳回循环开头，栈深度不增长"]
+    I --> H
+    H -- "是" --> J["返回累加器结果，栈深度始终为 1"]
+```
+
+## 四、代码：从问题写法到正确写法
+
+### 反例 1：顶层函数滥用 infix
+
+```kotlin
+// 反例：顶层函数不能是 infix，编译直接失败
+infix fun String.append(suffix: String): String = this + suffix
+```
+
+### 反例 2：三重嵌套调用，读者要数括号
+
+```kotlin
+// 反例：纯嵌套调用，逻辑顺序要从里往外读
+val result = format(trim(toUpper(prefix(rawInput))))
+```
+
+### 反例 3：非尾递归计算阶乘，n 大就崩
+
+```kotlin
+// 反例：f(n - 1) 返回后还要乘 n，属于非尾递归
+fun factorial(n: Int): Long =
+    if (n <= 1) 1L else n * factorial(n - 1)
+
+// n = 100000 时抛 java.lang.StackOverflowError
+```
+
+### 正例 1：用 infix 表达"关系"语义
+
+```kotlin
+data class User(val id: Long, val name: String)
+
+// 扩展函数 + 单个参数，适合写成中缀
+infix fun User.hasSameNameAs(other: User): Boolean = name == other.name
+
+// 成员函数也可以
+class Router {
+    infix fun route(path: String): String = "https://api.example.com$path"
+}
+
+val same = userA hasSameNameAs userB      // 读起来接近自然语言
+val url = Router() route "/users"
+```
+
+判断标准：**符号式表达比调用式表达更短、更贴近业务术语时才用它**。`userA.hasSameNameAs(userB)` 本身已经足够清晰，此时 infix 的收益只是少两个字符，属于风格偏好而非必要。
+
+### 正例 2：尾递归 + 累加器
+
+```kotlin
+// 累加器 acc 承载中间结果，使递归调用成为最后一个动作
+tailrec fun factorial(n: Int, acc: Long = 1L): Long {
+    // 注意：带默认参数会阻止优化，见下方说明
+    return if (n <= 1) acc else factorial(n - 1, acc * n)
+}
+```
+
+上面的写法**带默认参数，实际不会被优化**（编译器给出 `A function is marked as tail-recursive but has default parameters` 警告）。去掉默认值是正确写法：
+
+```kotlin
+// 无默认参数，纯尾位置，编译器会改写成循环
+tailrec fun factorial(n: Int, acc: Long): Long =
+    if (n <= 1) acc else factorial(n - 1, acc * n)
+
+// 对外暴露一个不带累加器参数的入口，保持调用方 API 简洁
+fun factorial(n: Int): Long = factorial(n, 1L)
+```
+
+### 正例 3：尾递归处理集合
+
+```kotlin
+// 链式求和：常规递归在 10 万节点时会栈溢出，尾递归不会
+tailrec fun sum(node: ListNode?, acc: Long = 0L): Long =
+    if (node == null) acc else sum(node.next, acc + node.value)
+```
+
+同样地，这里为了 API 简洁保留默认值会牺牲优化。生产代码的做法是：
+
+```kotlin
+tailrec fun sumNode(node: ListNode?, acc: Long): Long =
+    if (node == null) acc else sumNode(node.next, acc + node.value)
+
+fun sum(node: ListNode?): Long = sumNode(node, 0L)  // 默认值放在普通函数上
+```
+
+### 正例 4：递归必须留在 `try` 外面
+
+```kotlin
+// 错误示范：递归被 try 包裹，无法优化
+tailrec fun walkBad(n: Int): Int {
+    return try {
+        if (n == 0) 0 else walkBad(n - 1)   // 编译警告，不优化
+    } catch (e: Exception) {
+        -1
+    }
+}
+
+// 正确示范：把 try 移到递归内部的最小范围
+tailrec fun walk(n: Int): Int {
+    if (n == 0) return 0
+    val safe = try { n - 1 } catch (e: Exception) { return -1 }
+    return walk(safe)                        // 尾位置，可优化
+}
+```
+
+## 五、常见坑
+
+| 误区 | 事实 |
+| --- | --- |
+| 顶层函数也能加 `infix` | 只有成员函数与扩展函数可以，顶层函数加 `infix` 直接编译失败 |
+| `infix` 函数可以有默认参数 | 参数必须恰好一个且不能有默认值，也不能是 `vararg` |
+| 加了 `tailrec` 就一定优化 | 只加修饰符不改变结构时，编译器只给警告，栈照样溢出；必须确认递归在尾位置 |
+| 带默认参数的尾递归没问题 | 默认值会引入合成桥接方法，递归调用无法被改写成循环 |
+| `tailrec` 能优化互相递归 | 只处理函数对自身的直接递归，`a()` 调 `b()` 再调 `a()` 无效 |
+| 中缀调用不需要考虑优先级 | 与比较运算符、布尔运算符混用时结合顺序可能反直觉，建议加括号 |
+
+## 六、自测清单
+
+- [ ] 能背出 `infix` 的四条约束，并说明为什么顶层函数不行。
+- [ ] 能判断 `1 shl 2 + 3` 与 `a to b + c` 的解析顺序。
+- [ ] 能写出一个真正的尾递归阶乘，并指出哪些写法会让优化失效。
+- [ ] 知道 `tailrec` 在 `try/catch`、虚函数、互相递归三种情况下不生效。
+
+## 延伸阅读
+
+- 返回 [知识清单总览](/docs/)
