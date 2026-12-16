@@ -1,5 +1,4 @@
 import clsx from 'clsx';
-import Link from '@docusaurus/Link';
 import useDocusaurusContext from '@docusaurus/useDocusaurusContext';
 import Layout from '@theme/Layout';
 import HomepageFeatures from '@site/src/components/HomepageFeatures';
@@ -17,11 +16,15 @@ function HomepageHeader() {
         </Heading>
         <p className="hero__subtitle">{siteConfig.tagline}</p>
         <div className={styles.buttons}>
-          <Link
-            className="button button--secondary button--lg"
-            to="/docs/intro">
-            Docusaurus Tutorial - 5min ⏱️
-          </Link>
+          <a className="button button--secondary button--lg" href="#kotlin">
+            Kotlin
+          </a>
+          <a className="button button--secondary button--lg" href="#compose">
+            Jetpack Compose
+          </a>
+          <a className="button button--secondary button--lg" href="#okhttp">
+            OkHttp
+          </a>
         </div>
       </div>
     </header>
@@ -32,8 +35,8 @@ export default function Home() {
   const {siteConfig} = useDocusaurusContext();
   return (
     <Layout
-      title={`Hello from ${siteConfig.title}`}
-      description="Description will go into a meta tag in <head />">
+      title={siteConfig.title}
+      description="Android 开发中 Kotlin、Jetpack Compose 与 OkHttp 的核心知识点清单">
       <HomepageHeader />
       <main>
         <HomepageFeatures />
