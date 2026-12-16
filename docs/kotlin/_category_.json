@@ -3,5 +3,10 @@
   "position": 1,
   "collapsible": true,
   "collapsed": false,
-  "link": null
+  "link": {
+    "type": "generated-index",
+    "slug": "/kotlin",
+    "title": "Kotlin 语言基础",
+    "description": "46 个知识点的分项索引：语法、类型系统、集合、协程与工程实践。"
+  }
 }

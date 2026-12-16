@@ -3,5 +3,10 @@
   "position": 3,
   "collapsible": true,
   "collapsed": false,
-  "link": null
+  "link": {
+    "type": "generated-index",
+    "slug": "/okhttp",
+    "title": "OkHttp 网络层",
+    "description": "38 个知识点的分项索引：请求模型、拦截器、缓存、安全、调试与集成。"
+  }
 }

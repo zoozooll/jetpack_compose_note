@@ -86,6 +86,10 @@ const config = {
       // Replace with your project's social card
       image: 'img/docusaurus-social-card.jpg',
       colorMode: {
+        defaultMode: 'light',
+        disableSwitch: false,
+        // 开启后主题切换按钮为三态：跟随系统 → 浅色 → 深色。
+        // 首次访问时选择为"跟随系统"，会实时响应系统的深浅色变化。
         respectPrefersColorScheme: true,
       },
       navbar: {
@@ -116,8 +120,8 @@ const config = {
             title: 'Docs',
             items: [
               {
-                label: '知识清单总览',
-                to: '/docs/',
+                label: 'Kotlin 语言基础',
+                to: '/docs/kotlin',
               },
             ],
           },
