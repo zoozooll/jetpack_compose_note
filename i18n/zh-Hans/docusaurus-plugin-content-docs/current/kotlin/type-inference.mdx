@@ -1,160 +1,78 @@
 ---
-title: "类型推断与显式类型：局部可以省略，公开 API 必须写死"
+title: "类型推断与显式类型"
 sidebar_position: 2
 sidebar_label: "类型推断与显式类型"
-description: "讲清 Kotlin 类型推断的求值规则、期望类型优先原则、平台类型与泛型退化问题，并给出何时该显式声明类型的判断表。"
+description: "Kotlin 类型推断的基本规则，以及什么时候必须显式写类型。"
 ---
 
 # 类型推断与显式类型
 
-> 首页条目：**类型推断与显式类型 —— 局部变量可推断，公开 API 建议显式声明返回类型**
+## 一句话
 
-## 一、核心结论
+Kotlin 编译器能从右边的表达式**自动推出**左边的类型，所以 `val x = 42` 不用写 `Int`。但**公开 API 必须写返回类型**，和 Java 打交道的地方要手动收窄可空性。
 
-1. Kotlin 的类型推断是**纯编译期**行为：从初始化表达式或期望类型推出一个具体类型写进字节码，运行时没有任何推断信息，也没有额外开销。
-2. 推断遵循「**期望类型优先**」：`val x: Number = 1` 得到 `Number`（并装箱），`val x = 1` 得到 `Int`（不装箱）。写不写类型会直接改变生成代码。
-3. 对外可见的签名（`public` 函数返回值、`public` 属性、`@JvmField` 与跨模块 `internal`）建议显式声明：签名即契约，改实现不会悄悄改变调用方看到的类型，也能避免 `Map<String, Any>`、平台类型 `String!` 一路扩散到业务代码。
+## 推断的基本规则
 
-## 二、原理拆解
+- **字面量**：`val x = 1` → `Int`，`val x = 1L` → `Long`，`val x = 1.0` → `Double`
+- **lambda**：`val f = { 1 }` → `() -> Int`
+- **if/else**：`val x = if (c) 1 else null` → `Int?`（含 null 则变可空）
+- **空集合**：`mutableListOf()` 编译错误，必须写 `mutableListOf<String>()`
+- **throw**：`val x = throw Exception()` → `Nothing`（所有类型的子类型）
+- **Java 返回值**：`val name = javaObj.name` → `String!`（平台类型，编译器不做空检查）
 
-### 2.1 推断结果的具体形态
+## 期望类型优先
 
-编译器对每个表达式先求类型，再与期望类型做约束求解。常见表达式的推断结果如下，写死它们能避免「以为推出来的是 A，实际上是 B」。
-
-| 表达式 | 推断结果 | 说明 |
-| --- | --- | --- |
-| `val x = 1` | `Int` | 整数字面量默认 `Int`，不是 `java.lang.Integer` |
-| `val x = 1L` | `Long` | 后缀决定类型 |
-| `val x = 1.0` | `Double` | 没有 `f` 后缀一律 `Double` |
-| `val x = 1.0f` | `Float` | |
-| `val x = if (c) 1 else null` | `Int?` | 分支求公共上界，null 参与后变可空 |
-| `val x = 0..5` | `IntRange` | `..` 生成真实对象，不是语法糖 |
-| `val x = { 1 }` | `() -> Int` | lambda 推断出函数类型 |
-| `val x = mutableListOf()` | 编译错误 | 没有足够信息推断类型参数，需写 `mutableListOf<String>()` |
-| `val x = emptyList<Int>()` | `List<Int>` | 空集合必须显式给类型参数 |
-| `val x = mapOf("a" to 1)` | `Map<String, Int>` | 由 `Pair` 的泛型推断 |
-| `val x = throw IllegalStateException()` | `Nothing` | `Nothing` 是所有类型的子类型 |
-| `val x = javaObj.name` | `String!` 平台类型 | 来自 Java，编译器不做空检查 |
-| `val x = listOf(1, 2L)` | 交叉类型 | 公共上界是 `Comparable` 与 `Number` 的交集，能用但很难看，建议显式 |
-
-### 2.2 期望类型优先原则
-
-当左侧写了类型，右侧表达式会**按期望类型编译**，而不是先推断再转换：
-
-| 写法 | 结果 | 生成的字节码 |
-| --- | --- | --- |
-| `val a = 1` | `Int` | `iconst_1`，无装箱 |
-| `val b: Long = 1` | `Long` | `ldc2_w 1L`，字面量直接是 Long |
-| `val c: Any = 1` | `Any` | `Integer.valueOf(1)`，发生装箱 |
-| `val d: Number = 1` | `Number` | 同样装箱，调用成员会走 `Number` 的接口 |
-| `fun f(x: Long)` 调用 `f(1)` | 合法 | 整数字面量按期望类型解释为 Long |
-
-推论：**给变量加一个宽类型标注，可能引入装箱**。`var count: Any = 0` 这种写法会让每次读写都装箱，性能敏感处要避免。
-
-### 2.3 平台类型：推断出来的空安全缺口
-
-Java 方法没有空值注解时，返回值被推断为**平台类型** `String!`。平台类型的变量既能当非空用，也能当可空用，编译器两边都不拦：
-
-- `val name = javaObj.name` 之后 `name.length` 编译通过，值为 null 时运行时 NPE。
-- 在边界处显式标注 `val name: String? = javaObj.name`，编译器立刻恢复检查，`name.length` 会编译报错。
-
-所以「互操作边界显式声明类型」不是风格问题，而是**把编译器检查抢回来**的唯一手段。
-
-### 2.4 返回类型为什么值得写
-
-| 场景 | 是否显式 | 理由 |
-| --- | --- | --- |
-| 局部变量 | 可省略 | 初始化表达式就在同一行，重命名/改动都局部 |
-| `public` 函数返回值 | 建议显式 | 签名即契约；返回类型参与重载解析与 JVM 方法描述符 |
-| `private` / `internal` 小函数 | 可省略 | 但返回复杂泛型时显式更好读 |
-| 表达式体函数 | 强烈建议显式 | 写了返回类型，编译器会校验函数体，改坏立刻报错 |
-| recursive 递归函数 | 必须显式 | 否则无法推断 |
-| `public` 属性 | 建议显式 | Java 端看到的 getter 签名固定，不会因实现变化而破坏二进制兼容 |
-| 调用 Java API 的返回值 | 立刻显式 | 修补平台类型，恢复空检查 |
-
-## 三、执行流程图
-
-```mermaid
-flowchart TD
-    A["写下 val x 加一个初始化表达式"] --> B{"左侧声明了类型吗"}
-    B -- "有" --> C["以左侧类型为期望类型编译表达式"]
-    B -- "没有" --> D{"表达式信息足够推断吗"}
-    D -- "足够" --> E["推出具体类型 写进字节码"]
-    D -- "不足 如空集合" --> F["编译失败 需要显式类型参数"]
-    C --> G{"类型是否来自 Java API"}
-    E --> G
-    G -- "是" --> H["得到平台类型 就地显式声明可空性"]
-    G -- "否" --> I["签名确定 继续使用"]
-    H --> I
-```
-
-## 四、代码：从问题写法到正确写法
-
-下面的反例同时踩了三个坑：公开 API 省略返回类型导致平台类型外泄、空集合无法推断、`Map` 退化成 `Any`。
+左边写了类型，右边就**按这个类型编译**，不是先推断再强转。
 
 ```kotlin
-// UserApi 是 Java 接口，方法没有空值注解
+val a = 1          // Int，字节码是 iconst_1，无装箱
+val b: Long = 1    // Long，字节码直接是 ldc2_w 1L
+val c: Any = 1     // Any，字节码是 Integer.valueOf(1)，发生装箱
+```
+
+所以给变量标一个"宽"类型（`Any`、`Number`），会引入装箱。
+
+## 平台类型：Java 互操作的坑
+
+Java 方法没有空值注解时，返回值是 `String!`（平台类型）。这种变量编译器既不拦你当非空用，也不拦你当可空用——值为 null 时运行期 NPE。
+
+```kotlin
+val name = javaObj.name          // String!，name.length 编译通过，运行可能崩
+val name: String? = javaObj.name // 立刻恢复空检查，name.length 编译报错
+```
+
+**在 Java 边界显式写类型，不是风格问题，是恢复编译器空检查的唯一办法。**
+
+## 什么时候必须显式写类型？
+
+| 场景 | 要不要写 | 原因 |
+|---|---|---|
+| 局部变量 | 可以省 | 初始化在同一行，改动影响面小 |
+| `public` 函数返回值 | **必须写** | 签名是契约，不能悄悄变 |
+| `public` 属性 | 建议写 | 避免二进制兼容被破坏 |
+| 递归函数 | **必须写** | 推不出来 |
+| Java API 返回值 | **必须写** | 收窄平台类型，恢复空检查 |
+| 空集合 | **必须写** | 没有类型参数，编译失败 |
+| 值类型混用的 Map | 建议写 | 否则被上推成 `Map<String, Any>` |
+
+## 代码示例
+
+```kotlin
+// ❌ 不好：省略返回类型、空集合没类型参数、Map 值类型被上推
 class UserRepository(private val api: UserApi) {
-
-    // 反例 1：省略返回类型，getUser 的返回类型是平台类型 User!，可空性无人负责
     fun getUser(id: String) = api.getUser(id)
-
-    // 反例 2：空集合没有类型参数，编译直接失败
     val cache = mutableMapOf()
-
-    // 反例 3：值类型不一致，推断成 Map<String, Any>，读取方只能强转
     fun toMap(user: User) = mapOf("id" to user.id, "age" to user.age)
 }
-```
 
-正例一：公开 API 显式声明返回类型，并在互操作边界立刻修补可空性。
-
-```kotlin
+// ✅ 好：公开 API 写返回类型，Java 边界收窄可空性，集合写清类型
 class UserRepository(private val api: UserApi) {
-
     fun getUser(id: String): User? {
-        // 平台类型先收成可空类型，后续任何直接访问成员都会触发编译期检查
-        val user: User? = api.getUser(id)
+        val user: User? = api.getUser(id) // 收窄平台类型
         return user
     }
-
-    fun getUserOrThrow(id: String): User =
-        getUser(id) ?: throw NoSuchElementException("user not found: $id")
+    private val cache: MutableMap<String, User> = mutableMapOf()
+    fun toMap(user: User): Map<String, Any> =
+        mapOf("id" to user.id, "age" to user.age)
 }
 ```
-
-正例二：空集合显式给类型参数，并用明确的上界防止 `Any` 扩散。
-
-```kotlin
-private val cache: MutableMap<String, User> = mutableMapOf()
-
-fun indexByAge(users: List<User>): Map<Int, List<User>> =
-    // 显式写返回类型后，改写实现时类型不匹配会立刻报错
-    users.groupBy { it.age }
-
-fun toMap(user: User): Map<String, Any> =
-    mapOf("id" to user.id, "age" to user.age)   // 明确告知调用方这是异构 Map
-```
-
-## 五、常见坑
-
-| 误区 | 事实 |
-| --- | --- |
-| 类型推断会带来运行时开销 | 推断完全发生在编译期，字节码里只有确定类型，没有运行时解析 |
-| 不写类型就是最灵活 | 省略公开 API 的返回类型，会让实现细节（平台类型、`Any`）变成契约的一部分 |
-| `val x = 1` 推断出的是 `Integer` | 是 `Int`，只有赋给 `Any` / `Number` / 泛型位置时才装箱 |
-| 空集合可以自动推断元素类型 | `mutableListOf()`、`emptyMap()` 没有上下文就报「Not enough information to infer type variable」 |
-| 平台类型只是一个提示 | `T!` 会让编译器的空检查对这条链路失效，属于真空安全缺口 |
-| 给变量写宽类型没有代价 | 写成 `Any` / `Number` 会引入装箱，热路径上 `Int` 与 `Any` 的性能差距明显 |
-
-## 六、自测清单
-
-- [ ] 能说出 `val a = 1`、`val b: Long = 1`、`val c: Any = 1` 三者在字节码上的区别。
-- [ ] 能解释什么是平台类型，并写出两种消除它的写法。
-- [ ] 知道哪三种场景不写类型会直接编译失败，或退化成难以使用的类型。
-- [ ] 能说服同事为什么 `public` 函数要写返回类型，并给出至少两条具体理由。
-
-## 延伸阅读
-
-- 返回分区索引 [Kotlin 语言基础](/docs/kotlin)
-- 返回首页总览 [知识清单](/)
