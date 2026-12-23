@@ -5,163 +5,44 @@ sidebar_label: "OkHttpClient Singleton"
 description: "Explains why the connection pool, thread pool, and route database held by OkHttpClient must be reused globally, and the right way to derive clients with different configs using newBuilder."
 ---
 
-# OkHttpClient Singleton
+An `OkHttpClient` owns the expensive networking machinery for the process: a `ConnectionPool`, a `Dispatcher` with its executor, and an internal route database of failed addresses. Create one shared client, then derive variants with `newBuilder()` so those resources stay shared.
 
-> Home entry: **OkHttpClient Singleton — reuse the connection pool and thread pool, avoid creating a new client per request**
+## Why the connection pool must be reused
 
-## 1. Key Takeaways
+The `ConnectionPool` keeps idle keep-alive connections so later calls skip TCP and TLS handshakes. A new `OkHttpClient()` allocates a new pool. If every request builds its own client, each call opens a fresh connection and then abandons it. Latency rises, file descriptors accumulate, and servers see a storm of short-lived sockets.
 
-1. `OkHttpClient` itself is fully thread-safe, and the official recommendation is to share one instance across the process; it is not merely a "config object", but a service object holding runtime state such as `ConnectionPool`, `Dispatcher`, and `RouteDatabase`.
-2. When you need different timeouts or interceptors, derive with `client.newBuilder()`: the new client shares the original client's `Dispatcher`, `ConnectionPool`, and `Cache`, replacing only the fields you explicitly modify, so already established connections can still be reused.
-3. Calling `OkHttpClient.Builder().build()` for every request costs more than a few milliseconds: the connection pool is empty every time, TCP and TLS handshakes have to be redone, thread pools are created and destroyed repeatedly, and `RouteDatabase` never learns "which IP has already failed".
+The default pool holds up to 5 idle connections and evicts them after 5 minutes. Those savings appear only when later calls use the **same** client, or a client derived from it.
 
-## 2. How It Works
+## Why the thread pool must be reused
 
-`OkHttpClient` is an almost immutable configuration aggregate; all fields are fixed at `build()` time. The truly "stateful" parts are concentrated in three shared objects:
+The `Dispatcher` runs `enqueue()` work on an executor. Each new client creates another dispatcher and another thread pool. Per-request clients multiply threads, ignore the shared `maxRequests` and `maxRequestsPerHost` caps, and make `cancelAll()` incomplete because in-flight calls live on other dispatchers.
 
-| Internal field | Default | When derived with `newBuilder()` |
-| --- | --- | --- |
-| `dispatcher` | `Dispatcher()`, `maxRequests = 64`, `maxRequestsPerHost = 5` | Shares the same instance |
-| `connectionPool` | `ConnectionPool(5, 5, TimeUnit.MINUTES)`: at most 5 idle connections, kept alive for 5 minutes | Shares the same instance |
-| `cache` | `null`, i.e. no response caching | Shared unless explicitly cleared with `cache(null)` |
-| `interceptors` / `networkInterceptors` | Empty lists | A new list is copied; subsequent changes don't affect each other |
-| `connectTimeout` / `readTimeout` / `writeTimeout` | All `10_000` milliseconds | Values are copied and can be overridden individually |
-| `retryOnConnectionFailure` | `true` | Value is copied |
-| `routeDatabase` | Empty route failure record | Shares the same instance |
+One process-wide dispatcher keeps async concurrency bounded and gives the app a single place to inspect `runningCallsCount()` and `queuedCallsCount()`.
 
-The key is the `Builder(OkHttpClient)` constructor: it points each field to the **same reference** rather than creating new ones. So a derived client never ends up with "two connection pools fighting each other", and existing connections are not lost just because the timeout differs.
+## Why the route database must be reused
 
-Conversely, `OkHttpClient.Builder().build()` creates brand-new objects every time: the `ConnectionPool` is empty, the `Dispatcher` has no memory of queued requests, and previously established keep-alive connections still hang on the old client, only to be cleaned up by the cleanup thread after 5 minutes of idleness. On mobile networks, a single TLS handshake typically costs one to three extra RTTs; on weak networks this is almost "every request is a beat slower".
-
-Lifecycle also matters: the singleton should live in an `Application` or a top-level `object`. Putting it in an `Activity` rebuilds the connection pool on every rotation, while sockets from the old pool keep occupying memory and ports until the idle timeout reclaims them.
-
-### Why "creating a new client" seems fine
-
-In small projects, creating a new client per endpoint often looks harmless: low request volume, and on Wi-Fi a handshake takes only tens of milliseconds. There are three scenarios where the problem really shows up:
-
-- Fast scrolling in a list triggers dozens of image requests; each request builds its own connection, each `Dispatcher` is independent, the `maxRequestsPerHost = 5` throttling is completely bypassed, and dozens of concurrent connections burst out instantly.
-- Reconnecting on a weak network goes through TCP and TLS again every time, compounding failure rates; what the user sees is "spinning forever".
-- A background job polling config every 30 seconds accumulates a significant amount of extra handshake traffic and battery drain over a year.
-
-The most direct way to tell whether you've already hit this problem is to check `client.connectionPool.idleConnectionCount()`: if the idle connection count is always 0 after two consecutive requests, connection reuse is not happening at all.
-
-### How the singleton coexists with dependency injection
-
-A singleton does not mean calling a global variable everywhere. It is recommended to inject `OkHttpClient`, or a narrower `Call.Factory`, into repositories as a constructor parameter:
-
-- In production, inject the global singleton to ensure the connection pool is shared;
-- In unit tests, inject a fake implementation to avoid real network access;
-- In scenarios that need mocking, only swap the base URL; the client itself stays unchanged.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["App starts"] --> B["Create global OkHttpClient singleton"]
-    B --> C["Dispatcher thread pool, max 64 concurrent"]
-    B --> D["ConnectionPool, at most 5 idle connections, 5 min keep-alive"]
-    B --> E["RouteDatabase records failed routes"]
-    C --> F["Issue a Call"]
-    D --> F
-    E --> F
-    F --> G{"Is there a reusable connection in the pool"}
-    G -->|Yes| H["Reuse keep-alive connection, write request directly"]
-    G -->|No| I["New TCP handshake and TLS handshake"]
-    I --> J["Write request to connection"]
-    H --> J
-    J --> K["Read response"]
-    K --> L["Close response body, return connection to pool"]
-    L --> D
-    M["Some module needs a longer timeout"] --> N["client.newBuilder derives a new client"]
-    N --> O["Shares the same Dispatcher and ConnectionPool"]
-    O --> F
-```
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-Anti-pattern: creating a client inside every endpoint method and throwing it away after use, so neither connections nor threads can be reused.
+When a connection to one IP fails, OkHttp records that route in an internal route database and prefers other addresses on later attempts. That memory lives on the client. A client created for a single request starts with an empty database, so the next request may retry the same failing address. Sharing the client lets failure memory accumulate across calls.
 
 ```kotlin
-// Anti-pattern: creating a temporary OkHttpClient for every request
-class UserApi {
-    fun loadUser(id: String): String {
-        val client = OkHttpClient.Builder()          // Connection pool and Dispatcher are new every time
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .build()
-
-        val request = Request.Builder()
-            .url("https://api.example.com/users/$id")
-            .build()
-
-        // Synchronous execution; the client is discarded when the method ends, and the connection just established is never reused
-        client.newCall(request).execute().use { response ->
-            return response.body?.string().orEmpty()
-        }
-    }
-}
-```
-
-Correct version 1: a process-wide singleton so the connection pool and thread pool are created once, exposing `Call.Factory` for easy test substitution.
-
-```kotlin
-// Correct version 1: centralized singleton management; constructor config is the "global default config"
-object HttpClient {
-
+object Http {
     val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
-        .callTimeout(30, TimeUnit.SECONDS)
         .build()
-
-    // OkHttpClient implements Call.Factory, so tests can swap in a fake implementation
-    val factory: Call.Factory get() = client
-}
-
-class UserApi(private val factory: Call.Factory) {
-    fun loadUser(id: String): String {
-        val request = Request.Builder()
-            .url("https://api.example.com/users/$id")
-            .build()
-        return factory.newCall(request).execute().use { it.body?.string().orEmpty() }
-    }
 }
 ```
 
-Correct version 2: derive differentiated configs from the singleton; derived clients still share the same connection pool.
+Hold that instance in an application singleton or a dependency-injection graph. Do not construct `OkHttpClient` inside a repository method or a composable.
+
+## Deriving clients with `newBuilder`
+
+`OkHttpClient.newBuilder()` copies the current configuration into a new builder. The derived client **shares** the original `connectionPool`, `dispatcher`, cache, and route database unless you replace them. Override only what must differ: timeouts, interceptors, or `authenticator`.
 
 ```kotlin
-// Correct version 2: derive only when needed; everything else is inherited
-private val baseClient: OkHttpClient = HttpClient.client
-
-// Image downloads: relax the read timeout to 60 seconds, but still use the same connection pool, avoiding repeated handshakes
-val imageClient: OkHttpClient = baseClient.newBuilder()
+val uploadClient: OkHttpClient = Http.client.newBuilder()
+    .writeTimeout(60, TimeUnit.SECONDS)
     .readTimeout(60, TimeUnit.SECONDS)
-    .build()
-
-// Internal endpoints: add a dedicated logging interceptor without creating a new connection pool
-val debugClient: OkHttpClient = baseClient.newBuilder()
-    .addInterceptor(HttpLoggingInterceptor().setLevel(HttpLoggingInterceptor.Level.BASIC))
     .build()
 ```
 
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Creating a new client per request just costs a few milliseconds | Both the connection pool and thread pool are rebuilt; time to first byte grows noticeably and thread counts spike under high concurrency |
-| A singleton causes "state pollution"; multiple instances are safer | The client itself is immutable and thread-safe; the connection pool and interceptor lists are designed to be shared |
-| Deriving with `newBuilder()` creates a new connection pool | Derived clients share the same `ConnectionPool` and `Dispatcher`; they are replaced only when explicitly set |
-| Putting `OkHttpClient` in an `Activity` field is "more isolated" | Rotation rebuilds the connection pool; old sockets sit idle until timeout, wasting both memory and ports |
-| The client needs `close()` to release resources when done | `OkHttpClient` has no `close()`; manually call `connectionPool.evictAll()` and `dispatcher.executorService.shutdown()` if needed |
-| A singleton cannot have different timeouts | Derive with `newBuilder()`; different timeouts can coexist with the same connection pool |
-
-## 6. Self-Check List
-
-- [ ] Can name the three "stateful" objects inside `OkHttpClient` and their default parameters.
-- [ ] Can explain why `Builder(OkHttpClient)` shares the connection pool while calling `build()` again does not.
-- [ ] Can write code that converges the client into a process-wide singleton and exposes `Call.Factory`.
-- [ ] Know to use `newBuilder()` when differentiated config is needed, rather than creating another client.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Use `newBuilder()` for per-endpoint tiers such as uploads or long polling. Do not call `connectionPool(ConnectionPool())` or `dispatcher(Dispatcher())` on the derived builder unless you intend to isolate that client. Replacing those objects undoes the reuse that the singleton exists to provide.

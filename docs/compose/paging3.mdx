@@ -5,129 +5,73 @@ sidebar_label: "Paging 3 Integration"
 description: "Explains the data pipeline from Pager to LazyPagingItems, and how to fully handle loading states, error states, placeholders, and retries."
 ---
 
-# Paging 3 Integration
+Paging 3 moves data from a `PagingSource` through a `Pager` into `Flow<PagingData<T>>`. The UI collects that flow with `collectAsLazyPagingItems()`. A complete screen handles loading, errors, placeholders, and retries for each load direction.
 
-> Home entry: **Paging 3 Integration — collectAsLazyPagingItems, loading state and error state handling**
+## From Pager to LazyPagingItems
 
-## 1. Core Conclusions
+`PagingSource.load` returns a `LoadResult.Page` or `LoadResult.Error`. `Pager` holds `PagingConfig` and a `pagingSourceFactory`, then exposes `flow`. `cachedIn(viewModelScope)` keeps the paging stream across configuration changes and should sit at the end of that flow chain.
 
-1. `Pager` does not produce a `List`, it produces a `Flow<PagingData<T>>`. The UI layer must turn it into `LazyPagingItems<T>` with `collectAsLazyPagingItems()`. This type is designed for Lazy lists, and **you cannot render it directly with `collectAsState`**.
-2. `LazyPagingItems` follows "indexed access + nullable return": `lazyItems[index]` has type `T?`, and when placeholders are enabled it can be `null`. Item rendering must handle `null`, otherwise you get a null pointer exception.
-3. Loading states come in three directions: `refresh` (initial/refresh), `append` (paging forward), and `prepend` (paging backward). The `LoadState` of all three directions must be handled separately; mixing them makes "load more on scroll" and "initial load" share the same error message.
+`PagingData` is an incremental snapshot, not a `List`. `collectAsState` therefore cannot feed a lazy list. `collectAsLazyPagingItems()` produces `LazyPagingItems`, which exposes `itemCount`, indexed access, `loadState`, `retry()`, `itemKey`, and `itemContentType`.
 
-## 2. How It Works
-
-### Data Pipeline
-
-| Layer | Type | Responsibility |
-| --- | --- | --- |
-| `PagingSource<Key, Value>` | Data source | Implements `load(params: LoadParams<Key>): LoadResult<Key, Value>`, returning data and the previous/next page keys |
-| `RemoteMediator<Key, Value>` | Network + local cache | Triggers network requests and writes to the local database when the local store has no more data |
-| `Pager<Key, Value>` | Configuration + assembly | Holds `PagingConfig` and `pagingSourceFactory`, exposes `.flow` |
-| `PagingData<Value>` | Snapshot of paged data | Internally an incremental diff, not a full list |
-| `LazyPagingItems<Value>` | UI-side adapter | Provides `itemCount`, `itemKey`, `itemContentType`, `loadState`, `retry()` |
-
-### Common PagingConfig Parameters
-
-| Parameter | Default | Meaning |
-| --- | --- | --- |
-| `pageSize` | Required | Items per page; `PagingSource` receives it as `LoadParams.loadSize` |
-| `prefetchDistance` | `pageSize` | How many items from the boundary to start prefetching the next page |
-| `enablePlaceholders` | `true` | Whether to use `null` placeholders for unloaded items |
-| `initialLoadSize` | `pageSize * 3` | Number of items in the initial load, usually larger than `pageSize` to reduce first-screen wait |
-| `maxSize` | `MAX_SIZE_UNBOUNDED` | Maximum number of items kept in memory; pages beyond that are dropped |
-
-`enablePlaceholders = true` requires the data source to provide an accurate total count (`LoadResult.Page.itemsBefore / itemsAfter`), otherwise the scrollbar length jumps around. In most business scenarios it is recommended to disable placeholders; pairing with "load more at the bottom" is simpler.
-
-### The Three LoadState Directions
-
-| Direction | Trigger | Typical UI |
-| --- | --- | --- |
-| `loadState.refresh` | Initial load, pull to refresh, data source invalidation and rebuild | Full-screen skeleton or full-page error |
-| `loadState.append` | Scrolling to the bottom to load the next page | Spinner at the bottom of the list or a "Retry" button |
-| `loadState.prepend` | Scrolling up to the top to load the previous page | Spinner at the top of the list |
-
-Use `is LoadState.Loading`, `is LoadState.Error`, `is LoadState.NotLoading` to check the type; `LoadState.Error` exposes the exception directly via the `error` field.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Pager creates a PagingSource and exposes a flow"] --> B["collectAsLazyPagingItems collects it"]
-    B --> C["The first refresh load is triggered"]
-    C --> D["PagingSource.load returns LoadResult.Page"]
-    D --> E{"Result type"}
-    E -- "Page" --> F["PagingData produces an incremental diff<br/>LazyPagingItems.itemCount updates"]
-    E -- "Error" --> G["loadState.refresh becomes Error"]
-    F --> H["LazyColumn fetches items by index<br/>note the return value is nullable"]
-    H --> I{"Scroll distance to bottom is less than prefetchDistance"}
-    I -- "Yes" --> J["Trigger append to load the next page"]
-    J --> K{"Did append succeed"}
-    K -- "Success" --> F
-    K -- "Failure" --> L["loadState.append becomes Error<br/>show a retry button at the bottom"]
-    L --> M["Call retry to retry the currently failed direction"]
-    M --> J
-```
-
-## 4. Code: From Problematic to Correct
-
-The bad example collects the `Flow` as state; the resulting `PagingData` cannot be rendered directly with `items()`, and the error state is ignored and `null` is not handled.
+`PagingConfig.pageSize` is required. `prefetchDistance` starts the next load before the user reaches the edge. `initialLoadSize` is usually larger than `pageSize`. `enablePlaceholders` controls whether unloaded slots appear as `null`. Placeholders need a source that can report item counts; many screens set `enablePlaceholders = false` and show a footer instead.
 
 ```kotlin
-// Bad: collectAsState yields PagingData, which cannot be fed directly to LazyColumn
-@Composable
-fun BadPagedList(viewModel: FeedViewModel) {
-    val pagingData by viewModel.feed.collectAsState(initial = PagingData.empty())
-    LazyColumn {
-        // Compile error: PagingData has no size / get style indexed access
-        // items(pagingData.size) { index -> Text(pagingData[index].title) }
-    }
+class FeedViewModel(private val repository: FeedRepository) : ViewModel() {
+    val feed: Flow<PagingData<FeedItem>> = Pager(
+        config = PagingConfig(
+            pageSize = 20,
+            initialLoadSize = 60,
+            prefetchDistance = 10,
+            enablePlaceholders = false,
+        ),
+        pagingSourceFactory = { repository.feedPagingSource() },
+    ).flow.cachedIn(viewModelScope)
 }
 ```
 
-Good example 1 is the standard approach: `collectAsLazyPagingItems()` + loading states for all three directions + `itemKey` / `itemContentType`.
+## Loading, errors, placeholders, and retries
+
+`LazyPagingItems.loadState` has three directions. `refresh` covers the first load and later invalidation. `append` covers loading toward the end. `prepend` covers loading toward the start. Each direction is `LoadState.Loading`, `LoadState.Error`, or `LoadState.NotLoading`. Handle them separately so a first-page failure is not shown as a footer error.
+
+When placeholders are enabled, `items[index]` is `T?`. Render a placeholder row for `null`. When placeholders are disabled, still guard the nullable access. Use `itemKey { it.id }` and `itemContentType` so recycling stays stable. Call `retry()` from the error UI; it retries the failed direction. Call `refresh()` to reload from the start. Invalidate the `PagingSource` in the data layer when the query itself changes.
 
 ```kotlin
-// Good 1: a complete paged list with first-screen error, load more at the bottom, and retry
 @Composable
-fun GoodPagedList(viewModel: FeedViewModel) {
+fun PagedFeed(viewModel: FeedViewModel) {
     val items = viewModel.feed.collectAsLazyPagingItems()
-
     when (val refresh = items.loadState.refresh) {
         is LoadState.Loading -> {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator()
             }
             return
         }
         is LoadState.Error -> {
-            Column(
-                modifier = Modifier.fillMaxSize(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Text("Failed to load: ${refresh.error.message}")
+            Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("Failed to load")
                 Button(onClick = { items.retry() }) { Text("Retry") }
             }
             return
         }
-        is LoadState.NotLoading -> Unit  // Continue normally
+        is LoadState.NotLoading -> Unit
     }
-
-    LazyColumn(modifier = Modifier.fillMaxSize()) {
+    LazyColumn(Modifier.fillMaxSize()) {
         items(
             count = items.itemCount,
-            key = items.itemKey { it.id },                        // Use the business id, not the index
-            contentType = items.itemContentType { "feed-item" }  // Declare a contentType even for a single type
+            key = items.itemKey { it.id },
+            contentType = items.itemContentType { "feed-item" },
         ) { index ->
-            val item = items[index] ?: return@items   // May be null when placeholders are enabled
-            FeedRow(item)
+            val item = items[index]
+            if (item == null) {
+                Text("Loading", modifier = Modifier.padding(16.dp))
+            } else {
+                Text(item.title, modifier = Modifier.padding(16.dp))
+            }
         }
-
         when (items.loadState.append) {
-            is LoadState.Loading -> item { BottomLoading() }
+            is LoadState.Loading -> item { CircularProgressIndicator() }
             is LoadState.Error -> item {
-                TextButton(onClick = { items.retry() }) { Text("Failed to load, tap to retry") }
+                TextButton(onClick = { items.retry() }) { Text("Retry") }
             }
             is LoadState.NotLoading -> Unit
         }
@@ -135,47 +79,4 @@ fun GoodPagedList(viewModel: FeedViewModel) {
 }
 ```
 
-Good example 2 shows the ViewModel and `Pager` assembly. Pay attention to where `cachedIn` goes: it must be called on the Flow in `viewModelScope`, so configuration changes don't trigger a new request.
-
-```kotlin
-// Good 2: Pager assembly; cachedIn lets paged data survive recomposition and rotation
-class FeedViewModel(private val repository: FeedRepository) : ViewModel() {
-
-    val feed: Flow<PagingData<FeedItem>> = Pager(
-        config = PagingConfig(
-            pageSize = 20,
-            initialLoadSize = 60,
-            prefetchDistance = 10,
-            enablePlaceholders = false
-        ),
-        pagingSourceFactory = { repository.feedPagingSource() }
-    ).flow.cachedIn(viewModelScope)   // Put it last so the whole paging stream is cached
-
-    fun refresh() {
-        // Trigger a refresh: just rebuild the PagingSource
-        // e.g. repository.invalidate(), so the next collection reloads
-    }
-}
-```
-
-## 5. Common Pitfalls
-
-| Myth | Fact |
-| --- | --- |
-| `collectAsState` is enough to render paged data | What you get is `PagingData`; you must use `collectAsLazyPagingItems()` to get an indexable `LazyPagingItems` |
-| `items[index]` is always non-null | When `enablePlaceholders = true` it is `T?`, so you must handle `null` |
-| The loading states of the three directions can be merged | `refresh` / `append` / `prepend` serve different scenarios; mixing them shows first-screen errors at the bottom of the list |
-| `cachedIn` can go anywhere in the Flow chain | Put it at the end of the chain and use `viewModelScope` as the scope, otherwise rotation triggers a new request |
-| Recreate `LazyPagingItems` when the user pulls to refresh | Trigger a reload via `PagingSource.invalidate()`; rebuilding the collection side loses state |
-| `itemKey` can be omitted and left to the index | Omitting it makes inserts/deletes misalign item internal state, same as with ordinary Lazy lists |
-
-## 6. Self-Check Checklist
-
-- [ ] You can draw the data pipeline `PagingSource → Pager → PagingData → LazyPagingItems → LazyColumn`.
-- [ ] You can handle the three `LoadState` directions `refresh`, `append`, and `prepend` separately, and explain where each UI element goes.
-- [ ] You know what `pageSize`, `prefetchDistance`, and `enablePlaceholders` do in `PagingConfig`.
-- [ ] You can explain why `cachedIn(viewModelScope)` must go at the end of the Flow chain.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Collect paging data as `LazyPagingItems`, cache the `Pager` flow in the `ViewModel`, and give `refresh`, `append`, and `prepend` their own loading, error, placeholder, and retry UI.

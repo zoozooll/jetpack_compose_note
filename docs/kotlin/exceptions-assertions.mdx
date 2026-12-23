@@ -5,206 +5,54 @@ sidebar_label: "Exceptions & Assertions"
 description: "Explains boundary handling with Java after Kotlin removed checked exceptions, the exception suppression mechanism of use, and the exception types and appropriate timing of the four assertion helpers require / check / error / assert."
 ---
 
-# Exceptions & Assertions
+Kotlin treats exceptions as unchecked. A **checked exception** is a Java exception that the compiler forces callers to catch or declare. Kotlin removed that rule, so a function may throw without listing the type. Resource cleanup and argument checks still need a clear contract at the boundary with Java and at the start of a function.
 
-> Home entry: **Exceptions & Assertions — no checked exceptions, automatic closing with use, require / check / error**
+## Java boundaries after checked exceptions were removed
 
-## 1. Core Conclusions
+When Kotlin calls Java, a Java method that declares `throws IOException` can still throw. The Kotlin compiler does not require a `try` block. Catch the exception where the program can recover, add context, or report failure.
 
-1. Kotlin **has no checked exceptions**: the type of `throw` does not enter method signatures, and the compiler does not require `catch`; however, calling Java methods that declare checked exceptions still requires handling them, and only `@Throws(IOException::class)` lets the Java side see a `throws` declaration.
-2. `use { }` is an extension on `Closeable` / `AutoCloseable`; it always calls `close()` in `finally`, and **an exception thrown while closing is attached to the primary exception as a suppressed exception** (`Throwable.getSuppressed()`), so it does not overwrite the original error.
-3. Choose assertions by "whose fault it is": invalid arguments use `require` (`IllegalArgumentException`), invalid state uses `check` (`IllegalStateException`), logically unreachable code uses `error` (`IllegalStateException`), and unimplemented code uses `TODO` (`NotImplementedError`).
-
-## 2. How It Works
-
-### 1. Two Boundary Problems Caused by Having No Checked Exceptions
-
-Kotlin removes exception checking from the type system; the benefit is concise function signatures without meaningless `throws Exception`, and the cost is that both directions must be handled explicitly:
-
-- **Kotlin calling Java**: checked exceptions declared by Java methods are merely "exceptions that may be thrown" from Kotlin's perspective, and the compiler does not force `try/catch`. That is not a problem in itself, but it is easy to overlook — especially in IO-heavy code full of `IOException`.
-- **Java calling Kotlin**: an exception thrown by a Kotlin function is a **checked exception** for Java (because no `throws` is written), so the Java side cannot `catch` that specific checked type (the compiler reports "exception never thrown in body"). You must add `@Throws`.
-
-### 2. Assertion Function Comparison
-
-| Function | Exception thrown | Applicable semantics | Can it be disabled? |
-| --- | --- | --- | --- |
-| `require(cond) { msg }` | `IllegalArgumentException` | The caller passed an invalid argument | No, always executed |
-| `requireNotNull(v) { msg }` | `IllegalArgumentException` | The argument must not be null | No |
-| `check(cond) { msg }` | `IllegalStateException` | The object state does not allow this operation | No |
-| `checkNotNull(v) { msg }` | `IllegalStateException` | A state-dependent object is not initialized | No |
-| `error(msg)` | `IllegalStateException` | A branch that should never be reached | No |
-| `TODO()` | `NotImplementedError` | Placeholder for unimplemented code | No |
-| `assert(cond)` | `AssertionError` | Only for internal invariants | Yes, requires `-ea` on the JVM to take effect |
-
-Key difference: `assert` is **completely skipped** under default JVM settings, so it must never be used to validate external input. It only works in unit tests or processes explicitly started with `-ea`, which is a classic source of "reproduces locally, does not reproduce in production".
-
-### 3. Implementation of `use` and Exception Suppression
-
-A close approximation of `use`:
+When Java calls Kotlin, the Java compiler does not see Kotlin exceptions as checked. A Java caller therefore is not forced to catch them. If a public Kotlin API is meant for Java and the failure is part of the contract, annotate the function with `@Throws`:
 
 ```kotlin
-public inline fun <T : Closeable?, R> T.use(block: (T) -> R): R {
-    var exception: Throwable? = null
-    try {
-        return block(this)
-    } catch (e: Throwable) {
-        exception = e
-        throw e
-    } finally {
-        try {
-            this?.close()
-        } catch (closeException: Throwable) {
-            if (exception == null) throw closeException
-            else exception.addSuppressed(closeException)  // Close exception is suppressed, does not overwrite the primary exception
-        }
-    }
-}
-```
-
-So `use` guarantees "**the primary flow's exception takes priority, with the close exception attached to it**". When investigating an issue, if you only see the stack trace of the primary exception, do not forget to check `getSuppressed()` — the real cause of resource leaks often hides there.
-
-### 4. When to Use Result and runCatching
-
-`runCatching { }` is internally just `try/catch (Throwable)`, and it catches `CancellationException` as well. In coroutines this swallows the cancellation signal, so **inside coroutines you should use explicit `try/catch` and rethrow `CancellationException`**, or add a check after using `runCatching`.
-
-## 3. Execution Flowchart
-
-```mermaid
-flowchart TD
-    A["Function entry receives input"] --> B{"Does the input satisfy the contract"}
-    B -- "No" --> C["require throws IllegalArgumentException, fail immediately"]
-    B -- "Yes" --> D{"Is the object state valid"}
-    D -- "No" --> E["check throws IllegalStateException"]
-    D -- "Yes" --> F{"Did execution enter a branch that should be unreachable"}
-    F -- "Yes" --> G["error throws IllegalStateException, indicating a logic bug"]
-    F -- "No" --> H["Execute normally, may throw domain exceptions"]
-    H --> I{"Were Closeable resources used"}
-    I -- "Yes" --> J["Wrap with use, close in finally"]
-    I -- "No" --> K["Return directly"]
-    J --> L{"Does close also throw"}
-    L -- "Yes" --> M["Close exception is attached to the primary exception as suppressed"]
-    L -- "No" --> K
-```
-
-## 4. Code: From Problematic to Correct
-
-### Counterexample 1: Manually Closing a Stream with try/finally; Exceptions Overwrite Each Other
-
-```kotlin
-// Counterexample: if close throws, it overwrites the primary flow's exception and loses the real cause
-fun read(path: File): String {
-    val input = FileInputStream(path)
-    try {
-        return input.bufferedReader().readText()
-    } finally {
-        input.close()   // If this throws IOException, the exception above is swallowed
-    }
-}
-```
-
-### Counterexample 2: Validating External Input with assert
-
-```kotlin
-// Counterexample: the JVM does not enable -ea by default, so assert never runs and invalid arguments slip through
-fun setAge(age: Int) {
-    assert(age >= 0) { "Age must not be negative" }
-    this.age = age
-}
-```
-
-### Counterexample 3: A Kotlin Function Throws a Checked Exception Without @Throws
-
-```kotlin
-// Counterexample: Java callers cannot catch IOException; the compiler reports never thrown in body
-fun load(path: String): String {
-    return File(path).readText()   // May throw IOException
-}
-```
-
-### Good Example 1: use Guarantees Resource Closing Without Swallowing Exceptions
-
-```kotlin
-// use guarantees close is called, and close's exception is kept on the primary exception as suppressed
-fun read(path: File): String =
-    FileInputStream(path).bufferedReader().use { reader ->
-        reader.readText()
-    }
-
-// When you need to inspect suppressed exceptions
-fun diagnose(path: File): String = try {
-    read(path)
-} catch (e: IOException) {
-    e.suppressed.forEach { Log.e("TAG", "Error while closing resource", it) }
-    throw e
-}
-```
-
-### Good Example 2: Choose Assertion Functions by Semantics
-
-```kotlin
-class Account(private val balance: Long) {
-
-    // The argument comes from the caller; an invalid value is the caller's bug
-    fun withdraw(amount: Long): Long {
-        require(amount > 0) { "Withdrawal amount must be greater than 0, was $amount" }
-        // The object state does not allow this operation; it is a sequencing problem on the caller's side
-        check(amount <= balance) { "Insufficient balance: $balance < $amount" }
-        return balance - amount
-    }
-
-    fun freeze(): Nothing = error("Account.freeze is not implemented yet") // Should never be called
-}
-```
-
-### Good Example 3: Use @Throws So the Java Side Sees the Checked Exception
-
-```kotlin
-// Generates a bytecode signature with throws IOException, so Java callers can catch it normally
 @Throws(IOException::class)
-fun load(path: String): String = File(path).readText()
+fun readConfig(path: String): String = File(path).readText()
 ```
 
-### Good Example 4: throw Is an Expression, Usable Directly on the Right Side of Elvis
+`@Throws` writes a `throws` clause into the JVM signature so Java callers see the checked type. Document the same failure for Kotlin callers, because Kotlin still does not enforce the catch.
+
+## Suppression when `use` closes a resource
+
+`use` is an extension on `Closeable` and `AutoCloseable`. It runs a block and then closes the resource, including when the block throws.
+
+If the block succeeds and `close` fails, the close failure is thrown. If the block fails and `close` also fails, `use` keeps the block failure as the primary exception and attaches the close failure with `addSuppressed`. Callers inspecting `suppressedExceptions` can still see the cleanup error.
 
 ```kotlin
-// The type of throw is Nothing, so it can appear wherever an expression is needed
-val token: String = intent.getStringExtra("token")
-    ?: throw IllegalStateException("Missing token extra")
-```
-
-### Good Example 5: Do Not Let runCatching Swallow Cancellation in Coroutines
-
-```kotlin
-viewModelScope.launch {
-    try {
-        val data = repo.load()      // Suspending call
-        render(data)
-    } catch (e: CancellationException) {
-        throw e                     // Cancellation must be rethrown
-    } catch (e: IOException) {
-        showError(e)
-    }
+FileReader("notes.txt").use { reader ->
+    reader.readText()
 }
 ```
 
-## 5. Common Pitfalls
+This preserves the original cause. A cleanup error does not hide the failure that started the unwind.
 
-| Misconception | Reality |
-| --- | --- |
-| Kotlin also forces handling of checked exceptions | Not at all; missing `IOException` handling when calling Java APIs does not fail compilation, it only surfaces at runtime |
-| `use` swallows all exceptions | The primary exception is thrown first, and the `close` exception is attached as `suppressed`; you need to read it explicitly |
-| `assert` can validate arguments | The JVM does not enable assertions by default, so the whole `assert` line is skipped; argument validation must use `require` |
-| `require` throws `IllegalStateException` | `require` throws `IllegalArgumentException`; only `check` throws `IllegalStateException` |
-| `runCatching` is a universal exception fallback | It catches `CancellationException`, breaking cancellation propagation in coroutines |
-| `@Throws` only affects documentation | It determines the `throws` clause in bytecode, directly affecting whether Java callers can `catch` that type |
+## Types and timing of `require`, `check`, `error`, and `assert`
 
-## 6. Self-Check List
+These four helpers fail fast. They differ in the exception type and in the moment they are meant to run.
 
-- [ ] Can explain the differences of Kotlin's lack of checked exceptions in both directions ("Kotlin calling Java" and "Java calling Kotlin"), and the role of `@Throws`.
-- [ ] Can write an approximate implementation of `use` and explain why a close exception does not overwrite the primary exception.
-- [ ] Can accurately state the exception type of each of `require`, `check`, `error`, `assert`, and `TODO`.
-- [ ] Can explain why `runCatching` should not be used directly in coroutines, and give an alternative.
+| Helper | Exception type | When to use it |
+| --- | --- | --- |
+| `require` | `IllegalArgumentException` | At the start of a function, to reject an invalid argument |
+| `check` | `IllegalStateException` | During an operation, when the current object state cannot proceed |
+| `error` | `IllegalStateException` | On a path that should be unreachable, with an explanatory message |
+| `assert` | `AssertionError` | For a development invariant that the JVM may disable at runtime |
 
-## Further Reading
+```kotlin
+fun withdraw(amount: Int, balance: Int): Int {
+    require(amount > 0) { "amount must be positive" }
+    check(balance >= amount) { "insufficient balance" }
+    return balance - amount
+}
+```
 
-- Back to [Knowledge Base overview](/docs/)
+`require` and `check` also have `requireNotNull` and `checkNotNull`, which throw the same two types when a value is `null`. `error(message)` always throws; it is the usual last branch of an exhaustive `when` that still needs a fallback. `assert` runs only when JVM assertions are enabled, typically with `-ea`. Use `assert` for internal checks during development. Use `require` or `check` for conditions that must hold in production.
+
+Place each check next to the boundary it protects, and include a message that names the invalid value or state.

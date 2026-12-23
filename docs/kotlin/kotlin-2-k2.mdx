@@ -5,213 +5,54 @@ sidebar_label: "Kotlin 2.x & K2"
 description: "Explains the compilation speed and smart-cast improvements brought by the K2 frontend rewrite, the Kotlin 2.0 build script migration points, KMP expect / actual shared logic, and type-safe Gradle Kotlin DSL usage."
 ---
 
-# Kotlin 2.x and K2
+Kotlin 2.0 made the **K2** compiler frontend the default. A frontend is the part of the compiler that parses source, resolves names, and checks types before bytecode is generated. The rewrite affects compile time, some type analysis, and the Gradle setup that projects must follow when they move to 2.0.
 
-> Home entry: **Kotlin 2.x and K2 — K2 Compiler, KMP Multiplatform Shared Logic, Gradle Kotlin DSL**
+## Compilation speed and smart casts in K2
 
-## 1. Key Takeaways
+K2 analyzes Kotlin with a new frontend architecture. In typical projects it reduces compilation time compared with the earlier frontend, especially on large modules. Diagnostics are produced from the same analysis pipeline, so error messages can differ in wording even when the accepted language stays the same.
 
-1. K2 is a **complete rewrite of the compiler frontend** (a new parser + new type inference), enabled by default since Kotlin 2.0; officially it roughly doubles compilation speed and brings stronger smart casts and more consistent error reporting.
-2. The focus of the Kotlin 2.0 migration is build scripts: `kotlinOptions { jvmTarget = "17" }` is replaced by `compilerOptions { jvmTarget.set(JvmTarget.JVM_17) }`; `kapt` still relies on the K1 frontend to generate stubs, and the long-term solution is migrating to KSP.
-3. KMP (Kotlin Multiplatform) uses `expect` / `actual` to declare platform differences; code in `commonMain` must only depend on the standard library and published multiplatform libraries; Gradle Kotlin DSL (`build.gradle.kts`) is the only way to fully use type-safe accessors and version catalogs.
-
-## 2. How It Works
-
-### 2.1 What K2 Changed
-
-The compilation pipeline can be roughly divided into the **frontend** (parsing, symbol resolution, type checking) and the **backend** (generating IR and target-platform bytecode). K1's frontend was based on an old, heavily patched architecture with inference inconsistencies and performance bottlenecks; K2 rewrote the frontend with a unified data flow and parser:
-
-| Aspect | K1 (1.x era) | K2 (2.0+) |
-| --- | --- | --- |
-| Frontend architecture | Incremental patches, scattered rules | Rewritten, unified constraint solving |
-| Compilation speed | Baseline | Officially about 2x faster |
-| Smart casts | Limited in lambdas and `when` | Covers more scenarios, such as captured `val`s and `when` subjects |
-| Error reporting | Sometimes cascading errors | More focused, with fewer meaningless follow-up errors |
-| Compiler plugins | Directly manipulate K1 internals | Must migrate to the new plugin API |
-| kapt | Natively supported | Still relies on the K1 frontend to generate stubs; migrating to KSP is recommended |
-
-One practical impact: many third-party plugins that depend on compiler internal APIs (old Lombok, some Gradle plugins) were incompatible in early 2.0 and must be verified one by one when upgrading.
-
-### 2.2 Key Changes by Version
-
-| Version | Key changes | Migration action |
-| --- | --- | --- |
-| 1.9 | Provides `-language-version 2.0` to preview K2 | Turn on K2 early in CI for test runs |
-| 2.0 | K2 enabled by default; `compilerOptions` replaces `kotlinOptions` | Rewrite compiler configuration in `build.gradle.kts` |
-| 2.0 | `kotlin-android-extensions` was removed long ago | Switch fully to ViewBinding / Compose |
-| 2.1 | Preview syntax such as `when` guard conditions | Must explicitly enable language feature previews |
-| 2.x | K2 covers all backends: JVM / Native / JS / Wasm | Multiplatform projects must upgrade target plugins in sync |
-
-### 2.3 Constraints of expect / actual
-
-| Rule | Explanation |
-| --- | --- |
-| `expect` can only declare, not implement | Declared in `commonMain`; each target's `xxxMain` provides the `actual` |
-| Every target must have an `actual` | Missing one fails compilation, unless using an optional expectation implementation declaration |
-| Signatures must match exactly | Parameter types, return types, nullability, and default values must all match |
-| `actual` can be more specific | For example, if `expect` declares `Any`, `actual` does not narrow it (narrowing would break the contract) |
-| Cannot `expect` a class and implement only some members | A class-level `expect class` needs a complete implementation on each platform |
-| `commonMain` can only use multiplatform APIs | Cannot use `java.*`, `android.*`, otherwise other targets fail to compile |
-
-In engineering practice it is more common to **expect an interface + implement it with actual on each platform** rather than expecting a concrete class: this way platform implementations can be organized freely and easily replaced with fakes for testing via DI.
-
-### 2.4 Three Benefits of Gradle Kotlin DSL
-
-| Benefit | Concrete manifestation |
-| --- | --- |
-| Type safety | Wrong property names and type mismatches are reported right in the IDE, without waiting for the build to fail |
-| Autocompletion | `tasks.register<Jar>("x")` completes all configuration options; `.kts` and `buildSrc` share types |
-| Version catalogs | `gradle/libs.versions.toml` + `alias(libs.plugins.kotlin.android)`, centralized version management |
-
-The trade-off is that scripts must be compiled during configuration (a bit slower than Groovy), with noticeable delay on the first configuration or after modifying scripts.
-
-## 3. Execution Flowchart
-
-```mermaid
-flowchart TD
-    A["Gradle parses build.gradle.kts"] --> B["Applies the kotlin plugin and reads the version catalog"]
-    B --> C["K2 frontend: parses sources and performs type inference"]
-    C --> D{"Is the source in commonMain?"}
-    D -- "Yes" --> E["Validates only multiplatform APIs, generates expect declarations"]
-    D -- "No" --> F["Uses platform APIs, matches the corresponding actual implementation"]
-    E --> G["Generates IR intermediate representation"]
-    F --> G
-    G --> H{"Target platform"}
-    H -- "JVM" --> I["Generates JVM bytecode"]
-    H -- "Android" --> I
-    H -- "Native" --> J["Generates LLVM artifacts"]
-    H -- "JS or Wasm" --> K["Generates JS or Wasm artifacts"]
-    I --> L["Packages and outputs build artifacts"]
-    J --> L
-    K --> L
-```
-
-## 4. Code: From Problematic to Correct
-
-### Anti-pattern 1: Still using kotlinOptions in Kotlin 2.x
+A **smart cast** is a compiler proof that a value has a narrower type after a check. K2 can prove more of those cases, including some combinations of Boolean conditions and local values that the earlier frontend rejected. The proof still requires a stable value. A public `var` property, a custom getter, or a value that a lambda may change still cannot be smart-cast. Copy such a value to a local `val` before the check when the compiler withholds the cast.
 
 ```kotlin
-// Anti-pattern: kotlinOptions is deprecated since 2.0, and the configuration does not reach compilerOptions
-android {
-    kotlinOptions {
-        jvmTarget = "17"
-        freeCompilerArgs += "-opt-in=kotlinx.coroutines.ExperimentalCoroutinesApi"
+fun lengthOf(value: Any): Int {
+    if (value is String) {
+        return value.length
     }
+    return 0
 }
 ```
 
-### Anti-pattern 2: Treating expect as a universal adapter layer with mismatched signatures
+K2 does not remove the need for clear types. Code that compiled only because of an older analysis quirk may need a small fix after the upgrade.
+
+## Kotlin 2.0 build script migration
+
+A Kotlin 2.0 migration starts by aligning the Kotlin Gradle plugin version in every module. Plugins that depend on compiler internals, including annotation processors and some Compose tooling from the 1.x line, must be updated to versions that support K2.
+
+For Jetpack Compose, Kotlin 2.0 uses the Compose compiler Gradle plugin `org.jetbrains.kotlin.plugin.compose`. The older `composeOptions.kotlinCompilerExtensionVersion` setting is the 1.x approach and should be removed when the new plugin is applied.
 
 ```kotlin
-// Anti-pattern: expect returns String?, actual is written as String; the signature mismatch fails compilation
-// commonMain
-expect fun platformName(): String?
-// androidMain
-actual fun platformName(): String = "Android"   // mismatch
-```
-
-### Pattern 1: Switch to compilerOptions
-
-```kotlin
-// Recommended in Kotlin 2.0; type-safe and supports the JvmTarget enum
-kotlin {
-    compilerOptions {
-        jvmTarget.set(JvmTarget.JVM_17)
-        freeCompilerArgs.add("-opt-in=kotlinx.coroutines.ExperimentalCoroutinesApi")
-        // Can be enabled gradually in 2.x when strict null safety is needed
-        // extraWarnings.set(true)
-    }
-}
-```
-
-### Pattern 2: expect an interface, implement actual per platform
-
-```kotlin
-// commonMain
-expect interface PlatformLogger {
-    fun log(tag: String, msg: String)
-}
-
-expect fun createLogger(): PlatformLogger
-```
-
-```kotlin
-// androidMain
-actual interface PlatformLogger { actual fun log(tag: String, msg: String) }
-
-actual fun createLogger(): PlatformLogger = object : PlatformLogger {
-    override fun log(tag: String, msg: String) = android.util.Log.d(tag, msg)
-}
-
-// iosMain (Kotlin/Native) has exactly the same structure as androidMain, only using println underneath
-```
-
-### Pattern 3: commonMain depends only on multiplatform libraries
-
-```kotlin
-// commonMain: the kotlinx family is multiplatform and safe to use
-import kotlinx.coroutines.delay
-import kotlinx.serialization.Serializable
-
-@Serializable
-data class User(val id: String, val name: String)
-
-suspend fun fetchUser(): User {
-    delay(10)                    // available on all platforms
-    return User("1", "Tom")
-}
-```
-
-### Pattern 4: Version catalog + type-safe accessors
-
-```toml
-# gradle/libs.versions.toml
-[versions]
-kotlin = "2.1.0"
-coroutines = "1.9.0"
-
-[libraries]
-kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
-
-[plugins]
-kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
-kotlin-multiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }
-```
-
-```kotlin
-// build.gradle.kts: plugins and dependencies are all accessed through libs accessors, versions centralized in one place
 plugins {
-    alias(libs.plugins.kotlin.android)
+    kotlin("android") version "2.0.21"
+    id("org.jetbrains.kotlin.plugin.compose") version "2.0.21"
+}
+```
+
+Review `languageVersion` and `apiVersion` if the project pinned them. Update one toolchain at a time, then compile every module. A mixed build in which some modules still use Kotlin 1.x plugins is a common source of obscure compiler errors.
+
+## KMP sharing and type-safe Gradle Kotlin DSL
+
+**Kotlin Multiplatform** (KMP) compiles shared Kotlin to several targets. Declarations that need a platform-specific implementation use `expect` in a common source set and `actual` in each platform source set. Shared logic stays in `commonMain`. Platform source sets supply `actual` implementations that call Android, iOS, or JVM APIs. Each target must provide a matching `actual` for every `expect`. Keep `expect` and `actual` for the thin platform boundary. Ordinary algorithms, models, and mapping code belong in common sources without those keywords.
+
+The Gradle **Kotlin DSL** uses `build.gradle.kts` files. Plugin application and many extensions have generated accessors, so the script is type-checked:
+
+```kotlin
+plugins {
+    kotlin("jvm")
 }
 
 dependencies {
-    implementation(libs.kotlinx.coroutines.core)
-}
-
-tasks.register<Copy>("copyDebug") {
-    from(layout.buildDirectory.dir("outputs"))
-    into(layout.buildDirectory.dir("dist"))
+    implementation(kotlin("stdlib"))
 }
 ```
 
-## 5. Common Pitfalls
-
-| Misconception | Fact |
-| --- | --- |
-| Upgrading to 2.0 only requires changing the version number | Compiler plugins, kapt-related plugins, and Gradle plugins may have compatibility issues and must be checked one by one |
-| `kotlinOptions` still works | Since 2.0 you should migrate to `compilerOptions`; the old syntax is deprecated and some configuration is no longer forwarded |
-| K2 is only faster | Type inference and smart-cast behavior also changed; some previously compiling code may now error and needs fixing per the new rules |
-| `commonMain` can use `java.*` | Only the JVM target can compile it; iOS / JS targets fail outright |
-| `expect` and `actual` signatures may differ slightly | Parameters, return values, and nullability must match exactly; `actual` cannot narrow types |
-| Groovy and Kotlin DSL are completely equivalent | Capabilities are close, but only `.kts` gets type-safe accessors and version catalog IDE completion |
-
-## 6. Self-Check Checklist
-
-- [ ] Can say which part of the compiler K2 rewrote and its impact on the plugin ecosystem.
-- [ ] Know the replacement for `kotlinOptions` in Kotlin 2.0 and can write a `compilerOptions` configuration.
-- [ ] Can write a set of `expect` / `actual` declarations and explain what signature matching means concretely.
-- [ ] Can explain what version catalogs (`libs.versions.toml`) solve and how they are accessed in `.kts`.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Prefer the `plugins` block and generated accessors over string lookups such as `project.extensions.getByName`. Version catalogs add further typed accessors for dependencies. After a Kotlin 2.0 or KMP change, build each target and run the project's checks so plugin, source-set, and diagnostic differences appear before release.

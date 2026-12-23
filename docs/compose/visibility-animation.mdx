@@ -5,195 +5,52 @@ sidebar_label: "Show/Hide Animations"
 description: "Explains how AnimatedVisibility combines enter/exit transitions, the boundaries of Crossfade, and how MutableTransitionState drives the initial enter animation."
 ---
 
-# Show/Hide Animations
+`AnimatedVisibility` shows or hides content with enter and exit transitions. The content stays in composition until the exit transition finishes, so the animation can complete. `Crossfade` animates between two pieces of content that share the same layout slot. `MutableTransitionState` lets `AnimatedVisibility` play an enter transition on first appearance, which a plain `Boolean` visible flag does not do.
 
-> Overview entry: **Show/Hide Animations — AnimatedVisibility, Crossfade, fadeIn / slideIn transitions**
+## Combining enter and exit transitions
 
-## 1. Core Conclusions
-
-1. `AnimatedVisibility(visible = ...)` is an animation container with "present / absent" semantics; when `false` it **does not participate in layout** (it's not `alpha = 0`). Entering and exiting are controlled by the `enter` / `exit` parameters of type `EnterTransition` / `ExitTransition`, and the two can be combined with `+`.
-2. `Crossfade` animates "two pieces of content that are mutually exclusive and both always present", used for state switches like `Loading / Success / Error`; it has no notion of "absent" — at any moment it composes and shows only one of them — so it's **not suitable for show/hide**.
-3. When a screen first enters and `visible` starts as `true`, `AnimatedVisibility` won't play an animation; to play an enter animation you must pass `MutableTransitionState(true)` as the `visibleState` parameter, otherwise the screen just "appears directly".
-
-## 2. How It Works
-
-### How the three differ in positioning
-
-| Dimension | `AnimatedVisibility` | `Crossfade` | `AnimatedContent` |
-| --- | --- | --- | --- |
-| Semantics | Present / absent | A and B are mutually exclusive but both exist | Overall switch from state A → state B |
-| Needs target content | No (nothing is composed when hidden) | Yes, `target` is a non-null value | Yes, `targetState` drives `content` |
-| Default transition | `fadeIn() + expandIn()` / `shrinkOut() + fadeOut()` | `fadeIn` / `fadeOut` both `tween(300)` | `fadeIn` and `fadeOut` cross-fade |
-| Size behavior | Gives up space when hidden, affecting sibling layout | Takes the larger of the two content sizes, stretching the parent container | Controlled by `SizeTransform` |
-| Typical scenarios | Expand more, error banner, floating action button | Loading / success / failure tri-state | In-page step switching, number rolling |
-
-`AnimatedVisibility` has `RowScope` and `ColumnScope` extension variants; these two provide extra `expandHorizontally()` / `expandVertically()` (expanding along the main axis), so inside `Row`/`Column` you should use the extension version rather than the generic one, otherwise you have to compute the expansion direction yourself.
-
-### Transition API quick reference
-
-| Constructor | Key parameters | Effect |
-| --- | --- | --- |
-| `fadeIn` | `animationSpec = tween(300)`, `initialAlpha = 0f` | Fade in by alpha |
-| `fadeOut` | `animationSpec`, `targetAlpha = 0f` | Fade out by alpha |
-| `slideInVertically` | `initialOffsetY: (fullHeight: Int) -> Int` | Slide in vertically; usually `{ it }` to enter from below |
-| `slideInHorizontally` | `initialOffsetX: (fullWidth: Int) -> Int` | Slide in horizontally; usually `{ it }` or `{ -it }` |
-| `expandVertically` | `expandFrom = Alignment.Top`, `clip = true` | Expand height from 0 |
-| `expandIn` / `shrinkOut` | `expandFrom`, `shrinkTowards`, `clip` | Expand / shrink in both directions |
-| `scaleIn` / `scaleOut` | `initialScale`, `transformOrigin` | Appear with scaling |
-
-Combining rules: `fadeIn() + slideInVertically { it / 2 }` is a common pairing; `+` merely merges multiple transitions into one applied to the same node — it is **not sequential** (for sequencing, use `delayMillis` in the `AnimationSpec`).
-
-### Playing a first-frame animation with MutableTransitionState
-
-| Setup | Initial `visible` | Plays animation on first frame? | Notes |
-| --- | --- | --- | --- |
-| `visible = true` | `true` | No | Lands directly on the final state at composition, equivalent to no enter animation |
-| `visibleState = remember { MutableTransitionState(false) }` then `targetState = true` | `false` | Yes | Switches immediately after the first frame, playing the enter transition |
-| Reading `visibleState.isIdle && visibleState.currentState` | — | — | Detects "animation finished and now visible", useful for triggering other one-off animations |
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["visible parameter or visibleState changes"] --> B{"Is the target state true?"}
-    B -- "Yes" --> C{"Was it previously in composition?"}
-    C -- "Yes" --> D["Append an enter transition to the Transition"]
-    C -- "No" --> E["First entry: play the enter transition from the initial state"]
-    B -- "No" --> F["Append an exit transition to the Transition"]
-    D --> G["Transition advances frame by frame, related State updates"]
-    E --> G
-    F --> G
-    G --> H{"Is it currently in the exit transition?"}
-    H -- "Yes" --> I["Keep the node and give up minimal space until the transition ends"]
-    H -- "No" --> J["Participate in measurement and layout normally"]
-    I --> K{"Exit transition finished?"}
-    J --> K
-    K --> L{"Is the final state false?"}
-    L -- "Yes" --> M["Remove child content from the composition tree; no longer takes up layout"]
-    L -- "No" --> N["Stay stably visible, animation stops"]
-```
-
-## 4. Code: From Problematic to Correct
-
-The counter-example fakes hiding with `alpha = 0`, which has neither semantics nor frees up space, and also uses `Crossfade` as a show/hide toggle.
+`AnimatedVisibility` takes `visible: Boolean`, or `visibleState: MutableTransitionState<Boolean>`. `enter` is an `EnterTransition`. `exit` is an `ExitTransition`. Combine transitions with `+`:
 
 ```kotlin
-// Counter-example: faking hide with alpha; content still participates in layout and still takes up space for screen readers
-@Composable
-fun BadExpandable(expanded: Boolean) {
-    Column {
-        Text("Title")
-        Column(
-            modifier = Modifier.alpha(if (expanded) 1f else 0f)   // The height is still occupied
-        ) {
-            Text("Details")
-            Text("More information")
-        }
-        // When Crossfade's target is a Boolean it composes both pieces of content,
-        // and its size takes the larger of the two, stretching the layout
-        Crossfade(targetState = expanded, label = "expand") { show ->
-            if (show) Text("Details") else Text("More information")
-        }
-    }
+AnimatedVisibility(
+    visible = expanded,
+    enter = fadeIn() + expandVertically(),
+    exit = fadeOut() + shrinkVertically()
+) {
+    Text("Details")
 }
 ```
 
-Correct example 1 uses `AnimatedVisibility` for true show/hide, and uses the scoped variant inside `Column` to get vertical expansion.
+Common enter transitions are `fadeIn`, `slideInVertically`, `slideInHorizontally`, `expandVertically`, `expandHorizontally`, and `scaleIn`. Exit counterparts are `fadeOut`, `slideOutVertically`, `shrinkVertically`, and `scaleOut`. Each accepts an `animationSpec`. The default enter is `fadeIn` plus `expandIn`; the default exit is `fadeOut` plus `shrinkOut`.
+
+Children can use `Modifier.animateEnterExit` to run a different transition from the parent. `AnimatedVisibility` in a `Column` or `Row` scope also animates the space the child occupies, so siblings move smoothly.
+
+## Boundaries of Crossfade
+
+`Crossfade` takes `targetState` and a content lambda. When `targetState` changes, the old content fades out while the new content fades in. Use it when two alternatives occupy the same place and a fade is enough: loading versus loaded, or two icon states.
+
+`Crossfade` does not slide, expand, or keep both layouts in a shared size animation beyond the fade. It also does not model a visibility flag; both states are content. If the content must collapse its height, use `AnimatedVisibility`. If several properties must move together, use `updateTransition` or `AnimatedContent`.
 
 ```kotlin
-// Correct example 1: real show/hide; after exit completes it takes up no layout space
-@Composable
-fun ExpandableSection(title: String, body: String) {
-    var expanded by rememberSaveable { mutableStateOf(false) }
-
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { expanded = !expanded }
-                .padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-            Icon(
-                imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                contentDescription = if (expanded) "Collapse" else "Expand"
-            )
-        }
-
-        // The ColumnScope variant provides the default direction for expandVertically
-        AnimatedVisibility(
-            visible = expanded,
-            enter = expandVertically(
-                expandFrom = Alignment.Top,
-                animationSpec = spring(stiffness = Spring.StiffnessMediumLow)
-            ) + fadeIn(animationSpec = tween(150)),
-            exit = shrinkVertically(animationSpec = tween(200)) + fadeOut(animationSpec = tween(120)),
-            label = "sectionBody"
-        ) {
-            Text(body, modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp))
-        }
+Crossfade(targetState = uiState, label = "load") { state ->
+    when (state) {
+        LoadState.Loading -> CircularProgressIndicator()
+        LoadState.Ready -> NoteList()
     }
 }
 ```
 
-Correct example 2 plays an enter animation with `MutableTransitionState`, and uses `Crossfade` for genuinely mutually exclusive state switches.
+## MutableTransitionState and the initial enter
+
+`AnimatedVisibility(visible = true)` on first composition shows the content immediately. The enter transition runs only when `visible` later changes from `false` to `true`. To play the enter transition on first appearance, remember a `MutableTransitionState` whose initial current state is `false`, then set `targetState` to `true`:
 
 ```kotlin
-// Correct example 2: play an enter animation on first composition
-@Composable
-fun BannerWithIntro(text: String) {
-    // Initial value false, switched to true immediately at composition, triggering the enter transition
-    val visibleState = remember { MutableTransitionState(false) }
-    visibleState.targetState = true
-
-    AnimatedVisibility(
-        visibleState = visibleState,
-        enter = slideInVertically(initialOffsetY = { -it }) + fadeIn(),
-        exit = slideOutVertically(targetOffsetY = { -it }) + fadeOut(),
-        label = "bannerIntro"
-    ) {
-        Surface(color = MaterialTheme.colorScheme.secondaryContainer) {
-            Text(text, modifier = Modifier.padding(16.dp))
-        }
-    }
+val visibleState = remember {
+    MutableTransitionState(false).apply { targetState = true }
 }
-
-// Use Crossfade for mutually exclusive state switches: all three contents are composed, only cross-faded
-@Composable
-fun LoadingSwitch(state: UiState, onRetry: () -> Unit) {
-    Crossfade(
-        targetState = state,
-        animationSpec = tween(durationMillis = 220),
-        label = "uiState"
-    ) { current ->
-        when (current) {
-            UiState.Loading -> CircularProgressIndicator()
-            is UiState.Success -> Text(current.value)
-            UiState.Error -> Button(onClick = onRetry) { Text("Retry") }
-        }
-    }
+AnimatedVisibility(visibleState = visibleState, enter = fadeIn() + slideInVertically()) {
+    Banner()
 }
 ```
 
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| `alpha = 0` is equivalent to `AnimatedVisibility(false)` | The former still occupies layout space and is still traversed by screen readers; the latter is removed from composition entirely after exit |
-| An initial `visible = true` will also play an enter animation | On first composition it lands directly on the final state; to play an enter animation you must use `MutableTransitionState(false)` |
-| `enter = fadeIn() + slideIn()` means "fade in then slide" | `+` composes in parallel; for sequential behavior use `delayMillis` in the `animationSpec` |
-| `Crossfade` is a good choice for show/hide animations | It requires a never-null target and content that's always composed; for show/hide use `AnimatedVisibility` |
-| Putting a `LazyColumn` inside `AnimatedVisibility` is fine | During expansion, at the moment height is 0 the lazy container receives invalid constraints; fix a height or use a `Column` |
-| Using `LaunchedEffect` for cleanup on hide feels natural | Clean up in the `Transition`'s `finishedListener` or after exit completes; `LaunchedEffect` has nothing to do with animation timing |
-
-## 6. Self-Check Checklist
-
-- [ ] Can state whether child content of `AnimatedVisibility` stays in the composition tree and still occupies layout when hidden.
-- [ ] Can choose among `AnimatedVisibility`, `Crossfade`, and `AnimatedContent` based on the scenario.
-- [ ] Can implement a first-frame enter animation with `MutableTransitionState(false)`, and determine whether the animation has finished.
-- [ ] Can write `enter = expandVertically() + fadeIn()` and annotate animations with `label` for easier debugging.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+`currentState` is the settled state. `targetState` is the requested state. `isIdle` is true when they match and no animation is running. Drive subsequent show and hide by assigning `targetState`. Use the same `MutableTransitionState` when you must wait for the exit animation before removing a parent from composition.

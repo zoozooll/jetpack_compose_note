@@ -5,199 +5,57 @@ sidebar_label: "infix & tailrec"
 description: "This guide explains the four hard constraints of infix functions and the operator precedence pitfalls, along with the optimization conditions, limitations, and misuse risks of tailrec."
 ---
 
-# infix and tailrec
+The `infix` modifier lets a two-operand call read as a phrase, as in `"id" to 42`. The `tailrec` modifier asks the compiler to rewrite a recursive function as a loop so deep recursion does not exhaust the stack. Both modifiers have strict rules. Breaking those rules is a compile error or a missed optimization.
 
-> Home entry: **infix and tailrec — infix calls improve readability; tail recursion optimization avoids stack overflow**
+## Four hard constraints of `infix`
 
-## 1. Core Conclusions
+An infix function must satisfy all four of these constraints:
 
-1. `infix` lets a single-parameter function be written as `a f b`, but it requires **a member function or extension function, exactly one parameter, no default value, and no vararg** — missing any of the four is a compile error.
-2. `tailrec` requires the recursive call to be in **tail position** (the last action of the function); the compiler rewrites it into a `while (true)` loop, reducing stack depth from O(n) to O(1).
-3. `tailrec` only optimizes **direct recursion**: mutual recursion, recursion inside `try/catch`, `open` / `override` members, and functions with default parameters are not optimized, and the compiler only emits a warning instead of an error — this is the easiest place to "think it is optimized when it is not".
-
-## 2. How It Works
-
-### 1. The Four Hard Constraints of infix
-
-| Constraint | Explanation | Error when violated |
-| --- | --- | --- |
-| Must be a member or extension function | Top-level functions cannot be declared `infix` | `'infix' modifier is not allowed on top-level functions` |
-| Exactly one parameter | The parameter count must be 1 | `'infix' modifier is inapplicable on this function: must have a single parameter` |
-| Parameter cannot have a default value | A default value breaks the "single parameter" semantics | Same as above; the modifier is inapplicable |
-| Parameter cannot be `vararg` | Varargs are essentially an array | Same as above; the modifier is inapplicable |
-
-Classic standard library examples: `to` (builds a `Pair`), `and`, `or`, `shl`, `shr`, `until`, `step`, `downTo`, `in` (language-level). Their common trait: **their semantics express a "relationship" rather than an "action"**, so infix notation reads closest to natural language.
-
-### 2. Operator Precedence Pitfalls
-
-The precedence of infix calls sits between arithmetic operators and boolean operators, specifically:
-
-```
-High → unary / multiplicative / additive / range rangeTo / infix functions / type casts as / comparisons in is / && / || → Low
-```
-
-Therefore:
-
-| Expression | Actual parse | Parentheses needed? |
-| --- | --- | --- |
-| `1 shl 2 + 3` | `1 shl (2 + 3)` = 32 | No, matches intuition |
-| `1..10 step 2` | `(1..10) step 2` | No, `rangeTo` has higher precedence than infix |
-| `a to b + c` | `a to (b + c)` | No |
-| `foo(x) and bar(y) == 1` | `foo(x) and (bar(y) == 1)` | Recommended when mixing comparisons |
-| `a to b to c` | `(a to b) to c` | Left-associative; it compiles, but the semantics are often misunderstood |
-
-### 3. Optimization Conditions for tailrec
-
-What the compiler does is "**rewrite the recursion as jumping back to the start of the function and reassigning the parameters**". For this to be possible, the recursive call must be the last step — no further computation, `try/catch` wrapper, or `finally` handling after the call returns.
-
-| Scenario | Optimized? | Reason |
-| --- | --- | --- |
-| `fun f(n: Int): Int = if (n == 0) 0 else f(n - 1) + 1` | No | There is still `+ 1` after the return value, so it is not in tail position |
-| `fun f(n: Int, acc: Int = 0): Int = if (n == 0) acc else f(n - 1, acc + n)` | No | Has default parameters, so the recursive call is routed to a synthetic method |
-| `fun f(n: Int, acc: Int): Int { return if (n == 0) acc else f(n - 1, acc + n) }` | Yes | Pure tail position, no default parameters |
-| `try { return f(n - 1) } catch (e: Exception) { ... }` | No | The recursion is wrapped in `try` |
-| `open fun f(n: Int)` marked `tailrec` | No | Virtual functions may be overridden; the compiler cannot inline it as a loop |
-| `a()` and `b()` mutually recursive | No | Only direct self-recursion is handled |
-
-**The right way to write tail recursion is to put intermediate results into an accumulator parameter**; this is also called "tail recursion with an accumulator". Factorials, Fibonacci, linked-list sums, and directory traversal are all typical beneficiaries.
-
-## 3. Execution Flow Diagram
-
-```mermaid
-flowchart TD
-    A["Call the tailrec function f with n"] --> B{"Is the recursive call in tail position?"}
-    B -- "No" --> C["Compiler emits a warning and does not optimize"]
-    C --> D["Treated as ordinary recursion; each call pushes a stack frame"]
-    D --> E["Throws StackOverflowError when n is large"]
-    B -- "Yes" --> F["Compiled into a while true loop"]
-    F --> G["Assign new arguments to local variables"]
-    G --> H{"Termination condition satisfied?"}
-    H -- "No" --> I["Jump back to the start of the loop; stack depth does not grow"]
-    I --> H
-    H -- "Yes" --> J["Return the accumulator result; stack depth stays 1"]
-```
-
-## 4. Code: From Problematic to Correct
-
-### Bad Example 1: Misusing infix on a Top-Level Function
+1. It must be a member function or an extension function, so there is a receiver on the left of the name.
+2. It must take exactly one parameter, which becomes the operand on the right.
+3. That parameter must not be `vararg`.
+4. That parameter must not have a default value.
 
 ```kotlin
-// Bad: top-level functions cannot be infix; compilation fails outright
-infix fun String.append(suffix: String): String = this + suffix
+infix fun Int.shiftLeft(bits: Int): Int = this shl bits
+
+val pair = "id" to 42
+val shifted = 1 shiftLeft 3
 ```
 
-### Bad Example 2: Triple-Nested Calls That Force Readers to Count Parentheses
+`to` is a standard infix extension that builds a `Pair`. If any constraint fails, the compiler rejects the `infix` modifier. Callers may still use the ordinary dotted form `receiver.function(argument)` when the function is not infix.
+
+## Operator precedence pitfalls
+
+Infix calls have their own precedence. They bind less tightly than arithmetic operators, type casts, and the range operator `..`. They bind more tightly than the Boolean operators `&&` and `||`, and more tightly than `is` checks.
 
 ```kotlin
-// Bad: pure nested calls; the logic order has to be read from the inside out
-val result = format(trim(toUpper(prefix(rawInput))))
+val mixed = 1 shl 2 + 3          // 1 shl (2 + 3), because + binds tighter
+val combined = a && b xor c      // a && (b xor c), because xor binds tighter
 ```
 
-### Bad Example 3: Non-Tail Recursive Factorial That Crashes for Large n
+Add parentheses whenever an infix call sits next to arithmetic, comparison, or Boolean operators. Use infix syntax for familiar word-like operations. Prefer a normal call when the phrase does not make the grouping obvious.
+
+## Conditions for `tailrec` optimization
+
+A **tail call** is a recursive call that is the last operation of the function. `tailrec` asks the compiler to replace those calls with a loop:
 
 ```kotlin
-// Bad: f(n - 1) still has to be multiplied by n after returning, so this is not tail recursion
-fun factorial(n: Int): Long =
-    if (n <= 1) 1L else n * factorial(n - 1)
-
-// Throws java.lang.StackOverflowError when n = 100000
+tailrec fun countDown(n: Int): Int =
+    if (n <= 0) 0 else countDown(n - 1)
 ```
 
-### Good Example 1: Use infix to Express "Relationship" Semantics
+The compiler can apply the rewrite when every recursive path ends in a call to the same function, with no work remaining after the call. The function must not be `open`, because an override could break the tail-call shape. If the modifier is present and a tail call cannot be found, the compiler reports a warning and leaves ordinary recursion in place.
 
-```kotlin
-data class User(val id: Long, val name: String)
+## Limits and misuse of `tailrec`
 
-// Extension function + single parameter, suitable for infix notation
-infix fun User.hasSameNameAs(other: User): Boolean = name == other.name
+Several shapes cannot be optimized:
 
-// Member functions work too
-class Router {
-    infix fun route(path: String): String = "https://api.example.com$path"
-}
+- Mutual recursion, where `a` calls `b` and `b` calls `a`.
+- A recursive call followed by more work, such as `n * factorial(n - 1)`.
+- A recursive call inside `try`, `catch`, or `finally`.
+- Recursion through a function value or an open member that might be overridden.
 
-val same = userA hasSameNameAs userB      // reads close to natural language
-val url = Router() route "/users"
-```
+Misuse has two common forms. Marking `tailrec` on a function that is not tail recursive leaves stack growth in place; the warning is easy to ignore. Using recursion for a simple counted loop adds risk without a readability gain. Every recursive path must also terminate. A tail-recursive function that never reaches its base case becomes an infinite loop after optimization, which is still a defect.
 
-Judgment rule: **use it only when the symbolic form is shorter than the call form and closer to the business terminology**. `userA.hasSameNameAs(userB)` is already clear enough; in that case infix only saves two characters, which is a style preference rather than a necessity.
-
-### Good Example 2: Tail Recursion + Accumulator
-
-```kotlin
-// The accumulator acc carries the intermediate result, making the recursive call the last action
-tailrec fun factorial(n: Int, acc: Long = 1L): Long {
-    // Note: default parameters prevent optimization; see the explanation below
-    return if (n <= 1) acc else factorial(n - 1, acc * n)
-}
-```
-
-The code above **has default parameters and will not actually be optimized** (the compiler emits the warning `A function is marked as tail-recursive but has default parameters`). Removing the default value is the correct approach:
-
-```kotlin
-// No default parameters, pure tail position; the compiler rewrites it into a loop
-tailrec fun factorial(n: Int, acc: Long): Long =
-    if (n <= 1) acc else factorial(n - 1, acc * n)
-
-// Expose an entry point without the accumulator parameter to keep the caller API clean
-fun factorial(n: Int): Long = factorial(n, 1L)
-```
-
-### Good Example 3: Tail Recursion over Collections
-
-```kotlin
-// Linked-list sum: ordinary recursion overflows the stack at 100,000 nodes; tail recursion does not
-tailrec fun sum(node: ListNode?, acc: Long = 0L): Long =
-    if (node == null) acc else sum(node.next, acc + node.value)
-```
-
-Similarly, keeping the default value here for API convenience sacrifices the optimization. In production code, do this:
-
-```kotlin
-tailrec fun sumNode(node: ListNode?, acc: Long): Long =
-    if (node == null) acc else sumNode(node.next, acc + node.value)
-
-fun sum(node: ListNode?): Long = sumNode(node, 0L)  // put the default value on the ordinary function
-```
-
-### Good Example 4: Recursion Must Stay Outside try
-
-```kotlin
-// Wrong: the recursion is wrapped in try and cannot be optimized
-tailrec fun walkBad(n: Int): Int {
-    return try {
-        if (n == 0) 0 else walkBad(n - 1)   // compiler warning; not optimized
-    } catch (e: Exception) {
-        -1
-    }
-}
-
-// Right: move try to the smallest scope inside the recursion
-tailrec fun walk(n: Int): Int {
-    if (n == 0) return 0
-    val safe = try { n - 1 } catch (e: Exception) { return -1 }
-    return walk(safe)                        // tail position, optimizable
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Top-level functions can also be marked `infix` | Only member and extension functions can; marking a top-level function `infix` fails compilation |
-| `infix` functions can have default parameters | They must have exactly one parameter, no default value, and cannot be `vararg` |
-| Adding `tailrec` guarantees optimization | With just the modifier and no structural change, the compiler only warns and the stack still overflows; verify the call is in tail position |
-| Tail recursion with default parameters is fine | Default values introduce a synthetic bridge method, so the recursive call cannot be rewritten into a loop |
-| `tailrec` optimizes mutual recursion | It only handles direct self-recursion; `a()` calling `b()` calling `a()` does not work |
-| Infix calls need no thought about precedence | When mixed with comparison or boolean operators, grouping can be counterintuitive; add parentheses |
-
-## 6. Self-Check Checklist
-
-- [ ] Can recite the four constraints of `infix` and explain why top-level functions are not allowed.
-- [ ] Can determine the parse order of `1 shl 2 + 3` and `a to b + c`.
-- [ ] Can write a genuine tail-recursive factorial and point out which forms disable optimization.
-- [ ] Know that `tailrec` does not take effect in `try/catch`, virtual functions, or mutual recursion.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Prefer a loop when the algorithm is a straightforward iteration. Use `tailrec` when the recursive form is clearer and every path is a true tail call.

@@ -5,120 +5,39 @@ sidebar_label: "Lazy List Performance"
 description: "Explains the root causes of Lazy list jank from three angles — item identity, object allocation, and state reads — plus actionable optimizations."
 ---
 
-# Lazy Performance Essentials
+Lazy list jank usually comes from repeated work during scroll, not from composition itself. The three main causes are unstable item identity, object allocation inside items, and high-frequency state reads. Each cause has a direct fix.
 
-> Overview entry: **Lazy Performance Essentials — stable keys avoid rebuilds, avoid creating objects inside items, contentType reuse**
+## Item identity
 
-## 1. Key Takeaways
+Without a `key`, a lazy list identifies items by index. Inserting or deleting near the start remaps every later item, so the list rebuilds a long stretch of content and `remember` state moves to the wrong rows. Pass a stable unique key, such as `key = { it.id }`.
 
-1. List jank almost never comes from "composition itself"; it comes from **repeating expensive work every frame**: repeatedly creating `SimpleDateFormat`, `NumberFormat`, regexes, or `Brush` gradients inside items allocates thousands of short-lived objects in a single scroll.
-2. Stable `key` + `contentType` are prerequisites for the recycling pool to work correctly. Without `key`, the framework matches by index, so inserting data recomposes an entire stretch of items; `contentType` determines whether same-type items can reuse the same batch of slots and nodes.
-3. During scrolling, **where high-frequency changing state is read** determines the number of recompositions. `LazyListState.firstVisibleItemIndex` changes once per item scrolled; reading it nakedly outside items recomposes the whole screen. Use `derivedStateOf` to collapse it into a low-frequency boolean like "should the back-to-top button show".
+`contentType` tells the recycle pool which items share a composition structure. Mixed lists should give headers, rows, and footers distinct types. Same-type items can then reuse disposed nodes instead of creating a new tree on every scroll.
 
-## 2. How It Works
+Item parameters also affect skipping. Primitive values and `@Immutable` data classes can skip when inputs are unchanged. A `List` field is treated as unstable, so a parent recomposition can recompose the item. Lambdas created in composition should stay stable; pass a method reference or a remembered callback when the item would otherwise see a new lambda every time.
 
-### How to identify the three kinds of problems
+## Object allocation
 
-| Symptom | Common root cause | How to investigate |
-| --- | --- | --- |
-| Dropped frames while scrolling, but per-frame composition time is normal | Large object allocation inside items, images decoded at full size | Layout Inspector + Allocations panel |
-| Whole stretches of the list flicker after data updates | Missing `key`, identity inferred from index | Observe the recomposition scope on insert/delete |
-| Jank with many items while scrolling | Reading `layoutInfo` every frame triggers recomposition | Compose compiler reports + recomposition counts |
+The `items` lambda runs whenever that item composes. Creating `SimpleDateFormat`, `DateTimeFormatter`, `Regex`, or `Brush` inside the item allocates those objects for every visible row. During a fling, that allocation repeats as new rows enter the viewport.
 
-### Where object allocation cost comes from
-
-The lambda in `items(list) { item -> ... }` executes **each time that item composes**. Written like this:
+Create formatters and other reusable objects once with `remember` above the list, or keep them as top-level constants. Format the display string before it reaches a small row composable. Decode images at the displayed size rather than at the original pixel size.
 
 ```kotlin
-Text(text = SimpleDateFormat("yyyy-MM-dd").format(item.time))
-```
-
-Every frame, every visible item constructs a `SimpleDateFormat` (which internally creates a `Calendar` and a `StringBuilder`) — this is the most typical "invisible allocation". Similar problems include `Color.parseColor`, `Regex(...)`, `Brush.linearGradient(...)`, and unnecessary objects inside `Modifier.clickable { }`.
-
-### The chain reaction of parameter stability
-
-| Parameter form | Stability | Effect on the item |
-| --- | --- | --- |
-| `Int`, `String`, `Boolean` | Stable | Skips recomposition when inputs are unchanged |
-| A data class annotated `@Immutable` | Stable (guaranteed by the annotation) | Can skip |
-| A data class containing a `List<T>` field | Unstable (interface types can't be guaranteed) | Parent recomposition recomposes the item every time |
-| A lambda created in composition capturing unstable variables | Unstable | A new instance every time, can't skip |
-
-When passing `onItemClick: (Long) -> Unit` into an item, if the call site creates a new lambda each time and captures unstable variables, the item can never skip. Wrap the lambda in `remember`, or move the callback to a more stable level.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Scrolling produces a new visible range"] --> B["Read the key for each index in the range"]
-    B --> C{"Does the key exist in the current slot table"}
-    C -- "Exists" --> D["Reuse slot and remember state"]
-    C -- "Missing" --> E{"Is there a node with the same contentType in the pool"}
-    E -- "Yes" --> F["Reuse node structure, rebind parameters"]
-    E -- "No" --> G["Create a brand-new composition node, slowest path"]
-    D --> H{"Are parameters stable and unchanged"}
-    F --> H
-    G --> H
-    H -- "Yes" --> I["Skip recomposition inside the item"]
-    H -- "No" --> J["Re-execute item content"]
-    I --> K["Measure and place"]
-    J --> K
-    K --> L{"Is firstVisibleItemIndex read nakedly outside"}
-    L -- "Yes" --> M["Whole stretch of list recomposes, cost doubles"]
-    L -- "No" --> N["Frame ends"]
-```
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-First the counterexample: creating a formatter inside the item, passing a fresh lambda each time, and no key.
-
-```kotlin
-// Counterexample: new SimpleDateFormat per visible item per frame, and no key
-@Composable
-fun BadMessageList(messages: List<Message>, onClick: (Long) -> Unit) {
-    LazyColumn {
-        items(messages.size) { index ->
-            val message = messages[index]
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onClick(message.id) }   // New lambda on every composition
-            ) {
-                Text(text = SimpleDateFormat("HH:mm").format(message.time)) // Expensive allocation
-                Text(text = message.body)
-            }
-        }
-    }
-}
-```
-
-Correct example 1: create the formatter once, define keys and contentType explicitly, and annotate the data class as immutable.
-
-```kotlin
-// Correct example 1: reusable formatter, stable key, item can actually be skipped
 @Immutable
-data class Message(
-    val id: Long,
-    val body: String,
-    val time: Instant,
-    val type: String
-)
+data class Message(val id: Long, val body: String, val time: Instant, val type: String)
 
 @Composable
-fun GoodMessageList(messages: List<Message>, onClick: (Long) -> Unit) {
-    // The formatter is independent of items, create it once
+fun MessageList(messages: List<Message>, onClick: (Long) -> Unit) {
     val formatter = remember { DateTimeFormatter.ofPattern("HH:mm") }
-
     LazyColumn {
         items(
             items = messages,
             key = { it.id },
-            contentType = { it.type }
+            contentType = { it.type },
         ) { message ->
             MessageRow(
                 body = message.body,
                 time = formatter.format(message.time),
-                onClick = { onClick(message.id) }
+                onClick = { onClick(message.id) },
             )
         }
     }
@@ -130,66 +49,42 @@ private fun MessageRow(body: String, time: String, onClick: () -> Unit) {
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
     ) {
-        Text(text = time, style = MaterialTheme.typography.labelSmall)
+        Text(text = time)
         Spacer(modifier = Modifier.width(8.dp))
         Text(text = body, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }
 ```
 
-Correct example 2: don't read scroll state nakedly; use `derivedStateOf` to collapse high-frequency values into a low-frequency boolean result.
+## State reads
+
+`LazyListState.firstVisibleItemIndex` changes as each item crosses the viewport edge. Reading it directly in the list's parent recomposes that parent on every such change. `layoutInfo` is even broader, because it updates as items move.
+
+Wrap high-frequency scroll values in `derivedStateOf` and expose only the result the UI needs, such as whether a back-to-top button should appear. Keep `remember` state that must survive scrolling outside the item, because an item's `remember` is discarded when the item leaves the composition buffer.
 
 ```kotlin
-// Correct example 2: recompose only when crossing the threshold, not for every item scrolled
 @Composable
-fun ScrollToTopList(messages: List<Message>, onClick: (Long) -> Unit) {
+fun ScrollToTopList(messages: List<Message>) {
     val listState = rememberLazyListState()
-    val formatter = remember { DateTimeFormatter.ofPattern("HH:mm") }
     val showFab by remember {
         derivedStateOf { listState.firstVisibleItemIndex > 8 }
     }
-
-    Box(modifier = Modifier.fillMaxSize()) {
+    Box(Modifier.fillMaxSize()) {
         LazyColumn(state = listState) {
             items(messages, key = { it.id }, contentType = { it.type }) { message ->
-                MessageRow(
-                    body = message.body,
-                    time = formatter.format(message.time),
-                    onClick = { onClick(message.id) }
-                )
+                Text(message.body, modifier = Modifier.padding(16.dp))
             }
         }
-
         if (showFab) {
             FloatingActionButton(
-                onClick = { /* Trigger animated scroll */ },
-                modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp)
-            ) { Icon(Icons.Default.KeyboardArrowUp, contentDescription = null) }
+                onClick = { },
+                modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
+            ) { Text("Top") }
         }
     }
 }
 ```
 
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Writing `SimpleDateFormat(...)` inside an item doesn't matter | It allocates once per visible item per composition, a major allocation source while scrolling; `remember` it or use a static constant |
-| Just using `LazyColumn` guarantees smoothness | Missing `key` / `contentType` misconfigures the recycling pool; inserting data rebuilds whole stretches |
-| `remember` inside an item persists across scrolling | It's destroyed once scrolled out of the buffer; long-lived state must be hoisted out |
-| Reading `firstVisibleItemIndex` is just reading an Int | It changes on every scroll; reading it nakedly causes wide recomposition, pair it with `derivedStateOf` |
-| `contentType` is just a marker for multi-type lists | It directly determines pooling groups; wrong type declarations cause nodes to be rebuilt repeatedly |
-| Extracting a `Modifier` into a constant is pointless | Extraction reduces allocation, but what really affects skipping is parameter stability and lambda identity |
-
-## 6. Self-Check Checklist
-
-- [ ] Can point out typical code that repeatedly creates objects inside items, and give a `remember` or constant-based fix.
-- [ ] Can explain whether stable `key` and `contentType` solve "state misalignment" or "node reuse".
-- [ ] Can explain why reading scroll state nakedly outside the list causes wide recomposition, and write the `derivedStateOf` version.
-- [ ] Can judge whether a `data class` parameter is stable, and explain why a `List` field is unstable.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Stable keys and content types keep identity and recycling correct. Hoist allocations out of items. Read scroll state through `derivedStateOf` so the list recomposes only when the visible decision changes.

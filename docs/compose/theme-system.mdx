@@ -5,206 +5,44 @@ sidebar_label: "Theme System"
 description: "Explains how the three token sets colorScheme, typography and shapes are organized, plus integration and fallback strategies for dynamic color."
 ---
 
-# Theme System
+`MaterialTheme` is the root that publishes three token sets into composition: `colorScheme`, `typography`, and `shapes`. Material 3 components read those tokens through `MaterialTheme.colorScheme`, `MaterialTheme.typography`, and `MaterialTheme.shapes`. A screen that hard-codes `Color` and `TextStyle` values steps outside that contract and stops following theme changes.
 
-> Homepage entry: **Theme System — MaterialTheme's colorScheme / typography / shapes, dynamic color**
+## The three token sets
 
-## 1. Key Takeaways
+`colorScheme` is a `ColorScheme`. Roles such as `primary`, `onPrimary`, `surface`, `onSurface`, and `error` describe purpose. Components pair a container role with its `on*` content role so contrast stays defined in both light and dark schemes. Build a scheme with `lightColorScheme(...)` or `darkColorScheme(...)`, or take the baseline with `lightColorScheme()` and `darkColorScheme()`.
 
-1. `MaterialTheme` does only three things: it distributes `colorScheme`, `typography` and `shapes` down the entire subtree via `CompositionLocal`. All Material 3 components read values from these three token sets, so **changing the theme requires no component changes**.
-2. Use colors by **role**, not by color value: `primary` is the main action color, `primaryContainer` is the primary container color, `surface` is the page background, and `onSurface` is the page text color. Hardcoding `Color(0xFF6750A4)` inside a component is guaranteed to break in dark mode.
-3. Dynamic color is available from Android 12 (API 31): `dynamicLightColorScheme(context)` / `dynamicDarkColorScheme(context)` generate a full palette from the wallpaper. You must do an **SDK version check + brand color fallback**, otherwise older devices get a no-op implementation or crash.
+`typography` is a `Typography`. Roles such as `displayLarge`, `headlineMedium`, `titleLarge`, `bodyLarge`, and `labelSmall` describe text purpose. Prefer a role over a raw `fontSize` so type scale stays consistent.
 
-## 2. How It Works
-
-### ColorScheme Role Assignments
-
-| Role | Meaning | Typical usage |
-| --- | --- | --- |
-| `primary` / `onPrimary` | Main action color and its foreground | `Button` container, FAB |
-| `primaryContainer` / `onPrimaryContainer` | Low-saturation container of the primary color | Selected states, emphasized cards |
-| `secondary` / `tertiary` | Secondary and tertiary accent colors | Secondary buttons, tags |
-| `error` / `onError` | Error state | Delete buttons, error hints |
-| `surface` / `onSurface` | Main page background and text | `Scaffold` default background |
-| `surfaceVariant` / `onSurfaceVariant` | Secondary containers and supporting text | Card backgrounds, helper text |
-| `outline` / `outlineVariant` | Outlines | `OutlinedTextField` borders, dividers |
-| `background` / `onBackground` | Legacy page background | Prefer the `surface` family in new code |
-
-Both `lightColorScheme()` and `darkColorScheme()` allow overriding only some roles; unoverridden roles take default values. A brand palette usually only needs `primary`, `secondary`, `tertiary` plus their `on*` and `*Container` counterparts.
-
-### The 15 Typography Scales
-
-| Category | Scales | Default size and weight |
-| --- | --- | --- |
-| Display | `displayLarge` / `displayMedium` / `displaySmall` | 57 / 45 / 36 sp |
-| Headline | `headlineLarge` / `headlineMedium` / `headlineSmall` | 32 / 28 / 24 sp |
-| Title | `titleLarge` / `titleMedium` / `titleSmall` | 22 / 16 / 14 sp, Medium weight |
-| Body | `bodyLarge` / `bodyMedium` / `bodySmall` | 16 / 14 / 12 sp |
-| Label | `labelLarge` / `labelMedium` / `labelSmall` | 14 / 12 / 11 sp, Medium weight |
-
-When customizing, use `Typography().copy(bodyLarge = ...)` rather than hand-writing a whole `Typography` instance.
-
-### The Five Shape Tiers
-
-| Tier | Default corner radius | Typical components |
-| --- | --- | --- |
-| `extraSmall` | 4dp | Small badges, Chip |
-| `small` | 8dp | `TextField`, `Snackbar` |
-| `medium` | 12dp | `Card`, `FilledTonalButton` |
-| `large` | 16dp | `FloatingActionButton`, large cards |
-| `extraLarge` | 28dp | `ModalBottomSheet`, `AlertDialog` |
-
-### Two Paths for Dynamic Color
-
-| Approach | Required API | Pros | Cons |
-| --- | --- | --- | --- |
-| Brand colors `lightColorScheme(primary = ...)` | None | Consistent, controllable visuals | Does not follow the user's wallpaper |
-| `dynamicLightColorScheme(context)` | 31+ | Consistent with system personalization | Must fall back on older versions; weaker brand identity |
-
-In practice, it is recommended to offer a three-way switch: follow system (dynamic) → brand light → brand dark, defaulting to "follow system".
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["AppTheme is called"] --> B{"Source of the darkTheme parameter"}
-    B -- "Follow system" --> C["isSystemInDarkTheme decides"]
-    B -- "Manually set by user" --> D["Read the user setting state"]
-    C --> E{"Dynamic color allowed and SDK 31+"}
-    D --> E
-    E -- "Yes" --> F["dynamicDarkColorScheme or dynamicLightColorScheme"]
-    E -- "No" --> G["Brand darkColorScheme or lightColorScheme"]
-    F --> H["Form the ColorScheme"]
-    G --> H
-    H --> I["Inject into MaterialTheme together with Typography and Shapes"]
-    I --> J["Components read role colors via MaterialTheme.colorScheme"]
-    J --> K{"Read location"}
-    K -- "Composition phase" --> L["Recompose color-related composition logic"]
-    K -- "Modifier draw lambda" --> M["Redraw only, lowest cost"]
-```
-
-## 4. Code: From Problematic to Correct
-
-The anti-pattern hardcodes color values inside components and makes each component decide dark mode on its own, so after switching themes only half of the UI changes.
+`shapes` is a `Shapes` object with `extraSmall`, `small`, `medium`, `large`, and `extraLarge`. Buttons, cards, and sheets pick a shape role from this set unless you pass an explicit `Shape`.
 
 ```kotlin
-// Anti-pattern: hardcoded color values + each component decides dark mode on its own; switching themes inevitably misses something
-@Composable
-fun BadCard(title: String) {
-    val isDark = isSystemInDarkTheme()          // duplicated check inside the component
-    Card(
-        colors = CardDefaults.cardColors(
-            containerColor = if (isDark) Color(0xFF1E1E1E) else Color(0xFFFFFFFF)
-        )
-    ) {
-        Text(text = title, color = if (isDark) Color(0xFFE0E0E0) else Color(0xFF222222))
+MaterialTheme(
+    colorScheme = if (darkTheme) darkColorScheme() else lightColorScheme(),
+    typography = Typography(),
+    shapes = Shapes(),
+    content = content
+)
+```
+
+Read tokens at the call site: `Text(text, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)`.
+
+## Dynamic color integration
+
+On Android 12 (API 31) and above, `dynamicLightColorScheme(context)` and `dynamicDarkColorScheme(context)` build a `ColorScheme` from the user's wallpaper. Call them only when `Build.VERSION.SDK_INT >= Build.VERSION_CODES.S`. Pass `LocalContext.current` as the `Context`.
+
+A typical theme composable takes `darkTheme: Boolean` and `dynamicColor: Boolean`. When both dynamic color and a supported API level are available, select the dynamic scheme. Otherwise fall back to the app's branded `lightColorScheme` or `darkColorScheme`.
+
+```kotlin
+val colorScheme = when {
+    dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+        val context = LocalContext.current
+        if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
     }
+    darkTheme -> darkColorScheme()
+    else -> lightColorScheme()
 }
 ```
 
-Good example 1 provides a complete `AppTheme`: dynamic color + brand color fallback + light/dark switching.
+## Fallback strategy
 
-```kotlin
-// Good example 1: define the theme in one place; dynamic color with SDK check and fallback
-private val LightColors = lightColorScheme(
-    primary = Color(0xFF6750A4),
-    onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFEADDFF),
-    secondary = Color(0xFF625B71),
-    tertiary = Color(0xFF7D5260),
-    error = Color(0xFFB3261E)
-)
-
-private val DarkColors = darkColorScheme(
-    primary = Color(0xFFD0BCFF),
-    onPrimary = Color(0xFF381E72),
-    primaryContainer = Color(0xFF4F378B),
-    secondary = Color(0xFFCCC2DC),
-    tertiary = Color(0xFFEFB8C8),
-    error = Color(0xFFF2B8B5)
-)
-
-@Composable
-fun AppTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
-    dynamicColor: Boolean = true,
-    content: @Composable () -> Unit
-) {
-    val colorScheme = when {
-        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            val context = LocalContext.current
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        }
-        darkTheme -> DarkColors
-        else -> LightColors
-    }
-
-    MaterialTheme(
-        colorScheme = colorScheme,
-        typography = AppTypography,
-        shapes = AppShapes,
-        content = content
-    )
-}
-```
-
-Good example 2 customizes `Typography` and `Shapes`; components read colors only by role, and no color values appear anymore.
-
-```kotlin
-// Good example 2: use copy to change only the needed scales; components read colors by role
-val AppTypography = Typography().copy(
-    titleLarge = TextStyle(
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 20.sp,
-        lineHeight = 28.sp,
-        letterSpacing = 0.sp
-    ),
-    bodyMedium = TextStyle(fontSize = 14.sp, lineHeight = 20.sp)
-)
-
-val AppShapes = Shapes(
-    extraSmall = RoundedCornerShape(4.dp),
-    small = RoundedCornerShape(8.dp),
-    medium = RoundedCornerShape(12.dp),
-    large = RoundedCornerShape(16.dp),
-    extraLarge = RoundedCornerShape(24.dp)
-)
-
-@Composable
-fun ThemedCard(title: String) {
-    Card(
-        shape = MaterialTheme.shapes.medium,
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant
-        )
-    ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-    }
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Fact |
-| --- | --- |
-| Writing `Color(0xFF...)` directly gives more control | Bypassing the theme inevitably breaks dark mode; use role colors or derive from `MaterialTheme.colorScheme` |
-| `background` is the first choice for page backgrounds | Material 3 recommends preferring the `surface` family; `background` is retained for legacy compatibility |
-| Dynamic color works on all devices | Supported only on API 31+; you must check the version and fall back to brand colors |
-| A custom `Typography` must be created from scratch | Use `Typography().copy(...)` to override only the needed scales; the rest stay default |
-| `MaterialTheme` can be read inside `remember` | It is a composition-scoped property; read it in composition and pass it in as a parameter |
-| Switching themes only affects colors | `typography` and `shapes` are also part of `MaterialTheme`; switching themes changes all three dimensions |
-
-## 6. Self-Check List
-
-- [ ] Can list at least 6 `ColorScheme` roles and explain the usage difference between `primary` and `primaryContainer`.
-- [ ] Can write an `AppTheme` with dynamic color and an SDK check.
-- [ ] Knows how to partially customize `Typography` and `Shapes` with `copy`, and can read values by token in components.
-- [ ] Can explain why hardcoded color values break in dark mode, and the relationship between `background` and `surface`.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Keep a complete branded scheme even when dynamic color is the default. Previews, older devices, and screenshot tests need a deterministic palette. Apply dynamic color only at the `MaterialTheme` boundary. Child composables continue to read roles, so they do not branch on wallpaper or API level. If a brand color must survive dynamic theming, override that role after the dynamic scheme is built, and keep the matching `on*` role readable.

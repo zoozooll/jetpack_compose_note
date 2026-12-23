@@ -5,122 +5,40 @@ sidebar_label: "LazyVerticalGrid / LazyRow"
 description: "Explains the differences between the three GridCells column strategies, how cross-column spans are computed, and the correct use of stickyHeader for grouped sticky headers."
 ---
 
-# LazyVerticalGrid
+`LazyVerticalGrid` measures visible cells in rows. `GridCells` chooses the column strategy. `span` decides how many columns an item occupies. `stickyHeader` pins a group header while that group scrolls.
 
-> Overview entry: **LazyVerticalGrid — GridCells, column span, stickyHeader**
+## Three GridCells column strategies
 
-## 1. Key Takeaways
+`GridCells.Fixed(count)` always uses that many columns. Cell width is the available width divided by `count`, minus arrangement spacing. On a wide screen the cells stretch; on a narrow screen they shrink.
 
-1. The column count isn't a hardcoded constant; it's decided by `GridCells`: `Fixed(n)` fixes the column count, `Adaptive(minSize)` **computes the column count automatically from the minimum width**, and `FixedSize(size)` fixes the cell width and fills the row. `Adaptive` is the first choice for responsive grids.
-2. Spanning is implemented with `item(span = { GridItemSpan(n) })`. The receiver of the `span` lambda is `LazyGridItemSpanScope`, where `maxLineSpan` is the total number of columns in the current row — `GridItemSpan(maxLineSpan)` expresses "fill the whole row" without caring about how many columns were actually computed.
-3. `stickyHeader` is only available on `LazyGridScope` and is an experimental Foundation API requiring `@OptIn(ExperimentalFoundationApi::class)`. It relies on stable `key`s to correctly swap the sticky content when groups change.
+`GridCells.Adaptive(minSize)` computes the column count from the available width and `minSize`. The grid fits as many columns as possible while keeping each cell at least `minSize` wide, with a minimum of one column. Leftover width is shared across the cells, so cells can be slightly wider than `minSize`. This is the usual choice for phones, tablets, and foldables.
 
-## 2. How It Works
+`GridCells.FixedSize(size)` keeps each cell at the given width. The column count is how many cells of that size fit in the available width. Extra space becomes gaps rather than stretching the cells. Use it when cards must stay a strict width.
 
-### The three GridCells strategies
+`LazyHorizontalGrid` uses the same `GridCells` idea on the vertical axis through the `rows` parameter.
 
-| Strategy | Constructor | Column count computation | Use case |
-| --- | --- | --- | --- |
-| `GridCells.Fixed(3)` | `GridCells.Fixed(count: Int)` | Always 3 columns, cells get squeezed on narrow screens | Galleries with a fixed count, 3x3 grids |
-| `GridCells.Adaptive(120.dp)` | `GridCells.Adaptive(minSize: Dp)` | `floor(available width / 120dp)`, at least 1 column | Grids that work on phones, tablets, foldables |
-| `GridCells.FixedSize(100.dp)` | `GridCells.FixedSize(size: Dp)` | Cell width fixed at 100dp, columns = `floor(available width / 100)`, leftover space split into gaps | Cards that must be strictly equal width |
+## How cross-column spans are computed
 
-The key difference is **how leftover space is handled**: `Adaptive` guarantees cells are not smaller than `minSize`; once the column count is fixed, leftover space is split evenly into each cell (cells end up slightly wider than `minSize`). `FixedSize` keeps cell width as close as possible to the specified value.
+`item` and `items` accept `span = { GridItemSpan(n) }`. The lambda receiver is `LazyGridItemSpanScope`. `maxLineSpan` is the current column count, which can change when `Adaptive` or `FixedSize` recomputes columns.
 
-### Scope of span
+`GridItemSpan(1)` occupies one column. `GridItemSpan(maxLineSpan)` fills the current row, which is the right way to place a title or a footer. A hardcoded span larger than `maxLineSpan` is clamped to the remaining columns in the row. The span lambda runs during measurement, which is why it can read `maxLineSpan`.
 
-| Form | Meaning |
-| --- | --- |
-| `item(span = { GridItemSpan(1) })` | Occupies 1 column (default) |
-| `item(span = { GridItemSpan(maxLineSpan) })` | Fills the current row |
-| `item(span = { GridItemSpan(maxLineSpan / 2) })` | Half a row, rounds down when the column count is odd |
-| `items(list, span = { GridItemSpan(2) })` | Batch declaration, every element occupies 2 columns |
-
-`span` is a lambda that is **evaluated during the measurement pass with the current column count**, which is why it can read `maxLineSpan`. If you hardcode the columns as `GridItemSpan(4)`, on a 3-column narrow screen it gets clamped to 3 columns — no error, but the visual rhythm breaks.
-
-### LazyVerticalGrid vs. "LazyColumn + Row"
-
-| Dimension | `LazyColumn` + `chunked(n)` with `Row` | `LazyVerticalGrid` |
-| --- | --- | --- |
-| Lazy granularity | Recycled row by row | Recycled cell by cell |
-| Equal cell height | Need manual `IntrinsicSize` | Same-row cells are naturally equal height (the grid measures by row) |
-| Column / row spanning | Must compute yourself | Directly supported via `span` |
-| State restoration | Row index offset is hard to restore | Natively supported by `LazyGridState` |
-
-Conclusion: whenever you truly need a two-dimensional grid, use `LazyVerticalGrid`; the `chunked` approach suffers noticeably with large data sets and inconsistent cell heights.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["LazyVerticalGrid receives available width"] --> B["GridCells strategy computes column count<br/>Adaptive divides available width by minSize with floor"]
-    B --> C["maxLineSpan equals the column count"]
-    C --> D["Measure visible cells row by row"]
-    D --> E["Evaluate the span lambda for each item"]
-    E --> F{"Is span greater than remaining columns"}
-    F -- "Yes" --> G["Clamp to remaining columns in the current row"]
-    F -- "No" --> H["Occupy the declared column count"]
-    G --> I["Row cell height takes the maximum"]
-    H --> I
-    I --> J["Place and draw"]
-    J --> K{"Reached a stickyHeader boundary"}
-    K -- "Yes" --> L["Draw the current group header at the top<br/>and swap as groups scroll"]
-    K -- "No" --> M["Keep scrolling"]
-```
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-The counterexample uses a fixed column count; when a tablet is used or a foldable is unfolded, each column becomes too wide and images get badly distorted.
+Cells in the same row share the row height, which is the tallest cell in that row. A spanning item still participates in that row measurement.
 
 ```kotlin
-// Counterexample: hardcoded columns, cells stretch on wide screens, thumbnail aspect ratio breaks
 @Composable
-fun BadGrid(photos: List<Photo>) {
-    LazyVerticalGrid(columns = GridCells.Fixed(2)) {
-        items(photos, key = { it.id }) { photo ->
-            Image(
-                painter = painterResource(photo.resId),
-                contentDescription = null,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(120.dp),          // Width changes but height doesn't, aspect ratio breaks
-                contentScale = ContentScale.Crop
-            )
-        }
-    }
-}
-```
-
-Correct example 1 uses the `Adaptive` column strategy and spans the title and "Load more" across the full row.
-
-```kotlin
-// Correct example 1: adaptive columns + full-row span, same code works on phones and tablets
-@Composable
-fun AdaptivePhotoGrid(photos: List<Photo>, onLoadMore: () -> Unit) {
+fun PhotoGrid(photos: List<Photo>, onLoadMore: () -> Unit) {
     LazyVerticalGrid(
         columns = GridCells.Adaptive(minSize = 110.dp),
         contentPadding = PaddingValues(8.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        item(
-            key = "title",
-            span = { GridItemSpan(maxLineSpan) }   // Fill the row without caring about the column count
-        ) {
+        item(key = "title", span = { GridItemSpan(maxLineSpan) }) {
             Text("Album", style = MaterialTheme.typography.titleLarge)
         }
-        items(
-            items = photos,
-            key = { it.id },
-            contentType = { "photo" },
-            span = { GridItemSpan(1) }
-        ) { photo ->
-            AsyncImage(
-                model = photo.url,
-                contentDescription = null,
-                modifier = Modifier.aspectRatio(1f),   // Square cell, ratio stays stable
-                contentScale = ContentScale.Crop
-            )
+        items(photos, key = { it.id }, contentType = { "photo" }) { photo ->
+            Text(photo.title, modifier = Modifier.aspectRatio(1f).padding(8.dp))
         }
         item(key = "footer", span = { GridItemSpan(maxLineSpan) }) {
             TextButton(onClick = onLoadMore, modifier = Modifier.fillMaxWidth()) {
@@ -131,61 +49,30 @@ fun AdaptivePhotoGrid(photos: List<Photo>, onLoadMore: () -> Unit) {
 }
 ```
 
-Correct example 2 uses `stickyHeader` for a month-grouped album; note it must be paired with stable keys and requires opting into the experimental API.
+## stickyHeader for grouped sticky headers
+
+`LazyGridScope.stickyHeader` places a header that stays at the top of the viewport while its group is visible, then yields to the next group header. Give the header a stable `key`. Give the items in the group stable keys as well, so recycling does not attach the wrong header to the wrong cells.
+
+`stickyHeader` may require `@OptIn(ExperimentalFoundationApi::class)` depending on the Foundation version in the project. The header content should fill the grid width; the grid treats the sticky header as a full-span row.
 
 ```kotlin
-// Correct example 2: sticky headers grouped by month, key uses the month string to stay unique
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun GroupedPhotoGrid(groups: List<PhotoGroup>) {
     LazyVerticalGrid(columns = GridCells.Adaptive(110.dp)) {
         groups.forEach { group ->
             stickyHeader(key = "header-${group.month}") {
-                Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp) {
-                    Text(
-                        text = group.month,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        style = MaterialTheme.typography.labelLarge
-                    )
-                }
-            }
-            items(
-                items = group.photos,
-                key = { it.id },
-                contentType = { "photo" }
-            ) { photo ->
-                AsyncImage(
-                    model = photo.url,
-                    contentDescription = null,
-                    modifier = Modifier.aspectRatio(1f),
-                    contentScale = ContentScale.Crop
+                Text(
+                    text = group.month,
+                    modifier = Modifier.fillMaxWidth().padding(12.dp),
                 )
+            }
+            items(group.photos, key = { it.id }, contentType = { "photo" }) { photo ->
+                Text(photo.title, modifier = Modifier.aspectRatio(1f).padding(8.dp))
             }
         }
     }
 }
 ```
 
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| `GridCells.Fixed(n)` is reasonable on any screen | Fixed columns stretch cells on wide screens; choose `Adaptive` for responsive layouts |
-| `span` can be a fixed integer and work across devices | Values beyond `maxLineSpan` get clamped; use `GridItemSpan(maxLineSpan)` to fill a row |
-| `LazyVerticalGrid` can be nested inside a `LazyColumn` and scroll freely | Same-direction nesting causes an infinite-constraint exception; give it a fixed height or use a single-level grid |
-| `stickyHeader` needs no special care like a normal `item` | It's an experimental API, and items inside a group must use stable `key`s |
-| Cell heights are automatically equal | Only cells in the same row are stretched to the row's maximum height; it isn't guaranteed across rows |
-| `chunked` can replace a grid | Coarser lazy granularity, no way to express spanning, visibly janky scrolling as data grows |
-
-## 6. Self-Check Checklist
-
-- [ ] Can explain how `GridCells.Fixed`, `Adaptive`, and `FixedSize` differ in column count and cell width computation.
-- [ ] Can write a full-row `span` and explain why hardcoding the column count is not used.
-- [ ] Can use `stickyHeader` correctly for grouped sticky headers and name its experimental API constraint.
-- [ ] Can compare `LazyColumn + chunked` with `LazyVerticalGrid` and explain why the latter is better for large grids.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Choose `Fixed`, `Adaptive`, or `FixedSize` from the layout goal. Express full-row items with `GridItemSpan(maxLineSpan)`. Use `stickyHeader` with stable keys when grouped headers must stay visible while the grid scrolls.

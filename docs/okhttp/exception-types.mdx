@@ -5,154 +5,40 @@ sidebar_label: "Exception Types"
 description: "Outlines the OkHttp IOException subclasses across the four stages of DNS, TCP, TLS, and read/write, and which failures can be retried versus which require configuration changes."
 ---
 
-# Exception Hierarchy
+OkHttp reports transport failure as `IOException` or a subclass. The type usually names the stage that failed: DNS, TCP connect, TLS handshake, or later read and write. Retry only when a later attempt can succeed without changing configuration. Certificate, pinning, and cleartext-policy failures need a config fix.
 
-> Home entry: **Exception Hierarchy — UnknownHostException, ConnectException, SocketTimeoutException**
+## DNS, TCP, TLS, and read/write failures
 
-## 1. Key Takeaways
+**DNS.** `UnknownHostException` means `Dns.lookup` could not resolve the host. Causes include offline devices, a typo in the host, or a custom `Dns` that returned no addresses.
 
-1. Almost all OkHttp network failures surface as subclasses of `java.io.IOException`, and the exception type itself encodes "which upstream segment failed": DNS resolution, TCP connect, TLS handshake, request write, or response read.
-2. The default `retryOnConnectionFailure(true)` also **only retries in a few cases**: a `SocketTimeoutException` in the connect phase tries the next route, while read timeouts, `ProtocolException`, and certificate verification failures are never retried and must be handled at the application layer.
-3. In engineering you must distinguish three categories of results: **retryable transient failures** (timeouts, connection reset), **deterministic failures that require configuration changes** (certificates, cleartext traffic policy, a misspelled DNS hostname), and **business-level failures** (HTTP 4xx/5xx, which are not exceptions at all).
+**TCP.** `ConnectException` means the handshake with the IP and port failed, often connection refused or unreachable. `SocketTimeoutException` during connect means `connectTimeout` expired. `NoRouteToHostException` appears when the OS has no route.
 
-## 2. How It Works
+**TLS.** `SSLHandshakeException` covers protocol, cipher, and trust-chain failures. `SSLPeerUnverifiedException` covers hostname mismatch and `CertificatePinner` failures. `SSLException` is the broader TLS I/O type. These errors happen after TCP succeeds and before HTTP bytes flow.
 
-### 2.1 The Exception Tree and Failure Stages
-
-`UnknownHostException`, `ConnectException`, and `SocketTimeoutException` all inherit from `IOException`, but they are triggered in completely different places:
-
-| Exception | Inheritance | Stage | Typical causes |
-| --- | --- | --- | --- |
-| `UnknownHostException` | `IOException` | DNS resolution | Misspelled hostname, no network, DNS hijacking, or private DNS not taking effect |
-| `ConnectException` | `SocketException` → `IOException` | TCP connect | Port unreachable, service not started, firewall drops packets, internal address unreachable |
-| `SocketTimeoutException` | `InterruptedIOException` → `IOException` | Connect / read / write | `connectTimeout` or `readTimeout` expired |
-| `SSLHandshakeException` | `SSLException` → `IOException` | TLS handshake | Expired certificate, self-signed certificate, untrusted CA, TLS version mismatch |
-| `SSLPeerUnverifiedException` | `SSLException` → `IOException` | Certificate verification | Certificate hostname does not match the domain, incomplete certificate chain |
-| `ProtocolException` | `IOException` | Message exchange | Response violates the HTTP spec, proxy returns unexpected content |
-| `InterruptedIOException` | `IOException` | Whole call | `callTimeout` triggered, message is `timeout` |
-
-Note that `SocketTimeoutException` is also an `InterruptedIOException`, so the catch order must be **subclass before superclass**; otherwise the subclass branch is never reached.
-
-### 2.2 Recoverability Is Determined by RetryAndFollowUpInterceptor
-
-The logic in `RetryAndFollowUpInterceptor.recover()` decides whether "this exception will be retried automatically":
-
-- `ProtocolException` → no retry;
-- `InterruptedIOException` (including `SocketTimeoutException`) → retried on another route only when the **request body has not started sending** and the failure is a connect timeout; read timeouts are not retried;
-- `SSLHandshakeException` with `cause is CertificateException` → no retry;
-- `SSLPeerUnverifiedException` → no retry;
-- Other `IOException` (such as connection reset) → retried on another route.
-
-So "a read timeout fails the first time it happens" is by design; the application layer needs idempotent retries to cover it, rather than relying on `retryOnConnectionFailure`.
-
-### 2.3 Distinguishing Cancellation from Timeout
-
-`Call.cancel()` makes a blocking call in flight throw an `IOException` with the message `Canceled`, which is not a network failure; an expired `callTimeout` throws `InterruptedIOException("timeout")`. If you lump these two together with real network errors in the same `catch` branch, users will see a "network error" prompt when the page actually exited or the request was deliberately cancelled — this kind of false alarm is extremely common in production troubleshooting.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["call.execute or await"] --> B{"Did DNS resolve"}
-    B -- "No" --> C["UnknownHostException: prompt to check network or hostname"]
-    B -- "Yes" --> D{"Did TCP connect succeed"}
-    D -- "No: refused or no route" --> E["ConnectException: downstream service unreachable"]
-    D -- "No: connect timeout" --> F["SocketTimeoutException: check connectTimeout and weak network"]
-    D -- "Yes" --> G{"Did TLS handshake pass"}
-    G -- "No: certificate issue" --> H["SSLHandshakeException or SSLPeerUnverifiedException"]
-    G -- "Yes" --> I{"Did read or write time out"}
-    I -- "Read timeout" --> J["SocketTimeoutException read timeout: retry at app layer"]
-    I -- "callTimeout expired" --> K["InterruptedIOException message timeout"]
-    I -- "Request cancelled" --> L["IOException message Canceled: normal control flow"]
-    I -- "Returned normally" --> M{"Is the status code 2xx"}
-    M -- "No" --> N["Not an exception: handle the code branch or HttpException"]
-    M -- "Yes" --> O["Parse body"]
-```
-
-## 4. Code: From Problematic to Correct
-
-The catch-all approach below collapses network failures, cancellation, and parse errors into one message, which both misleads users and gives no guidance for retries.
+**Read and write.** `SocketTimeoutException` also reports `readTimeout` or `writeTimeout`. `InterruptedIOException` is the parent of those timeouts and can also mean the call was interrupted. `ProtocolException` means the peer's HTTP framing was invalid. `StreamResetException` is an HTTP/2 stream reset. After `Call.cancel()`, reads and writes throw `IOException` with a canceled message. `ConnectionShutdownException` appears when a pooled connection is used after shutdown.
 
 ```kotlin
-// Anti-pattern: treat every exception as a network error
-suspend fun loadWrong(url: String): String {
-    return try {
-        withContext(Dispatchers.IO) {
-            client.newCall(Request.Builder().url(url).build()).execute().use { it.body.string() }
-        }
-    } catch (e: Exception) {
-        // Cancellation, DNS errors, certificate errors, and parse errors all show up as "network error"
-        throw RuntimeException("Network error, please try again later")
+try {
+    client.newCall(request).execute().use { response ->
+        response.body?.string()
     }
+} catch (e: UnknownHostException) {
+    // DNS stage
+} catch (e: SSLPeerUnverifiedException) {
+    // hostname or pin mismatch
+} catch (e: SocketTimeoutException) {
+    // connect, read, write, or call timeout
+} catch (e: IOException) {
+    // other transport failures, including cancel
 }
 ```
 
-Correct approach 1: classify by stage and map to business error types the caller can branch on.
+HTTP status codes such as 404 or 500 are successful transport outcomes. They appear on `Response`, not as `IOException`.
 
-```kotlin
-// Good: attribute by exception subclass, keeping the cause for telemetry
-sealed class NetError(val userMessage: String, val retryable: Boolean) {
-    class Dns(cause: Throwable) : NetError("DNS resolution failed, please check your network", false)
-    class Connect(cause: Throwable) : NetError("Unable to connect to the server", true)
-    class Timeout(cause: Throwable) : NetError("Request timed out, please try again later", true)
-    class Tls(cause: Throwable) : NetError("Secure connection failed", false)
-    class Unknown(cause: Throwable) : NetError("Network error", false)
-}
+## Retry versus configuration change
 
-fun Throwable.toNetError(): NetError = when (this) {
-    is UnknownHostException -> NetError.Dns(this)
-    is ConnectException -> NetError.Connect(this)
-    is SocketTimeoutException -> NetError.Timeout(this)   // Must come before InterruptedIOException
-    is SSLException -> NetError.Tls(this)
-    is InterruptedIOException -> NetError.Timeout(this)   // callTimeout lands here
-    else -> NetError.Unknown(this)
-}
-```
+Retry with backoff when the failure is likely transient: `UnknownHostException` on a flaky radio, `ConnectException` to one of several IPs, connect or read timeouts, HTTP/2 resets, and unexpected disconnects on idempotent requests. OkHttp already retries some connection failures when `retryOnConnectionFailure` is true.
 
-Correct approach 2: extract the "retryable" decision so retry components can reuse it.
+Change configuration when retrying cannot help: `SSLPeerUnverifiedException` from a wrong pin or hostname, `SSLHandshakeException` from an untrusted CA or obsolete TLS spec, cleartext denials from Android policy, and repeated `UnknownHostException` for a host that does not exist. Fix the trust store, pins, URL, or Network Security Config, then try again.
 
-```kotlin
-// Good: explicitly decide whether a retry is worthwhile, avoiding blind replays of requests that are sensitive to idempotency
-fun isRetryable(e: IOException, requestSent: Boolean): Boolean = when (e) {
-    is UnknownHostException -> false        // Misspelled hostname; retrying is pointless
-    is SSLException -> false                // Certificate issue; retrying will fail again
-    is SocketTimeoutException -> true       // Flaky network; another route or backoff may succeed
-    is ConnectException -> !requestSent     // Connect failed, so the request never left; replay is safe
-    is ProtocolException -> false
-    else -> !requestSent
-}
-
-suspend fun safeCall(callFactory: () -> Call): Response {
-    var attempt = 0
-    while (true) {
-        val call = callFactory()
-        try {
-            return call.execute()
-        } catch (e: IOException) {
-            if (!isRetryable(e, requestSent = false) || ++attempt >= 3) throw e
-            delay(300L * (1 shl attempt))
-        }
-    }
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Catching `InterruptedIOException` before `SocketTimeoutException` | The wrong catch order means timeouts always hit the superclass branch and you never get the precise type |
-| Believing `retryOnConnectionFailure(true)` retries every failure | Read timeouts, `ProtocolException`, and certificate errors are explicitly not retried |
-| Reporting the `IOException` thrown by `Call.cancel()` as a network error | Its message is `Canceled`; it is control flow from a deliberate cancellation and should not count toward the failure rate |
-| Detecting a 404 by means other than `HttpException` | HTTP status codes are not exceptions; `execute()` returns normally. Only Retrofit `suspend` interfaces wrap them as `HttpException` |
-| Retrying `UnknownHostException` multiple times | DNS failure is a deterministic error; retrying only amplifies latency. Prompt the user to check their network instead |
-
-## 6. Self-Check List
-
-- [ ] Can name the stage at which `UnknownHostException`, `ConnectException`, and `SocketTimeoutException` each occur.
-- [ ] Knows that `SocketTimeoutException` inherits from `InterruptedIOException` and can write the correct `catch` order accordingly.
-- [ ] Can list the exception types that `retryOnConnectionFailure` covers and those it does not.
-- [ ] Can distinguish `Canceled`, `timeout`, and real network failures, and provide different UI copy for each.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Treat cancel as a user or lifecycle action, not as a network retry signal.

@@ -5,216 +5,45 @@ sidebar_label: "EventListener Monitoring"
 description: "Uses the EventListener callback sequence to reconstruct a full timing breakdown of one call, and turns it into reportable network quality metrics."
 ---
 
-# EventListener Monitoring
+`EventListener` publishes lifecycle callbacks for one `Call`. Timestamps on those callbacks reconstruct DNS, TCP, TLS, request, and first-byte durations. An `EventListener.Factory` creates one listener per call so concurrent requests keep separate clocks.
 
-> Home entry: **EventListener Monitoring — collecting DNS / TCP / TLS / first-byte timings for network quality analysis**
+## Callback sequence for one successful call
 
-## 1. Core Takeaways
+A new HTTPS connection with no redirect typically fires: `callStart`, `dnsStart`, `dnsEnd`, `connectStart`, `secureConnectStart`, `secureConnectEnd`, `connectEnd`, `connectionAcquired`, `requestHeadersStart`, `requestHeadersEnd`, optional request-body events, `responseHeadersStart`, `responseHeadersEnd`, `responseBodyStart`, `responseBodyEnd`, `connectionReleased`, `callEnd`. A pooled connection skips DNS and connect events and starts at `connectionAcquired`.
 
-1. `OkHttpClient.Builder().eventListener(factory)` gives you every stage boundary of a call: `callStart`, `dnsStart/End`, `connectStart/End`, `secureConnectStart/End`, `requestHeadersStart/End`, `responseHeadersStart/End`, `responseBodyStart/End`, `connectionReleased`, `callEnd`.
-2. Every callback carries a `Call`, and timestamps are taken by you with `System.nanoTime()`; negative or missing differences for the DNS / TCP / TLS / first-byte phases are normal (connection reuse, HTTP cache hits, `callFailed` short-circuits), so metric calculation must tolerate missing segments.
-3. An `EventListener` instance is **unique per Call**, and callbacks may fire on different threads, so never store state in a client-level singleton; if you need runtime wiring, use `eventListenerFactory`.
-
-## 2. How It Works
-
-### 2.1 The Callback Order Is the Timeline of One Call
-
-For a "new connection + no cache" request, the callback order is:
-
-```text
-callStart
-proxySelectStart → proxySelectEnd
-dnsStart → dnsEnd
-connectStart → secureConnectStart → secureConnectEnd → connectEnd
-connectionAcquired
-requestHeadersStart → requestHeadersEnd
-requestBodyStart → requestBodyEnd          // Only appears when there is a request body
-responseHeadersStart → responseHeadersEnd
-responseBodyStart → responseBodyEnd
-connectionReleased
-callEnd                                     // Becomes callFailed on failure
-```
-
-With connection reuse, `dnsStart`, `connectStart`, and `secureConnectStart` never appear; with an HTTP cache hit, `connectionAcquired` is followed directly by `callEnd` with no network events in between. **This is exactly the difficulty of designing metrics: every segment must be treated as optional.**
-
-### 2.2 Which Layer Each Segment's Duration Points To
-
-| Metric | Calculation | Attribution direction |
-| --- | --- | --- |
-| DNS time | `dnsEnd - dnsStart` | Local DNS, private DNS, domain resolution service anomalies |
-| TCP time | `connectEnd - connectStart` (for HTTPS subtract TLS first) | Routing, cell tower handover, server load balancing |
-| TLS time | `secureConnectEnd - secureConnectStart` | Long certificate chains, failed session resumption, handshake algorithms |
-| Time to first byte TTFT | `responseHeadersStart - requestHeadersEnd` | Server processing time, gateway queuing |
-| Download time | `responseBodyEnd - responseBodyStart` | Weak-network bandwidth, payload size |
-| Total time | `callEnd - callStart` | End-to-end experience |
-
-One practical rule of thumb: if TLS time exceeds TCP time by more than 2x, you can basically conclude that session resumption is not working; if `responseHeadersStart - requestHeadersEnd` is clearly above the overall average, the hotspot is on the server rather than the client network.
-
-### 2.3 Division of Labor with the Interceptor Approach
-
-Application interceptors measure "total time from the business perspective" and network interceptors measure "a single request/response round trip", but neither can capture the DNS and TLS segments. `EventListener` is the only official hook that provides all four phases at once, and it does not require changing interceptor order. The cost is a large number of callbacks and a new instance per Call, so reporting must sample and aggregate, and you must not send network requests directly from inside a callback (it would recursively trigger itself).
-
-## 3. Execution Flow
-
-```mermaid
-sequenceDiagram
-    participant C as Business Code
-    participant E as EventListener
-    participant D as DnsLookup
-    participant N as RealConnection
-    participant S as Server
-    C->>E: callStart
-    E->>E: Record t0
-    C->>E: dnsStart
-    D-->>E: dnsEnd
-    E->>E: dns time = dnsEnd - dnsStart
-    C->>E: connectStart
-    N-->>E: connectEnd
-    C->>E: secureConnectStart
-    N-->>E: secureConnectEnd
-    E->>E: tls time = secureConnectEnd - secureConnectStart
-    C->>E: connectionAcquired
-    C->>E: requestHeadersEnd
-    S-->>E: responseHeadersStart
-    E->>E: first-byte time = responseHeadersStart - requestHeadersEnd
-    S-->>E: responseBodyEnd
-    E->>E: download time = responseBodyEnd - responseBodyStart
-    C->>E: connectionReleased
-    C->>E: callEnd or callFailed
-```
-
-## 4. Code: From the Problematic Approach to the Correct Approach
-
-The approach below stuffs "per-segment timings" into a singleton object, so concurrent requests overwrite each other and the metrics become garbage.
+Failures call `connectFailed` or `callFailed`. A start event may lack its matching end. Retries and redirects repeat the same event types on one call. `canceled` reports cancellation.
 
 ```kotlin
-// Counter-example: shared state records timestamps, so data is corrupted under concurrency
-object BrokenMetrics : EventListener() {
-    private var dnsStart = 0L      // Singleton field: request A gets overwritten by request B
-    private var connectStart = 0L
-
-    override fun dnsStart(call: Call, domainName: String) { dnsStart = System.nanoTime() }
-    override fun dnsEnd(call: Call, domainName: String, inetAddressList: List<InetAddress>) {
-        report("dns", System.nanoTime() - dnsStart)
-    }
-}
-```
-
-Correct approach 1: one instance per Call, with timestamps stored in instance fields.
-
-```kotlin
-// Correct: use a Factory to create an independent instance for every Call
-class TimingListener(private val sink: (Timings) -> Unit) : EventListener() {
-    private var t0 = 0L
+class TimingListener : EventListener() {
+    private var callStart = 0L
     private var dnsStart = 0L
     private var connectStart = 0L
-    private var tlsStart = 0L
-    private var tlsEnd = 0L
-    private var connectEnd = 0L
-    private var requestEnd = 0L
-    private var bodyStart = 0L
-    private var host = ""
-    // Missing segments are uniformly represented as -1 to make reuse rate calculation easy later
-    private var dnsCost = -1L
-    private var tcpCost = -1L
-    private var tlsCost = -1L
-    private var ttft = -1L
-    private var downCost = -1L
+    private var secureStart = 0L
+    private var headersStart = 0L
 
-    override fun callStart(call: Call) {
-        t0 = System.nanoTime()
-        host = call.request().url.host
-    }
-
+    override fun callStart(call: Call) { callStart = System.nanoTime() }
     override fun dnsStart(call: Call, domainName: String) { dnsStart = System.nanoTime() }
-    override fun dnsEnd(call: Call, domainName: String, inetAddressList: List<InetAddress>) {
-        dnsCost = System.nanoTime() - dnsStart
-    }
-
     override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
         connectStart = System.nanoTime()
     }
-
-    override fun secureConnectStart(call: Call) { tlsStart = System.nanoTime() }
-    override fun secureConnectEnd(call: Call, handshake: Handshake?) {
-        tlsEnd = System.nanoTime()
-        tlsCost = tlsEnd - tlsStart
-    }
-
-    override fun connectEnd(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?) {
-        connectEnd = System.nanoTime()
-        // TCP time = total connect time - TLS handshake time
-        tcpCost = connectEnd - connectStart - (if (tlsEnd > 0) tlsCost else 0L)
-    }
-
-    override fun requestHeadersEnd(call: Call, request: Request) { requestEnd = System.nanoTime() }
-
-    override fun responseHeadersStart(call: Call) {
-        // First-byte time: from finishing request headers to receiving response headers
-        ttft = if (requestEnd > 0) System.nanoTime() - requestEnd else -1L
-    }
-
-    override fun responseBodyStart(call: Call) { bodyStart = System.nanoTime() }
-    override fun responseBodyEnd(call: Call, byteCount: Long) {
-        downCost = System.nanoTime() - bodyStart
-    }
-
-    override fun callEnd(call: Call) = emit(call)
-    override fun callFailed(call: Call, ioe: IOException) = emit(call)
-
-    private fun emit(call: Call) {
-        sink(Timings(host, dnsCost, tcpCost, tlsCost, ttft, downCost, System.nanoTime() - t0))
-    }
-}
-
-val client = OkHttpClient.Builder()
-    .eventListenerFactory { call -> TimingListener(::enqueueMetric) }   // New instance per Call
-    .build()
-```
-
-Correct approach 2: aggregate the results into distribution metrics instead of reporting each one individually.
-
-```kotlin
-// Correct: aggregate locally then report in batches, so monitoring itself doesn't become a bottleneck
-class MetricAggregator {
-    private val samples = ConcurrentLinkedQueue<Timings>()
-
-    fun enqueueMetric(t: Timings) {
-        samples.offer(t)                       // Callback threads only enqueue; never block
-        if (samples.size >= 50) flush()
-    }
-
-    fun flush() {
-        val batch = buildList { while (true) samples.poll()?.let(::add) ?: break }
-        if (batch.isEmpty()) return
-        // Report only the fields needed for percentiles, to avoid overwhelming the backend with high cardinality
-        report(
-            "dns_p50" to batch.map { it.dnsMs }.percentile(50),
-            "tls_p90" to batch.map { it.tlsMs }.percentile(90),
-            "ttft_p90" to batch.map { it.ttftMs }.percentile(90),
-            "reuse_rate" to batch.count { it.dnsMs < 0 }.toDouble() / batch.size,
-        )
-    }
+    override fun secureConnectStart(call: Call) { secureStart = System.nanoTime() }
+    override fun responseHeadersStart(call: Call) { headersStart = System.nanoTime() }
 }
 ```
 
-## 5. Common Pitfalls
+Install the factory with `OkHttpClient.Builder.eventListenerFactory`. Return `EventListener.NONE` for calls you do not want to sample.
 
-| Misconception | Reality |
-| --- | --- |
-| Attaching one `EventListener` singleton to the client | Instances are isolated per Call; shared fields get overwritten concurrently; use `eventListenerFactory` to wire dependencies |
-| Assuming `dnsEnd` always appears before `connectStart` | With connection reuse or a cache hit neither callback occurs at all; metrics must allow for missing segments |
-| Sending network requests directly from a callback | The reporting request triggers a new `EventListener`, causing recursion and an infinite loop; persist asynchronously and send in batches instead |
-| Timing with `System.currentTimeMillis()` | That clock jumps when corrected by NTP; segment durations should always use `System.nanoTime()` |
-| Ignoring `callFailed` | Failed calls report no metrics at all, so during an outage monitoring goes suspiciously silent |
+## Timing breakdown and reportable metrics
 
-## 6. Self-Check List
+Subtract matching start and end timestamps:
 
-- [ ] Can recite the complete callback order for a new connection and point out which callbacks are optional.
-- [ ] Can write the difference expressions for the DNS, TCP, TLS, and first-byte timings.
-- [ ] Know why you should use `eventListenerFactory` rather than `eventListener`.
-- [ ] Can explain which metrics are missing due to connection reuse and due to a cache hit respectively.
+- DNS: `dnsEnd - dnsStart`
+- TCP: `secureConnectStart - connectStart` on HTTPS, or `connectEnd - connectStart` on cleartext
+- TLS: `secureConnectEnd - secureConnectStart`
+- Time to first byte: `responseHeadersStart - callStart`, or from `requestHeadersEnd` if you want server wait only
+- Body download: `responseBodyEnd - responseBodyStart`
+- Total: `callEnd - callStart` or `callFailed - callStart`
 
-## Further Reading
+Report host, protocol, reused-versus-new connection, byte counts from `responseBodyEnd`, and the failure class when `callFailed` runs. Sample a percentage of calls in production. Keep listener work cheap: record timestamps, then hand the finished sample to a background reporter. Do not block the callback thread on disk or network.
 
-- Back to [Knowledge Base overview](/docs/)
+These metrics separate a slow DNS resolver from a slow TLS handshake and from a slow origin, which is the split needed for network-quality dashboards.

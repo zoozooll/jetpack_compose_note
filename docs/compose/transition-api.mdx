@@ -5,210 +5,51 @@ sidebar_label: "Transition API"
 description: "Explains how updateTransition drives a group of animations from a single state change, and how AnimatedContent's ContentTransform and targetState-driven model work."
 ---
 
-# Transition API
+`updateTransition` takes one target state and produces a `Transition` object. Child animations read that transition and interpolate their own values whenever the target changes. `AnimatedContent` uses a related model: a `targetState` selects which content to show, and a `transitionSpec` builds a `ContentTransform` that describes how the outgoing and incoming content animate. Both APIs keep several animations aligned to one state change.
 
-> Overview entry: **Transition API — updateTransition, AnimatedContent, and targetState-driven animations**
+## updateTransition drives a group of animations
 
-## 1. Core Conclusions
-
-1. `updateTransition(targetState)` turns "a single state change" into a single timeline `Transition<T>`, letting **multiple properties share the same timeline**; this way height, color, and alpha don't arrive at different moments, and the animation looks like one cohesive whole.
-2. The `transitionSpec` of `Transition.animateXxx(transitionSpec = { ... })` is an extension of `Transition.Segment<T>`, so it can read `initialState` and `targetState` inside, enabling **direction-dependent** animation specs such as "spring when expanding, tween when collapsing".
-3. `AnimatedContent` is a high-level wrapper around `Transition`: when `targetState` changes, it treats the old content as `initialState` and the new content as `targetState`, and cross-transitions using a `ContentTransform` (built from `enter togetherWith exit`); `contentKey` tells it "the data changed but the visual identity didn't, so don't play a transition".
-
-## 2. How It Works
-
-### Differences between updateTransition and separate animate*AsState calls
-
-| Dimension | Multiple `animate*AsState` | `updateTransition` |
-| --- | --- | --- |
-| Timeline | Independent, same start point but specs may differ | A single shared timeline, state switches are segmented uniformly |
-| Spec expression | Only a single `animationSpec` | `transitionSpec` can branch on `initialState`/`targetState` |
-| Animation awareness | No unified way to know "whether it's still running" | `transition.isRunning` / `currentState` / `targetState` |
-| Mid-flight interruption | Each animation handles it on its own | The whole `Transition` takes over together, properties never fall out of sync |
-| Code volume | Less when there are few properties | More worthwhile with many properties (≥3) or direction-dependent behavior |
-| Best for | A single property, simple toggles | Card expansion, player controls, multi-property choreography |
-
-### Animation constructors available on Transition
-
-| Constructor | Target type | Notes |
-| --- | --- | --- |
-| `animateFloat` | `Float` | Returns `State<Float>` |
-| `animateDp` | `Dp` | Spacing, corner radius |
-| `animateColor` | `Color` | Background, foreground color |
-| `animateInt` / `animateIntOffset` | `Int` / `IntOffset` | Integers, pixel offsets |
-| `animateOffset` / `animateSize` | `Offset` / `IntSize` | 2D position, size |
-| `animateValue` | Any `T` | Requires passing `typeConverter: TwoWayConverter<T, V>` |
-
-The unified signature looks like this:
+Call `updateTransition(targetState, label)` in composition. The returned `Transition<S>` exposes `currentState`, `targetState`, and `isRunning`. Create child animations with `animateFloat`, `animateDp`, `animateColor`, or `animateValue`. Each child lambda receives the state and returns the value for that state.
 
 ```kotlin
-fun <T> Transition<T>.animateDp(
-    transitionSpec: Transition.Segment<T>.() -> FiniteAnimationSpec<Dp>,
-    label: String = "DpAnimation",
-    targetValueByState: Transition<T>.(targetState: T) -> Dp
-): State<Dp>
-```
-
-Note that `targetValueByState` is an extension function on `Transition<T>`, so inside it you can read `this.targetState` and even other properties, enabling "mutually dependent multi-property" animations.
-
-### Key building blocks of AnimatedContent
-
-| Component | Type | Purpose |
-| --- | --- | --- |
-| `targetState` | `S` | The single source of truth; a change triggers a transition |
-| `transitionSpec` | `AnimatedContentTransitionScope<S>.() -> ContentTransform` | Can read `initialState` / `targetState` to determine direction |
-| `ContentTransform` | `enter togetherWith exit` | Pairs the enter and exit transitions |
-| `SizeTransform` | `using SizeTransform(...)` | Controls how the container size changes over time |
-| `contentKey` | `(S) -> Any?` | Same key is treated as the same content, no transition played |
-| `content` | `AnimatedContentScope.(S) -> Unit` | The actual content; can read `transition` for coordination |
-
-`togetherWith` has replaced the old infix `with` since 1.5 (`with` conflicts with the Kotlin keyword). `SizeTransform(clip = true)` clips content that overflows the bounds, which is usually needed when a card scales up during a transition.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["External state change: a new targetState is passed in"] --> B{"Same as the targetState recorded by the Transition?"}
-    B -- "Same" --> C["Ignore this update, no new timeline created"]
-    B -- "Different" --> D["Record initialState and targetState"]
-    D --> E["Call transitionSpec for each animateXxx"]
-    E --> F["Segment reads initial and target to decide the spec"]
-    F --> G["Create a sub-animation per property sharing the same timeline"]
-    G --> H["Write each property's State frame by frame"]
-    H --> I{"Is it read during composition or during layout/draw?"}
-    I -- "Composition" --> J["Recompose that composable"]
-    I -- "Layout or draw" --> K["Only re-run layout or draw"]
-    J --> L{"Have all sub-animations reached the end?"}
-    K --> L
-    L -- "No" --> H
-    L -- "Yes" --> M["isRunning becomes false, currentState aligns with targetState"]
-    M --> N{"Did targetState change again during the transition?"}
-    N -- "Yes" --> D
-    N -- "No" --> O["Idle, waiting for the next change"]
-```
-
-## 4. Code: From Problematic to Correct
-
-The counter-example assembles a card expansion from multiple independent `animate*AsState` calls; mismatched specs make the animations fall out of sync, and the missing `contentKey` in `AnimatedContent` makes it play a transition even when only the data on the same screen refreshes.
-
-```kotlin
-// Counter-example: three properties run on separate timelines, and expand/collapse gets out of step
-@Composable
-fun BadExpandableCard(expanded: Boolean, title: String) {
-    val corner by animateDpAsState(if (expanded) 16.dp else 4.dp, tween(400))   // slow
-    val elevation by animateDpAsState(if (expanded) 8.dp else 1.dp, tween(120)) // fast
-    val color by animateColorAsState(
-        if (expanded) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
-        tween(300)
-    )
-
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(corner),
-        elevation = CardDefaults.cardElevation(defaultElevation = elevation),
-        colors = CardDefaults.cardColors(containerColor = color)
-    ) {
-        // A data change (the same card gets a new title) also plays a fade in/out
-        AnimatedContent(targetState = title) { t -> Text(t) }
-    }
+val transition = updateTransition(targetState = expanded, label = "card")
+val height by transition.animateDp(label = "height") { isExpanded ->
+    if (isExpanded) 180.dp else 72.dp
+}
+val color by transition.animateColor(label = "color") { isExpanded ->
+    if (isExpanded) MaterialTheme.colorScheme.primaryContainer
+    else MaterialTheme.colorScheme.surface
 }
 ```
 
-Correct example 1 uses `updateTransition` for a unified timeline and picks the spec by direction inside `transitionSpec`.
+When `expanded` flips, height and color start together and follow their own `transitionSpec` if you pass one. A child can use `spring` while another uses `tween`. Because they share one `Transition`, they retarget together when the state changes mid-flight.
+
+`updateTransition` does not add or remove composables. It animates properties of content that stays in composition. Use it for a card that grows, a switch thumb that moves, or a header whose color and elevation change with one enum.
+
+## AnimatedContent and ContentTransform
+
+`AnimatedContent` takes `targetState` and a content lambda. When `targetState` changes, the previous content plays an exit animation and the new content plays an enter animation. `transitionSpec` is a lambda with `AnimatedContentTransitionScope<S>` as receiver and must return a `ContentTransform`.
+
+`ContentTransform` pairs an `EnterTransition` with an `ExitTransition`. The infix function `togetherWith` builds that pair. Size transform is optional: `ContentTransform` can animate the container from the old size to the new size.
 
 ```kotlin
-// Correct example 1: one timeline drives every property, specs switch with direction
-@Composable
-fun ExpandableCard(expanded: Boolean, title: String) {
-    val transition = updateTransition(targetState = expanded, label = "cardExpand")
-
-    val corner by transition.animateDp(
-        transitionSpec = {
-            // Segment exposes the direction: spring when expanding, faster tween when collapsing
-            if (targetState) {
-                spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessLow)
-            } else {
-                tween(durationMillis = 180)
-            }
-        },
-        label = "corner"
-    ) { open -> if (open) 16.dp else 4.dp }
-
-    val elevation by transition.animateDp(label = "elevation") { open ->
-        if (open) 8.dp else 1.dp
-    }
-
-    val container by transition.animateColor(label = "container") { open ->
-        if (open) MaterialTheme.colorScheme.primaryContainer
-        else MaterialTheme.colorScheme.surface
-    }
-
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(corner),
-        elevation = CardDefaults.cardElevation(defaultElevation = elevation),
-        colors = CardDefaults.cardColors(containerColor = container)
-    ) {
-        Column(Modifier.padding(16.dp)) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
-            // Showing/hiding content is still left to AnimatedVisibility; it doesn't interfere with property animations
-            AnimatedVisibility(visible = expanded) {
-                Text("Expanded details")
-            }
+AnimatedContent(
+    targetState = page,
+    transitionSpec = {
+        if (targetState > initialState) {
+            slideInHorizontally { it } togetherWith slideOutHorizontally { -it }
+        } else {
+            slideInHorizontally { -it } togetherWith slideOutHorizontally { it }
         }
-    }
+    },
+    label = "pager"
+) { currentPage ->
+    PageContent(currentPage)
 }
 ```
 
-Correct example 2 uses `AnimatedContent` for direction-aware page switching, and `contentKey` to avoid falsely playing a transition when data on the same page refreshes.
+Inside `transitionSpec`, `initialState` and `targetState` are the outgoing and incoming values. Use them to choose direction. The content lambda receives the state for that child, so outgoing content still sees the old page while it exits.
 
-```kotlin
-// Correct example 2: direction awareness + contentKey debouncing + SizeTransform size control
-@Composable
-fun StepPager(step: Int) {
-    AnimatedContent(
-        targetState = step,
-        transitionSpec = {
-            val forward = targetState > initialState
-            val direction = if (forward) {
-                AnimatedContentTransitionScope.SlideDirection.Left
-            } else {
-                AnimatedContentTransitionScope.SlideDirection.Right
-            }
-            val enter = slideIntoContainer(direction, animationSpec = tween(300)) +
-                fadeIn(animationSpec = tween(300))
-            val exit = slideOutOfContainer(direction, animationSpec = tween(300)) +
-                fadeOut(animationSpec = tween(200))
-            // togetherWith pairs enter/exit, using hands height control to SizeTransform
-            enter togetherWith exit using SizeTransform(clip = true) { _, _ -> tween(300) }
-        },
-        // Only a change of step number plays a transition; when the step is unchanged but the text refreshes, update directly
-        contentKey = { it },
-        label = "stepContent"
-    ) { current ->
-        StepContent(current)
-    }
-}
-```
+## Choosing between the two
 
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| `updateTransition` rebuilds only when the state changes | It reuses the same `Transition` keyed by `targetState`; a new segment is cut only when the target value changes |
-| `transitionSpec` can read arbitrary variables for decisions | It is only an extension of `Segment<T>` and sees just `initialState` and `targetState`; reading other state triggers recomposition that is hard to trace |
-| In `AnimatedContent`, any change to `targetState` plays the animation | It still passes through `contentKey`; identical keys are treated as the same content and replaced directly |
-| `togetherWith` can be swapped for `with` | `with` has been deprecated since 1.5 because it shares its name with a Kotlin keyword and is easy to misparse |
-| `SizeTransform` is optional | When content heights differ, omitting it makes the container height jump, and long-list transitions snap by a screen |
-| `transition.isRunning` is fine to read directly in composition | It is backed by `State`, so reading it triggers recomposition; read it only when you truly need a branch, and don't put it in a loop |
-
-## 6. Self-Check Checklist
-
-- [ ] Can write an example where `updateTransition` drives three or more properties, and explain its advantages over multiple `animate*AsState` calls.
-- [ ] Can use `initialState` / `targetState` inside `transitionSpec` to implement direction-dependent animation specs.
-- [ ] Can explain what `ContentTransform`, `togetherWith`, `SizeTransform`, and `contentKey` each solve.
-- [ ] Know what `Transition`'s `isRunning` / `currentState` / `targetState` each represent.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Use `updateTransition` when the same nodes remain and several properties must follow one state. Use `AnimatedContent` when the state selects different content trees. `AnimatedVisibility` is the visibility special case. `Crossfade` is the fade-only special case of content change. Prefer the smallest API that matches the motion you need.

@@ -5,150 +5,51 @@ sidebar_label: "Classes & Constructors"
 description: "Explains the actual execution order of primary constructors, secondary constructors, init blocks, and property initializers — and the null-value traps this creates."
 ---
 
-# Classes & Constructors
+A Kotlin class can have one **primary constructor** in the class header and any number of **secondary constructors** in the body. **Property initializers** assign values to properties declared in the body. **`init` blocks** run extra setup during construction. The compiler executes these pieces in a fixed order. Reading a property before that order has assigned it is the main source of null traps.
 
-> Home entry: **Classes & Constructors — primary/secondary constructors, init block execution order, property initialization order**
+## Execution order of primary, secondary, `init`, and property initializers
 
-## 1. Key Takeaways
+When an instance is created through the primary constructor, the order is:
 
-1. A primary constructor is written in the class header, and its parameters **are properties only when marked with `val`/`var`**. Otherwise they are just constructor-scoped local data that can be used in property initializers and `init` blocks.
-2. The execution order is strictly: **superclass construction → property initializers and `init` blocks interleaved in written order → secondary constructor body**. A secondary constructor must first delegate via `this(...)` or `super(...)`, and cannot touch any member before delegation completes.
-3. Property declaration order determines initialization order: **a property declared later, if read before it is initialized, yields its default value** (`null` / `0` / `false`). This is the most common source of runtime bugs.
+1. Primary constructor parameters are bound.
+2. Property initializers and `init` blocks run **in the order they appear** in the class body.
+3. Construction finishes.
 
-## 2. Under the Hood
-
-### The Roles of the Four Constructor Elements
-
-| Element | Syntax | Can assign `val` properties | Execution timing |
-| --- | --- | --- | --- |
-| Primary constructor parameters | `class A(val x: Int)` | Yes, directly declares properties | First; parameters are already available |
-| Property initializers | `val y = x * 2` | The property itself | In declaration order, after primary constructor parameters |
-| `init` blocks | `init { ... }` | Yes, can run validation logic | Same order as property initializers, by position of appearance |
-| Secondary constructors | `constructor(x: Int) : this()` | Yes | Last, executed after the delegated target finishes |
-
-### Why the Order Works This Way
-
-Kotlin **merges the primary constructor body, property initializers, and `init` blocks into a single constructor bytecode method**. The compiler spreads these statements in source order and inserts them after the superclass constructor call. Therefore:
-
-- Primary constructor parameters are readable at any time (they are constructor parameters);
-- If the right-hand side of a property initializer references **a property declared later**, it reads the JVM default value of that field;
-- Calling an `open` function in an `init` block is dangerous: the subclass override may run before the subclass fields are initialized.
-
-### The Three Rules of Secondary Constructors
-
-| Rule | Explanation |
-| --- | --- |
-| Must delegate | Every secondary constructor must start with `: this(...)` or `: super(...)` |
-| Delegation expressions cannot reference members of this class | Because the instance has not finished being constructed yet |
-| Typical uses when coexisting with a primary constructor | Provide default arguments, multiple signatures for Java interop, conversion from other types |
-
-If you just want default values, prefer primary constructor default arguments (`class A(val x: Int = 0)`) over writing a pile of secondary constructors.
-
-### Where Validation Belongs
-
-The `init` block is the best place for "validate on construction": you can use `require` (throws `IllegalArgumentException`) and `check` (throws `IllegalStateException`). Note: `require` should run **after all properties it depends on have been initialized**, otherwise you are validating fields that have not been assigned yet.
-
-## 3. Sequence Diagram
-
-```mermaid
-sequenceDiagram
-    participant Caller as "Caller"
-    participant Sub as "Subclass constructor"
-    participant Super as "Superclass constructor"
-    participant Fields as "Properties and init blocks"
-    Caller->>Sub: "new Sub(arg)"
-    Sub->>Super: "Call superclass constructor first"
-    Super-->>Sub: "Superclass fields initialized"
-    Sub->>Fields: "Run property initializers and init blocks in declaration order"
-    Fields-->>Sub: "This class's fields are ready"
-    Sub->>Sub: "Run the remaining statements of the primary constructor body"
-    Sub-->>Caller: "Returns a usable instance"
-    Note over Sub,Fields: "A secondary constructor runs its own statements only after delegation completes"
-```
-
-## 4. Code: From Problematic to Correct
-
-Bad example: the `init` block reads a property declared later, so it always gets `null`.
+A secondary constructor must delegate to the primary constructor, either directly with `this(...)` or indirectly through another secondary constructor. Delegation happens first. Then the same primary initialization runs. Only after that does the secondary constructor's own body run.
 
 ```kotlin
-class UserProfile(name: String, rawAge: String) {
-    // Bad example: this init block runs before nickname is initialized
-    init {
-        // nickname is still null here, so the concatenated result starts with "null"
-        displayName = "User: " + nickname
-    }
+class User(val name: String) {
+    val label = "User: $name"
+    init { println(label) }
 
-    val nickname: String = name.trim()   // Declared later, after the init block above
-    var displayName: String = ""
+    constructor() : this("Guest") {
+        println("secondary constructor body")
+    }
 }
 ```
 
-Good example 1: order dependencies along the "data flow", so validation happens after the data is ready.
+Calling `User()` therefore binds `name` to `"Guest"`, initializes `label`, runs the `init` block, and finally runs the secondary-constructor body. An initializer that appears earlier in the class body cannot safely read a property declared later, because that later property has not been assigned yet.
+
+If a class has a superclass, the superclass is initialized before the subclass body. Subclass property initializers and `init` blocks run after the superclass constructor returns.
+
+## Null traps created by this order
+
+On the JVM, uninitialized reference fields start as `null`. Kotlin normally forbids reading a non-null property before it is initialized, but several patterns still observe `null` or a default value during construction.
+
+- An `init` block or property initializer that reads a property declared **below** it may see `null` or an uninitialized state, depending on the platform and whether the property is a constructor parameter.
+- Calling an **open** member from a constructor or `init` block can run a subclass override before the subclass properties exist. The override then reads subclass fields that are still `null`.
+- A secondary constructor body runs after primary initialization, but code in that body must not assume that later subclass setup has occurred if the class is open.
+- `lateinit var` skips the immediate assignment. Accessing it before assignment throws `UninitializedPropertyAccessException`. That is a delayed-initialization design, not a substitute for constructor order.
 
 ```kotlin
-class UserProfile(name: String, rawAge: String) {
-    // 1. Initialize all base properties first
-    val nickname: String = name.trim()
-    val age: Int = rawAge.toIntOrNull() ?: 0
+open class Base {
+    init { printName() }
+    open fun printName() {}
+}
 
-    // 2. Then initialize derived properties; the two fields above are guaranteed to be ready
-    val displayName: String = "User: $nickname"
-
-    // 3. Finally run construction-time validation; require throws IllegalArgumentException
-    init {
-        require(nickname.isNotEmpty()) { "Nickname must not be empty" }
-        require(age in 0..150) { "Age out of range: $age" }
-    }
+class Child(val name: String) : Base() {
+    override fun printName() = println(name.length) // name may still be unset
 }
 ```
 
-Good example 2: a primary constructor plus secondary constructor delegation, funneling "multiple signatures" into one real construction path.
-
-```kotlin
-class DownloadTask(
-    val url: String,
-    val retry: Int,
-    val timeoutMs: Long,
-) {
-    // The secondary constructor is just syntactic sugar; it ultimately goes through the primary constructor, so validation is written once
-    constructor(url: String) : this(url, retry = 3, timeoutMs = 30_000L) {
-        println("Creating task with default parameters: $url")
-    }
-
-    constructor(url: String, timeoutSeconds: Int) : this(url, 3, timeoutSeconds * 1000L)
-
-    init {
-        // All three entry points share this validation
-        require(url.startsWith("http")) { "Invalid URL: $url" }
-    }
-}
-
-fun main() {
-    val a = DownloadTask("https://a.com/f.zip")          // Goes through the secondary constructor
-    val b = DownloadTask("https://b.com/f.zip", 60)      // Goes through the secondary constructor
-    val c = DownloadTask("https://c.com/f.zip", 1, 5000) // Calls the primary constructor directly
-    println(listOf(a, b, c).map { it.timeoutMs })
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Primary constructor parameters automatically become properties | Only those marked `val`/`var` become properties; plain parameters can only be used in initializers and `init` blocks, and are inaccessible to member functions |
-| The order of `init` blocks and property initializers depends on position but doesn't matter | They execute strictly in written order; an `init` block reading a later property gets the default `null` / `0` |
-| Calling `open` functions in `init` or a constructor is fine | A subclass override may read subclass fields that are not yet initialized; use `final` methods or defer the call until after construction |
-| Secondary constructors can freely access this class's properties | Before delegation completes the instance is unconstructed; referencing members or calling `this.method()` is a compile error |
-| Only the first `init` block takes effect when there are several | All of them execute in order, interleaved with property initializers |
-| Providing defaults via secondary constructors reads better | Default parameters `val x: Int = 0` are cleaner; secondary constructors suit Java multi-signature and type-conversion scenarios |
-
-## 6. Self-Check Checklist
-
-- [ ] I can state the execution chain in order: "superclass constructor → property initializers / init blocks → secondary constructor body".
-- [ ] I can explain why an `init` block reading a later-declared property gets `null`, and write the fix.
-- [ ] I can state the delegation rules a secondary constructor must satisfy, and when to switch to default parameters.
-- [ ] I can explain the specific risk of calling `open` members during primary construction, and give a workaround.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Give every non-null property a valid value during construction. Prefer the primary constructor for the usual creation path. Use secondary constructors only for meaningful alternate inputs, and keep their bodies free of reads that depend on unfinished subclass state. Avoid open calls during construction. Use nullable or `lateinit` properties only when delayed initialization is part of the design, and access them only after they are set.

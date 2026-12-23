@@ -5,149 +5,54 @@ sidebar_label: "Client Configuration"
 description: "Breaks down the default values and real scope of OkHttp's four timeouts, and presents a configuration strategy of global safeguards, per-endpoint tiers, and per-call overrides."
 ---
 
-# Client Configuration
+OkHttp exposes four timeouts with different scopes: `connectTimeout`, `readTimeout`, `writeTimeout`, and `callTimeout`. The first three default to 10 seconds. `callTimeout` defaults to 0, which means no overall deadline. A timeout that fires fails the call with `InterruptedIOException`.
 
-> Home entry: **Client Configuration — connectTimeout / readTimeout / writeTimeout / callTimeout**
+## Default values and real scope
 
-## 1. Key Takeaways
+**`connectTimeout`** limits establishing a connection: TCP handshake, TLS handshake, and the same work through a proxy. It does not cover sending the request or reading the response. The default is 10 seconds.
 
-1. `connectTimeout`, `readTimeout`, and `writeTimeout` all default to **10 seconds**, and they constrain a **single socket operation**, not the entire request: `readTimeout` resets on every `read()` call, so if the server drips one byte every 9 seconds, the request can drag on for tens of minutes.
-2. `callTimeout` defaults to **0, meaning unlimited**; it is the **total budget for the entire Call**, covering DNS, connection, redirects, retries, and reading the response body. It is the only switch that truly prevents "a request hanging for a day".
-3. The right approach is layered: give a generous global safeguard (such as `callTimeout(30, SECONDS)`), and relax long-running endpoints like downloads and uploads individually with `newBuilder()` or `chain.withReadTimeout()`, rather than bumping the global value uniformly to 60 seconds.
+**`readTimeout`** is an inactivity timer while reading. It resets whenever bytes arrive. It applies to the response headers and to each later body read. A slow download can last minutes if data keeps arriving within the window. The default is 10 seconds.
 
-## 2. How It Works
+**`writeTimeout`** is the matching inactivity timer while writing the request body. It does not limit how long the server may take to start responding. The default is 10 seconds.
 
-The four timeouts hang off different layers; mixing them up creates the illusion that "I set it but it doesn't work":
-
-| Timeout | Timing granularity | Default | Actual scope | Exception thrown on timeout |
-| --- | --- | --- | --- | --- |
-| `connectTimeout` | One connection attempt for a single Route | 10 seconds | TCP handshake and TLS handshake | `SocketTimeoutException` |
-| `readTimeout` | A single `read` call | 10 seconds | Waiting for response line, headers, and body data | `SocketTimeoutException` |
-| `writeTimeout` | A single `write` call | 10 seconds | Uploading the request body (`RequestBody.writeTo`) | `SocketTimeoutException` |
-| `callTimeout` | The entire `Call` | 0, unlimited | DNS + connect + redirects + retries + body read | `InterruptedIOException` |
-
-A few easy-to-miss points:
-
-- `connectTimeout` is timed **per route**. If DNS returns 3 IPs and the first two are unreachable, the worst case waits `3 × connectTimeout`, so it cannot replace `callTimeout`.
-- On a connection pool hit, no handshake happens and `connectTimeout` is not involved; what actually stalls the request at that point is `readTimeout`.
-- `callTimeout` is implemented via `call.timeout()`, essentially an `AsyncTimeout`, and applies to both `execute()` and `enqueue()`. When it fires, OkHttp actively calls `cancel()` on the Call and closes the underlying socket.
-- `readTimeout` only guarantees that "data is flowing", not that "data is useful". For SSE and long polling, `readTimeout` must be set to 0; otherwise a large heartbeat interval will get the connection cut off by your own client.
-
-So the semantics of a timeout are not "wait at most this long", but "give up after this long with no progress". You need both combined: fine-grained liveness checks (read/write) plus an overall budget safeguard (call).
-
-### How timeouts combine with retries and redirects
-
-The `callTimeout` budget covers redirects and retries. Suppose the total budget is 30 seconds and `connectTimeout` is 5 seconds; the request only connects on the third IP, then goes through two redirects — all of these steps consume the same budget. Once the budget is exhausted, OkHttp immediately calls `cancel()` and throws `InterruptedIOException`, without waiting for the current step to finish naturally.
-
-| Config combination | Worst-case duration | When it fits |
-| --- | --- | --- |
-| Only `readTimeout(10s)` | Connection phase accumulates per route; each `read` in the read phase gets 10 seconds | Simple background tasks |
-| `connectTimeout(5s)` + `callTimeout(30s)` | 30 seconds | The vast majority of business endpoints |
-| `connectTimeout(3s)` + `callTimeout(10s)` | 10 seconds | First-screen and search-suggestion style interactive endpoints |
-| Using all defaults | Effectively unbounded; slow data dripping can extend it indefinitely | Not recommended |
-
-A rule of thumb is "endpoint P99 latency × 2 plus 5 seconds of margin", which avoids killing normal slow requests while exposing errors to users as fast as possible when something goes wrong.
-
-### Distinguishing timeout exceptions
-
-Different timeouts throw different exception types, so the user-facing message and retry decision should differ too:
-
-| Exception type | Trigger source | Suggested handling |
-| --- | --- | --- |
-| `SocketTimeoutException` | Any of connect, read, or write timing out | Show "Network is slow, please retry"; safe to retry |
-| `InterruptedIOException` | `callTimeout` expiring or `cancel()` | Check `call.isCanceled()` first; stay silent when cancelled |
-| `ConnectException` | Target port refused the connection | Show that the service is temporarily unavailable; avoid immediate retries |
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["newCall starts"] --> B["callTimeout starts timing, total budget"]
-    B --> C["DNS resolves host"]
-    C --> D["connectTimeout timing, one per Route"]
-    D --> E{"Did the connection succeed"}
-    E -->|Failure| F["RouteDatabase marks failure, try next IP and restart timer"]
-    F --> D
-    E -->|Success| G["writeTimeout writes request headers and body"]
-    G --> H["readTimeout reads response headers"]
-    H --> I["readTimeout reads response body repeatedly, reset per read"]
-    I --> J{"Is the callTimeout budget exhausted"}
-    J -->|Exhausted| K["Throw InterruptedIOException and cancel to close connection"]
-    J -->|Not exhausted| L["Return Response normally"]
-    L --> M["Response body must be closed after reading"]
-```
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-Anti-pattern: turning off `readTimeout` to mean "never timeout", or uniformly lengthening global timeouts for large files.
+**`callTimeout`** covers the whole call: DNS, connect, redirects, retries, request write, and response read. The default of 0 disables it. When set, it is the hard upper bound even if each individual read stays inside `readTimeout`.
 
 ```kotlin
-// Anti-pattern 1: 0 means unlimited; if the server never returns data, the request hangs forever and the screen spins
 val client = OkHttpClient.Builder()
-    .readTimeout(0, TimeUnit.MILLISECONDS)
-    .build()
-
-// Anti-pattern 2: bumping the global readTimeout to 120 seconds for a 20MB download
-// As a result, ordinary endpoints also wait two minutes before reporting an error on a network failure
-val slowClient = OkHttpClient.Builder()
-    .readTimeout(120, TimeUnit.SECONDS)
-    .build()
-```
-
-Correct version 1: a layered global config that fails fast on fine-grained timeouts while `callTimeout` guards the total duration.
-
-```kotlin
-// Correct version 1: expose connection failures quickly, give reads and writes normal margins, back it all with a total budget
-val client = OkHttpClient.Builder()
-    .connectTimeout(5, TimeUnit.SECONDS)    // Move to the next route quickly if a connection fails
-    .readTimeout(10, TimeUnit.SECONDS)      // Fail if a single read gets no data for 10 seconds
+    .connectTimeout(10, TimeUnit.SECONDS)
+    .readTimeout(10, TimeUnit.SECONDS)
     .writeTimeout(10, TimeUnit.SECONDS)
-    .callTimeout(30, TimeUnit.SECONDS)      // Total budget including DNS, redirects, and retries
+    .callTimeout(30, TimeUnit.SECONDS)
     .build()
 ```
 
-Correct version 2: derive per endpoint or override per call; relax long-running endpoints individually and tighten flash-sale endpoints individually.
+`0` disables `connectTimeout`, `readTimeout`, or `writeTimeout` as well. Disabling them leaves hung sockets unbounded.
+
+## Global safeguards
+
+Put conservative defaults on the singleton client. Ten-second connect, read, and write timeouts match OkHttp's defaults and catch dead peers. Add a `callTimeout` that matches the longest acceptable user wait for ordinary API calls, for example 30 seconds. Global values are the safety net for every endpoint that does not opt into a longer tier.
+
+## Per-endpoint tiers
+
+Derive a client with `newBuilder()` when a class of endpoints needs a different budget. File uploads need a longer `writeTimeout`. Large downloads or server-sent streams need a longer `readTimeout`. Keep the shared connection pool and dispatcher.
 
 ```kotlin
-// Correct version 2a: derive the download client from the main client; the connection pool is still shared
 val downloadClient = client.newBuilder()
     .readTimeout(60, TimeUnit.SECONDS)
-    .callTimeout(10, TimeUnit.MINUTES)        // Budget for large files scales with size
+    .callTimeout(5, TimeUnit.MINUTES)
     .build()
-
-// Correct version 2b: temporarily tighten a single call; must respond within 5 seconds
-val call = client.newCall(request)
-call.timeout().timeout(5, TimeUnit.SECONDS)
-val response = call.execute()
-
-// Correct version 2c: in an interceptor, relax the write timeout only for upload endpoints without affecting others
-class UploadTimeoutInterceptor : Interceptor {
-    override fun intercept(chain: Interceptor.Chain): Response {
-        // withWriteTimeout returns a new Chain that changes the timeout only for this layer
-        val uploadChain = chain.withWriteTimeout(120, TimeUnit.SECONDS)
-        return uploadChain.proceed(chain.request())
-    }
-}
 ```
 
-## 5. Common Pitfalls
+Do not raise the global read timeout to satisfy one download endpoint. That would also delay failure detection on ordinary API calls.
 
-| Misconception | Reality |
-| --- | --- |
-| `readTimeout` is the timeout for the whole request | It only times a single `read`; when the server drips bytes slowly, total duration can far exceed it, so `callTimeout` is required as a safeguard |
-| `callTimeout` works for every scenario | Long-lived WebSocket and SSE connections must set it to 0 or derive a separate client, otherwise the connection gets cut off |
-| `connectTimeout` still applies when a connection is reused | Reused connections don't handshake, so `connectTimeout` is not involved; what limits the request is `readTimeout` |
-| Multiple IPs only count one connection timeout | Each Route is timed separately; with 3 IPs from DNS, the worst case is 3× the duration |
-| Setting a timeout to 0 means "fail immediately" | 0 means unlimited, i.e. disabling the timeout — the opposite of intuition |
-| Built-in retries can push total duration past `callTimeout` | `callTimeout` is a hard ceiling; once the budget runs out, retries are interrupted and `InterruptedIOException` is thrown |
+## Per-call overrides
 
-## 6. Self-Check List
+`Call.timeout()` returns the call's `Timeout`. Set a deadline for one invocation without building another client. `timeout()` limits the whole call, similar to `callTimeout`, and is useful when a single screen must fail faster than the client default.
 
-- [ ] Can state the defaults for the four timeouts and explain why `readTimeout` is not the "total duration".
-- [ ] Can explain why `connectTimeout` is multiplied in multi-IP scenarios and which parameter guards against it.
-- [ ] Can write the three code patterns: layered globals + derived clients + per-call `call.timeout()` override.
-- [ ] Know that `chain.withReadTimeout` and `chain.withWriteTimeout` only affect the current interceptor chain.
+```kotlin
+val call = client.newCall(request)
+call.timeout().timeout(5, TimeUnit.SECONDS)
+call.execute().use { response -> /* ... */ }
+```
 
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Apply the tightest timeout that still fits the operation. Combine a global `callTimeout` with per-call `Call.timeout()` when one request must finish sooner than the client-wide bound.

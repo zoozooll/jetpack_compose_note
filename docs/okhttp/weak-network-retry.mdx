@@ -5,171 +5,43 @@ sidebar_label: "Weak Networks & Retry Strategy"
 description: "Configure OkHttp's four timeouts in business-specific layers, then design jittered exponential backoff retries based on idempotency and status codes."
 ---
 
-# Weak Networks & Retry Strategy
+Weak networks need two layers of policy. OkHttp timeouts bound how long one attempt may stall. Application retries decide whether a second attempt is safe, how long to wait, and which status codes deserve another try. Idempotent methods and a short list of status codes keep retries from duplicating side effects.
 
-> Home entry: **Weak Networks & Retry Strategy — layered timeouts, exponential backoff, idempotency guarantees**
+## Four timeouts in business-specific layers
 
-## 1. Key Takeaways
+`connectTimeout` bounds TCP and the start of TLS. `writeTimeout` bounds sending the request body. `readTimeout` bounds waiting for response bytes. `callTimeout` bounds the whole call, including redirects. Defaults are 10 seconds for connect, read, and write, and no call timeout.
 
-1. OkHttp has four timeouts: `connectTimeout` (default 10s), `readTimeout` (default 10s), `writeTimeout` (default 10s), and `callTimeout` (default 0, meaning unlimited). They are independent; `callTimeout` is the total budget for the whole call and is only meaningful when it is larger than the sum of the other three.
-2. `retryOnConnectionFailure` defaults to `true`, but it only retries on a different route during connection establishment; **read timeouts and 4xx/5xx status codes are never retried**, so application-level retries must be written by you.
-3. Retrying requires idempotency: `GET`/`HEAD`/`PUT`/`DELETE` are naturally replayable, while `POST` can only be retried when the request body hasn't been sent yet (connection failure) or carries a server-deduplicated `Idempotency-Key`; otherwise it creates duplicate orders.
-
-## 2. How It Works
-
-### 2.1 Division of Labor Among the Four Timeouts
-
-| Timeout | Default | Measured span | Suggested value on weak networks |
-| --- | --- | --- | --- |
-| `connectTimeout` | 10s | TCP connection to a single IP | 3-5s; fail fast and switch routes |
-| `readTimeout` | 10s | Gap between two reads | 10-15s; relax separately for downloads/streaming |
-| `writeTimeout` | 10s | Gap between two writes | Relax to 30s+ when uploading large files |
-| `callTimeout` | 0 | Whole Call end-to-end | 20-30s, as the final safety net |
-| `retryOnConnectionFailure` | true | Route-level retry | Keep true, but don't expect it to cover application-level failures |
-
-When `callTimeout` expires it throws `InterruptedIOException("timeout")` without waiting for `readTimeout`; when both are set, whichever arrives first wins, so `callTimeout` must be greater than a reasonable upper bound for "connect + server processing + transfer".
-
-### 2.2 Which Responses Are Worth Retrying
-
-| Status code / exception | Retry? | Notes |
-| --- | --- | --- |
-| `408 Request Timeout` | Yes | Server timed out waiting for the request; replay after backoff |
-| `429 Too Many Requests` | Yes | Must read `Retry-After` to decide how long to wait |
-| `500 / 502 / 503 / 504` | Yes | Transient gateway or backend failure; prefer honoring `Retry-After` |
-| `400 / 401 / 403 / 404 / 422` | No | The request itself is wrong; retrying only wastes traffic |
-| `SocketTimeoutException` | Depends on idempotency | The request may already have been processed by the server; non-idempotent operations must not be replayed |
-| `ConnectException` | Yes | The request was never sent, so any method can be safely retried |
-
-### 2.3 Backoff Must Have Jitter
-
-If all clients retry at a fixed interval during an outage, they form a "retry storm" within the same second and knock over the just-recovered service again. `full jitter` is recommended: `delay = random(0, min(cap, base * 2^attempt))` with `base = 500ms`, `cap = 30s`, and at most 3 attempts. Compared with plain exponential backoff, jitter spreads retries evenly across the time window.
-
-Another often-overlooked point is **request body replayability**. When retrying inside a custom interceptor, if the body has `isOneShot() == true` (such as a file stream, or a `RequestBody` wrapping a one-shot InputStream), the second replay will inevitably fail or send an empty body, so you must check before retrying.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Initiate request with attempt equal to 0"] --> B["Execute Call with layered timeouts"]
-    B --> C{"Is the result an exception or a response"}
-    C -- "ConnectException" --> D["Request never sent, can retry directly"]
-    C -- "SocketTimeoutException" --> E{"Is the request idempotent"}
-    E -- "No" --> F["Fail directly and notify the user"]
-    E -- "Yes" --> G["Compute backoff"]
-    C -- "Response 2xx" --> H["Return successfully"]
-    C -- "408 429 5xx" --> I{"Is Retry-After present"}
-    I -- "Yes" --> J["Wait per Retry-After"]
-    I -- "No" --> G
-    C -- "Other 4xx" --> F
-    D --> K{"Is attempt less than 3"}
-    G --> K
-    J --> K
-    K -- "No" --> F
-    K -- "Yes" --> L["Compute full jitter delay"]
-    L --> M["Delay then increment attempt"]
-    M --> B
-```
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-The "retry immediately" loop below has no backoff and ignores idempotency; on weak networks it both multiplies traffic and creates duplicate orders.
+Give interactive APIs short connect and call timeouts so the UI can fail fast. Give uploads a longer `writeTimeout`. Give downloads a longer `readTimeout` and a generous or disabled call timeout. Derive per-endpoint clients with `OkHttpClient.newBuilder()` so they share the pool.
 
 ```kotlin
-// Counter-example: infinite loop retrying immediately, replaying POST too
-fun submitWrong(request: Request): String {
-    while (true) {
-        try {
-            return client.newCall(request).execute().use { it.body.string() }
-        } catch (e: IOException) {
-            // No backoff, no attempt limit, no idempotency check
-            continue
-        }
-    }
-}
-```
-
-Correct approach 1: layered timeouts + idempotency check + full jitter backoff.
-
-```kotlin
-// Good example: layered timeout configuration, retries decided by idempotency and status code
-private val apiClient = OkHttpClient.Builder()
-    .connectTimeout(5, TimeUnit.SECONDS)      // Fail connection fast to switch routes quickly
-    .readTimeout(12, TimeUnit.SECONDS)        // Tolerate slightly slower server processing
-    .writeTimeout(12, TimeUnit.SECONDS)
-    .callTimeout(25, TimeUnit.SECONDS)        // End-to-end total budget as a safeguard against waiting forever
-    .retryOnConnectionFailure(true)           // Keep route-level retries
-    .build()
-
-private val idempotentMethods = setOf("GET", "HEAD", "PUT", "DELETE")
-
-private fun isRetryableStatus(code: Int) =
-    code == 408 || code == 429 || code in 500..599
-
-suspend fun executeWithRetry(request: Request, maxAttempts: Int = 3): Response {
-    var attempt = 0
-    while (true) {
-        val call = apiClient.newCall(request)
-        try {
-            val response = call.execute()
-            if (response.isSuccessful || !isRetryableStatus(response.code) || attempt >= maxAttempts) {
-                return response                                  // Success or not worth retrying; hand back to the caller
-            }
-            // 429/503 often carry Retry-After; prefer waiting as the server asks
-            val waitMs = response.header("Retry-After")?.toLongOrNull()?.times(1000)
-                ?: backoffMillis(attempt)
-            response.close()                                     // Must close the previous response before retrying
-            delay(waitMs)
-            attempt++
-        } catch (e: IOException) {
-            val canRetry = request.method in idempotentMethods || e is ConnectException
-            if (!canRetry || attempt >= maxAttempts) throw e
-            if (request.body?.isOneShot() == true) throw e        // Request body is not replayable
-            delay(backoffMillis(attempt))
-            attempt++
-        }
-    }
-}
-
-// full jitter: delay = random(0, min(30s, 500ms * 2^attempt))
-private fun backoffMillis(attempt: Int): Long {
-    val ceiling = minOf(30_000L, 500L shl attempt)
-    return Random.nextLong(0, ceiling + 1)
-}
-```
-
-Correct approach 2: create separate clients for uploads and downloads instead of using one set of timeouts for everything.
-
-```kotlin
-// Good example: split clients by traffic profile; they share the connection pool while other settings are tuned individually
-val uploadClient = apiClient.newBuilder()
-    .writeTimeout(60, TimeUnit.SECONDS)       // Large file uploads: relax the write timeout
-    .callTimeout(0)                           // Remove the total budget so long uploads aren't killed
-    .build()
-
-val downloadClient = apiClient.newBuilder()
-    .readTimeout(0, TimeUnit.SECONDS)         // Download/streaming: detect stalls via progress callbacks
-    .callTimeout(0)
+val apiClient = baseClient.newBuilder()
+    .connectTimeout(5, TimeUnit.SECONDS)
+    .readTimeout(10, TimeUnit.SECONDS)
+    .writeTimeout(10, TimeUnit.SECONDS)
+    .callTimeout(15, TimeUnit.SECONDS)
     .build()
 ```
 
-## 5. Common Pitfalls
+Timeouts fail one attempt. They do not retry by themselves, except for OkHttp's built-in connection recovery when `retryOnConnectionFailure` is enabled.
 
-| Misconception | Reality |
-| --- | --- |
-| Thinking `retryOnConnectionFailure(true)` covers read timeouts | It only retries on a different route during connection establishment; read timeouts and 5xx are never retried automatically |
-| Not closing the previous `Response` when retrying | The connection can't return to the pool, so more retries mean more leaks and eventually queue timeouts |
-| Replaying `POST` unconditionally | The server may already have processed it, causing duplicate orders; use `Idempotency-Key` or retry only on connection failure |
-| Backing off at a fixed interval | A retry storm forms the moment the service recovers; use jittered exponential backoff and honor `Retry-After` |
-| Setting `callTimeout` smaller than `readTimeout` | The read timeout never fires and the error becomes a generic `InterruptedIOException`, making attribution hard |
-| Ignoring `request.body.isOneShot()` | Replaying a one-shot body sends an empty body or throws, which is a silent bug |
+## Jittered exponential backoff
 
-## 6. Self-Check List
+After a retryable failure, wait `min(cap, base * 2^attempt)` and add random jitter so many clients do not retry in lockstep. Honor `Retry-After` on `429` and `503` when the header is present. Cap the attempt count. Cancel the retry loop when the user leaves the screen.
 
-- [ ] State the default values and measured span of the four timeouts, and explain how `callTimeout` relates to the other three.
-- [ ] List the status code ranges that should and should not be retried.
-- [ ] Implement the `full jitter` backoff formula and explain why jitter is needed.
-- [ ] Determine under what conditions a request may be retried (method, exception, body replayability).
+```kotlin
+fun backoffMs(attempt: Int): Long {
+    val exp = (500L * (1L shl attempt)).coerceAtMost(8_000L)
+    val jitter = Random.nextLong(exp / 2)
+    return exp / 2 + jitter
+}
+```
 
-## Further Reading
+Retry transport `IOException` values that are transient, and retry selected HTTP statuses. Do not retry after `Call.cancel()`.
 
-- Back to [Knowledge Base overview](/docs/)
+## Idempotency and status codes
+
+`GET`, `HEAD`, `PUT`, and `DELETE` are treated as idempotent in HTTP: repeating them should not create a second resource. `POST` and `PATCH` may create duplicates. Retry those only with an idempotency key the server understands, or after a failure that happened before the request was fully sent.
+
+Retry statuses such as `408`, `429`, `500`, `502`, `503`, and `504` when the method is safe to repeat. Treat `400`, `401`, `403`, `404`, and `409` as completed answers that need application handling. A `2xx` response ends the loop even if the body parse later fails; that is a separate error path.
+
+Combine the layers: one timed attempt, classify the outcome, then either return, fail, or wait and try again within the attempt budget.

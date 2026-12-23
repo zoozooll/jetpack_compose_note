@@ -5,212 +5,43 @@ sidebar_label: "Accessibility"
 description: "Clarifies the division of labor between content descriptions and semantic properties, the merging rules of mergeDescendants, and practical patterns for heading, stateDescription, and customActions."
 ---
 
-# Accessibility
+Accessibility services read the semantics tree, not the pixels. `contentDescription` names a control that has no visible text. Other `SemanticsPropertyKey` values describe role, state, and actions. `Modifier.semantics` writes those properties. Merging decides whether a row is one node or a pile of fragments. Set names and states at the node TalkBack should focus.
 
-> Home entry: **Accessibility — contentDescription, semantics, mergeDescendants, heading()**
+## Content descriptions and semantic properties
 
-## 1. Core Conclusions
+`Icon`, `Image`, and `IconButton` take `contentDescription`. Use a short verb or noun that matches the action: `"Delete note"`, `"Favorite"`. Pass `null` when the graphic is decorative and a sibling `Text` already provides the name. A button that contains both an icon and a label should usually give the icon a `null` description so the label is not spoken twice.
 
-1. `contentDescription` answers "what is this graphic that has no text", while `semantics { }` answers "what role is this control, what state is it in, and what actions can it perform". The former is one attribute of the latter; if you only describe an icon without giving its container a `role`, a screen reader will still read it as a vague blob rather than a "button, unlabeled".
-2. `mergeDescendants = true` merges the text and states in a subtree into **a single** focusable node, which is the key to "three lines of text in a card row are read only once". `Modifier.clickable` already merges by default, but if you use `pointerInput` or a custom container, you must add it manually.
-3. Semantics is a **set of attributes attached to the semantics tree**, and screen readers traverse the semantics tree rather than the view tree. That is why `Modifier.clearAndSetSemantics { }` can completely suppress noise from child nodes (such as rating stars), whereas `Modifier.semantics { }` only layers on top and does not overwrite existing child semantics.
-
-## 2. How It Works
-
-### Semantics-related modifiers
-
-| Modifier | Merges descendants | Clears existing attributes | Typical use |
-| --- | --- | --- | --- |
-| `Modifier.semantics { }` | No (default `mergeDescendants = false`) | No, layers on top | Add `contentDescription`, `role`, `stateDescription` |
-| `Modifier.semantics(mergeDescendants = true) { }` | Yes | No | Let a complex card row be announced as a single node |
-| `Modifier.clearAndSetSemantics { }` | Yes (clears then resets) | Yes | Suppress decorative content and define a single semantic of your own |
-| `Modifier.testTag("x")` | No | No | Test targeting, not involved in screen reader announcements |
-| `Modifier.clickable { }` | Yes (implicitly enabled) | No | Adds an `onClick` action and a `Role` hint |
-
-The decision order is simple: **to "add", use `semantics`; to "replace", use `clearAndSetSemantics`; to "merge", turn on `mergeDescendants`.**
-
-### Common semantic properties
-
-| Property | Type | Purpose |
-| --- | --- | --- |
-| `contentDescription` | `String?` | Description for controls without text; **replaces** the spoken content of child nodes |
-| `role` | `Role?` | `Button` / `Checkbox` / `Switch` / `Tab` / `RadioButton` / `Image` / `DropdownList` |
-| `stateDescription` | `String?` | State text, such as "Selected" or "40% battery" |
-| `heading()` | function | Marks the node as a heading so screen readers can navigate by heading |
-| `disabled()` | function | Declares the disabled state |
-| `liveRegion` | `LiveRegionMode` | `Polite` / `Assertive`, proactively announces content changes |
-| `customActions` | `List<CustomAccessibilityAction>` | Extra actions, such as "Mark as read" or "Delete" |
-| `isTraversalGroup` / `traversalIndex` | `Boolean` / `Float` | Controls screen reader traversal order |
-| `testTag` | `String` | Test identifier |
-
-### Weighing merging against splitting
-
-| Scenario | Recommendation | Reason |
-| --- | --- | --- |
-| Clickable list item with multiple lines of text | Enable merging, one node | One focus gesture gives the user the complete information |
-| A column of independent buttons | Each button as its own node | Merging would make individual focus and clicks impossible |
-| Rating stars (purely decorative) | Use `clearAndSetSemantics` to set "Rating 4.5 out of 5" | Avoid reading five stars five times |
-| Progress bar | `progressBarRangeInfo` + `stateDescription` | Screen readers need a percentage, not pixels |
-| Page main title | `heading()` | Enables quick "browse by heading" navigation |
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Composition builds the LayoutNode tree"] --> B["Each Modifier.semantics writes properties to SemanticsConfiguration"]
-    B --> C{"Does this node enable mergeDescendants?"}
-    C -- "No" --> D["Stays in the semantics tree as an independent node"]
-    C -- "Yes" --> E["Collect text and states from child nodes downward"]
-    E --> F["Child semantics are absorbed and no longer independently focusable"]
-    F --> G["Produce one merged SemanticsNode"]
-    D --> H["Screen reader traverses the semantics tree"]
-    G --> H
-    H --> I{"Does the node have a role and actions?"}
-    I -- "Yes" --> J["Announce role plus description plus state, and hint that it is actionable"]
-    I -- "No" --> K["Announces only text; the user does not know what it can do"]
-    J --> L{"User performs an accessibility action, such as double tap or swipe up"}
-    L --> M["Hits onClick or customActions"]
-    M --> N["Run callback; after state updates, semantics are regenerated to drive announcements"]
-```
-
-## 4. Code: From Problematic to Correct
-
-The counterexample gives icons descriptions that duplicate the text, leaves the clickable row without merged semantics, and uses five separate icons for the star rating.
+`Modifier.semantics` can set `contentDescription` as well, and it can set properties that have no dedicated parameter: `role`, `stateDescription`, `heading`, `error`, `liveRegion`, and `customActions`. Use `clearAndSetSemantics` when a custom control must replace descendant semantics entirely.
 
 ```kotlin
-// Counterexample: duplicate descriptions, unmerged nodes, noisy decorative icons
-@Composable
-fun BadMessageRow(message: Message) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { open(message.id) }     // Only merges text within the clickable scope
-            .padding(16.dp)
-    ) {
-        Icon(
-            imageVector = Icons.Filled.Person,
-            contentDescription = "Avatar"        // Duplicates the author name read below
-        )
-        Column {
-            Text(message.author)
-            Text(message.content)
-            Text("3 minutes ago")
-        }
-        // Each star is an independent node; the screen reader says "Star" five times
-        repeat(5) {
-            Icon(Icons.Filled.Star, contentDescription = "Star")
-        }
-    }
+IconButton(onClick = onDelete) {
+    Icon(Icons.Filled.Delete, contentDescription = "Delete note")
 }
 ```
 
-Correct example 1 defines a single semantic for the whole row, merges explicitly, and fills in role and state descriptions.
+Visible text is already a semantics `text` property. Do not repeat that string as a `contentDescription` on the same `Text`.
+
+## mergeDescendants
+
+By default, many Material controls merge descendant semantics into one focusable node. A `Button` with a `Text` child is one node whose name is the text. `Modifier.semantics(mergeDescendants = true) { }` performs the same merge on a custom row: children contribute their properties, and the parent becomes the single accessibility node.
+
+Merging is the right default for a clickable list row. Leave merging off when each child is independently actionable, such as a row with a title and a separate overflow button. Tests that look for a child's tag after a merge often need `useUnmergedTree = true`; accessibility focus still lands on the merged parent.
+
+## heading, stateDescription, and customActions
+
+Mark section titles with `Modifier.semantics { heading() }` so screen-reader users can jump by heading. Apply it to the title `Text`, not to the whole section.
+
+`stateDescription` speaks a state that the control's name does not include: `"On"`, `"Off"`, `"Expanded"`, `"Collapsed"`. A `Switch` already exposes toggle state. A custom expand header should set `stateDescription` when the visible chevron is the only cue.
+
+`customActions` adds named actions to the accessibility menu without extra visible buttons:
 
 ```kotlin
-// Correct example 1: merge the whole row into one semantic, explain it once, complete role and state
-@Composable
-fun MessageRow(message: Message, unread: Boolean) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(
-                onClickLabel = "Open conversation",
-                role = Role.Button,
-                onClick = { open(message.id) }
-            )
-            .semantics(mergeDescendants = true) {
-                // After merging, this single description is announced as a whole, avoiding fragmentation
-                contentDescription = buildString {
-                    append(message.author)
-                    append(", ")
-                    append(message.content)
-                    append(", 3 minutes ago")
-                }
-                if (unread) stateDescription = "Unread"
-            }
-            .padding(16.dp)
-    ) {
-        Icon(
-            imageVector = Icons.Filled.Person,
-            contentDescription = null,       // Decorative; the whole row already carries the semantics
-            modifier = Modifier.size(40.dp)
-        )
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(message.author, style = MaterialTheme.typography.titleSmall)
-            Text(message.content, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        }
-    }
-}
-```
-
-Correct example 2 demonstrates `clearAndSetSemantics`, `heading()`, `liveRegion`, and custom accessibility actions.
-
-```kotlin
-// Correct example 2: suppress noise, then set semantics again
-@Composable
-fun RatingBar(rating: Int) {
-    Row(
-        // Ignore all five icons and leave only a single "Rated 4 out of 5"
-        modifier = Modifier.clearAndSetSemantics {
-            contentDescription = "Rated $rating out of 5"
-        }
-    ) {
-        repeat(5) { index ->
-            Icon(
-                imageVector = if (index < rating) Icons.Filled.Star else Icons.Outlined.StarBorder,
-                contentDescription = null
-            )
-        }
-    }
-}
-
-// Heading semantics: screen readers can jump quickly between headings
-@Composable
-fun SectionTitle(text: String) {
-    Text(
-        text = text,
-        style = MaterialTheme.typography.titleLarge,
-        modifier = Modifier.semantics { heading() }
-    )
-}
-
-// Countdown: proactively announce content changes; use Polite so as not to interrupt the user
-@Composable
-fun Countdown(seconds: Int, onCancel: () -> Unit) {
-    Text(
-        text = "$seconds seconds remaining",
-        modifier = Modifier.semantics {
-            liveRegion = LiveRegionMode.Polite
-            customActions = listOf(
-                CustomAccessibilityAction("Cancel countdown") {
-                    onCancel()
-                    true            // Returning true means the action was handled
-                }
-            )
-        }
+Modifier.semantics {
+    customActions = listOf(
+        CustomAccessibilityAction("Archive") { onArchive(); true },
+        CustomAccessibilityAction("Delete") { onDelete(); true }
     )
 }
 ```
 
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Writing `contentDescription` for every icon is more accessible | Icons next to existing text should pass `null`, otherwise the screen reader repeats the same information |
-| `Modifier.semantics { }` overwrites child semantics | It only layers properties on top; to replace them you must use `clearAndSetSemantics { }` |
-| A `clickable` Row automatically merges all child text | It only merges readable text within the clickable scope; complex structures still need explicit `mergeDescendants = true` |
-| `contentDescription` can be set on a container to replace all text | Once provided it replaces child announcements, and incomplete information is harder to understand |
-| `testTag` improves accessibility | Test tags do not participate in screen reading; the two purposes should be configured separately |
-| Using `Assertive` for `liveRegion` is more "timely" | It interrupts the current announcement; use it only for critical events such as errors, and `Polite` for routine changes |
-
-## 6. Self-Check List
-
-- [ ] You can distinguish the responsibilities of `contentDescription` and `semantics { }`, and know what to pass for decorative icons.
-- [ ] You can explain what problems `mergeDescendants` and `clearAndSetSemantics` each solve.
-- [ ] You can add `heading()` to titles, `stateDescription` to states, and `liveRegion` to dynamic content.
-- [ ] You can write a `CustomAccessibilityAction` that returns `true` after handling the action successfully.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Return `true` when the action was handled. Keep the visible UI complete as well; custom actions supplement the screen, they do not replace a reachable control for users who do not open the accessibility menu.

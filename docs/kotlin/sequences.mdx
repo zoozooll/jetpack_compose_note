@@ -5,158 +5,42 @@ sidebar_label: "Lazy Sequences"
 description: "Explains Sequence's lazy evaluation, the boundary between intermediate and terminal operations, and at what size a sequence actually becomes slower."
 ---
 
-# Lazy Sequences
+A `Sequence` is a lazy stream of values. Operations on a sequence describe work; they do not process elements until a later step asks for a result. That is **lazy evaluation**. A `List` pipeline is eager: each step usually walks the whole collection and may allocate a new list.
 
-> Home entry: **Lazy Sequences — generateSequence, asSequence, and avoiding intermediate collections for large data**
+## Lazy evaluation
 
-## 1. Core Conclusions
-
-1. Intermediate operations on `Sequence` (`map`, `filter`, `flatMap`) only **record** transformations and do not execute them; evaluation happens element by element in a pipeline once a terminal operation (`toList`, `first`, `count`, `sum`, `forEach`) is encountered.
-2. The biggest gain from laziness is **short-circuiting**: `asSequence().map { }.first { }` processes only up to the first element that satisfies the condition, whereas the `Iterable` version maps the whole list first.
-3. Sequences are not a silver bullet that is always faster: with few elements (within a few dozen), the lambda calls and iterator overhead of a sequence exceed the allocation cost of intermediate collections, **so use `Iterable` directly for small collections**.
-
-## 2. How It Works
-
-### Differences in Evaluation Models
-
-| Dimension | `Iterable` / `List` operations | `Sequence` operations |
-| --- | --- | --- |
-| Evaluation timing | Immediate; each operator produces a new collection | Lazy; triggered only by a terminal operation |
-| Intermediate collections | One per step, N in total | 0; elements flow through the pipeline one by one |
-| Short-circuiting | None (`first` only runs after everything is computed) | Yes (stop as soon as found) |
-| Repeated traversal | Yes, results are cached | Re-evaluated on every terminal operation |
-| Infinite data | Not supported | Supported (with `generateSequence` / `sequence {}`) |
-| Overhead with few elements | Allocates collections | Iterator + lambda calls, potentially slower |
-
-### How the Pipeline Flows
-
-The execution order of `list.asSequence().map { it * 2 }.filter { it > 4 }.first()` is not "map everything first, then filter everything", but a **per-element vertical flow**: take element 1 → `map` → `filter` → not satisfied → take element 2 → … until `first` gets a result and stops immediately.
-
-This explains why short-circuiting terminal operations such as `first` / `take` / `any` / `find` benefit most from sequences; while `toList` / `sorted` need the full result, and a sequence can only save intermediate collections, not the traversal.
-
-### Ways to Create a Sequence
-
-| Way | Syntax | When it fits |
-| --- | --- | --- |
-| Collection conversion | `list.asSequence()` | Existing collection that needs lazy chaining |
-| Generator function | `generateSequence(seed) { next -> ... }` | Recurrence relation; returning `null` ends it |
-| Generator function (no seed) | `generateSequence { nextValue() }` | Fetch the next value per call; returning `null` ends it |
-| Builder | `sequence { yield(1); yieldAll(...) }` | Need `suspend`-style segmented emission |
-| Range | `(1..10).asSequence()` | Lazy processing of numeric ranges |
-
-`generateSequence` must be able to **terminate by returning `null`**, otherwise it is an infinite sequence; an infinite sequence can only end with a short-circuiting terminal operation, and `toList()` will directly OOM.
-
-### When to Switch Back to Iterable
-
-The criteria can be quantified:
-
-| Scenario | Recommendation |
-| --- | --- |
-| Chained operations ≥ 2 steps and more than about 1000 elements | `asSequence()` |
-| Need short-circuiting (`first` / `take` / `any`) | `asSequence()` |
-| Infinite source or lazy reading (large file line by line) | Must use `Sequence` |
-| Fewer than 100 elements and only 1–2 operations | Use collection operators directly |
-| Chained result will be traversed multiple times | Call `toList()` first to convert back, avoiding recomputation |
-
-## 3. Execution Flowchart
-
-```mermaid
-flowchart TD
-    A["Build a sequence via asSequence or generateSequence"] --> B["Register intermediate operations map filter flatMap"]
-    B --> C{"Hit a terminal operation?"}
-    C -- "No" --> B
-    C -- "Yes" --> D["Pull the next element from the source"]
-    D --> E["Pass through each intermediate operation in order"]
-    E --> F{"Is the terminal operation satisfied?"}
-    F -- "Yes, e.g. first found the target" --> G["Stop immediately; remaining elements are not processed"]
-    F -- "No" --> H{"Any elements left in the source?"}
-    H -- "Yes" --> D
-    H -- "No" --> I["Finish and return the result"]
-    G --> I
-```
-
-## 4. Code: From Problematic to Correct
-
-Counterexample: using a chain of collection operations on huge data, where each operator builds a complete intermediate collection.
+`asSequence()` wraps an existing collection. `generateSequence` produces values from a seed or a supplier, and can be infinite until a later step stops it. Intermediate steps pull one element at a time through the chain. This is sometimes called vertical evaluation: one item is mapped, filtered, and tested before the next item is read.
 
 ```kotlin
-// Counterexample: all three intermediate collections are created, and every element is processed before first
-fun firstActiveAdmin(users: List<User>): User? =
-    users
-        .filter { it.active }        // collection 1: all active users
-        .map { it.toProfile() }      // collection 2: all profile objects
-        .filter { it.isAdmin }       // collection 3: all admins
-        .firstOrNull()               // only the first is needed; all previous work was wasted
-
-// Counterexample: use map to build 100k objects before finding the maximum
-val maxLength = lines.map { it.toRecord() }.maxByOrNull { it.length }
+val firstLongName = users.asSequence()
+    .map { it.name }
+    .filter { it.length > 8 }
+    .first()
 ```
 
-Positive example 1: `asSequence` lets the pipeline short-circuit and processes only up to the first element that satisfies the condition.
+If the first matching name appears early, later users are never mapped or filtered. The same `List` chain would map every user, then filter the new list, then take the first match.
+
+`generateSequence` is the right source when values are produced on demand, including unbounded series. Always bound an infinite sequence with a stopping operation such as `take` or `first`.
+
+## Intermediate and terminal operations
+
+An **intermediate** operation returns another `Sequence` and does not start processing by itself. Examples include `map`, `filter`, `take`, `drop`, `distinct`, and `flatMap`. `sorted` is also intermediate, but it is stateful: it must read the whole upstream sequence before it can emit ordered values.
+
+A **terminal** operation consumes the sequence and produces a non-sequence result. Examples include `toList`, `first`, `count`, `any`, `forEach`, `fold`, and `joinToString`. Nothing in the pipeline runs until a terminal operation is called.
 
 ```kotlin
-// Positive: zero intermediate collections; stop at the first match
-fun firstActiveAdmin(users: List<User>): User? =
-    users.asSequence()
-        .filter { it.active }
-        .map { it.toProfile() }      // only elements that pass filter are converted
-        .firstOrNull { it.isAdmin }
-
-// Reading a large file line by line: sequences are lazy by nature, no need to load the whole file into memory
-fun grepLargeFile(path: String, keyword: String): List<String> =
-    File(path).useLines { lines ->
-        lines.filter { it.contains(keyword) }
-            .take(20)                // take at most 20; later lines are never read
-            .toList()
-    }
-
-// When only the first few results are needed, take ends the upstream early
-val topThree = (1..1_000_000).asSequence()
-    .map { it * it }
-    .filter { it % 7 == 0 }
+val names = generateSequence(1) { it + 1 }
+    .map { "item-$it" }
     .take(3)
     .toList()
 ```
 
-Positive example 2: `generateSequence` expresses recurrences and infinite sequences, terminated by `null`.
+`map` and `take` only build the pipeline. `toList` pulls three values and stops. Reusing a sequence is allowed only if the source can be traversed again; a sequence created from a one-shot iterator cannot.
 
-```kotlin
-// With seed: start at 1 and keep doubling; return null once it exceeds 1000 to stop
-val powers = generateSequence(1) { if (it < 1000) it * 2 else null }.toList()
-// [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+## When a sequence becomes slower
 
-// No seed: pull the next value each time; return null when unavailable
-fun readTokens(reader: BufferedReader): List<String> =
-    generateSequence { reader.readLine() }
-        .filter { it.isNotBlank() }
-        .take(100)
-        .toList()
+Sequences add per-element overhead: iterator objects, extra lambda calls, and less opportunity for collection-specific optimizations. On a small input, that overhead often exceeds the cost of one or two intermediate lists. In that range, eager `List` operations are usually faster.
 
-// Fibonacci: a classic recurrence, carrying two states with a Pair
-val fib = generateSequence(0 to 1) { (a, b) -> b to a + b }
-    .map { it.first }
-    .take(10)
-    .toList()
-```
+A sequence tends to win when the collection is large, the pipeline has several transforming steps that would each allocate a list, or a short-circuiting terminal such as `first`, `any`, or `take` can stop early. There is no universal size cutoff. Tens of elements often favor eager collections. Thousands of elements with a multi-step or short-circuiting pipeline often favor sequences. Measure the actual pipeline if performance matters.
 
-## 5. Common Pitfalls
-
-| Misconception | Fact |
-| --- | --- |
-| Sequences are always faster than collection operations | For small collections the iterator and lambda call overhead is higher; collection operations are more economical with few elements |
-| Sequences cache computed results | They do not cache; every terminal operation re-evaluates. Call `toList()` first if you need to traverse multiple times |
-| An infinite `generateSequence` can still call `toList()` | It keeps evaluating until OOM; infinite sequences can only end with short-circuiting terminal operations like `take` / `first` |
-| You can call `suspend` functions inside a sequence | No; `Sequence` is not a coroutine builder. For suspension use the `sequence {}` builder or Flow |
-| After `asSequence()`, `sorted` is lazy too | `sorted` is a **stateful** operation and must buffer all elements to sort, still O(n) memory |
-| `map` on a sequence always runs before `filter` | Order is determined by the chain as written; `filter` then `map` avoids needless transformations, while `map` then `filter` does extra work |
-
-## 6. Self-Test Checklist
-
-- [ ] I can list the intermediate and terminal operations of `Sequence` and explain what "lazy" actually delays.
-- [ ] I can give an example of the short-circuiting benefit of sequences: what extra work does the collection version do for the same `firstOrNull`?
-- [ ] I can write both seed and no-seed usages of `generateSequence` and explain their termination conditions.
-- [ ] I can give concrete criteria for "do not use sequences for small collections" and explain why.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Use `asSequence` for large or short-circuiting collection pipelines. Use `generateSequence` for on-demand or potentially infinite production. Keep ordinary collection operators for small, fully consumed lists where clarity and eager speed matter more.

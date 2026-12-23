@@ -5,166 +5,62 @@ sidebar_label: "CookieJar"
 description: "Explains OkHttp's cookie behavior through CookieJar's two callbacks, plus an in-memory implementation and the PersistentCookieJar persistence approach."
 ---
 
-# CookieJar
+OkHttp does not store cookies unless you install a `CookieJar`. The default is `CookieJar.NO_COOKIES`: `Set-Cookie` headers are ignored, and later requests do not send a `Cookie` header. Session APIs that rely on cookies need an explicit jar on the singleton client.
 
-> Home entry: **CookieJar — in-memory and persistent cookies, and the PersistentCookieJar approach**
+## Two `CookieJar` callbacks
 
-## 1. Core Takeaways
+`saveFromResponse(url, cookies)` runs after OkHttp parses `Set-Cookie` from a response. The `url` is the response URL. The list contains decoded `Cookie` objects, including name, value, domain, path, expiry, `secure`, and `httpOnly`.
 
-1. OkHttp **does not store any cookies by default**: `OkHttpClient`'s `cookieJar` defaults to `CookieJar.NO_COOKIES`—`loadForRequest` returns an empty list and `saveFromResponse` does nothing. To keep a session, you must implement your own jar or pull in a library.
-2. The whole interaction lives in `BridgeInterceptor`: before sending a request it calls `loadForRequest(url)` and joins the result into one line, `Cookie: a=1; b=2`; after the response comes back it calls `saveFromResponse(url, cookies)`, where the cookie list comes from parsing each `response.headers("Set-Cookie")` entry with `Cookie.parse(url, header)`.
-3. For persistence, prefer the mature `PersistentCookieJar` (`com.github.franmontiel:PersistentCookieJar`, built on `SharedPreferences` + `SerializableCookie`). If you write your own persistence, you must handle domain/path matching, `expiresAt` expiry cleanup, and multi-process synchronization.
-
-## 2. How It Works
-
-The interface has only two methods and no default implementation:
+`loadForRequest(url)` runs before a request is sent. Return the cookies that match that URL. OkHttp serializes them into the `Cookie` request header. Return an empty list when nothing matches.
 
 ```kotlin
 interface CookieJar {
-  fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>)
-  fun loadForRequest(url: HttpUrl): List<Cookie>
-
-  companion object {
-    @JvmField val NO_COOKIES: CookieJar = ...   // Default value
-  }
+    fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>)
+    fun loadForRequest(url: HttpUrl): List<Cookie>
 }
 ```
 
-An in-memory implementation usually centers on a `ConcurrentHashMap<String, List<Cookie>>` keyed by `url.host`. The difficulty is not storing and retrieving, but the **matching rules**: whether a cookie should be sent to a given URL is decided jointly by `domain`, `path`, `secure`, and `expiresAt`, and OkHttp already wraps this as `Cookie.matches(url)`.
+Matching is the jar's job. A correct loader honors domain, path, `secure` (HTTPS only), and expiry. `Cookie.matches(url)` implements those checks.
 
-`Cookie` fields and their HTTP semantics:
+`BridgeInterceptor` is what invokes the jar. If you also set a `Cookie` header yourself, you can duplicate or override jar behavior; prefer one source of truth.
 
-| Field | Type | Meaning |
-| --- | --- | --- |
-| `name` / `value` | `String` | Key-value pair; `value` may be an empty string |
-| `expiresAt` | `Long` | Absolute expiry time in milliseconds; `Cookie.MAX_DATE` means a session cookie |
-| `domain` | `String` | Scope; when `hostOnly` is true it must be an exact host name |
-| `path` | `String` | Path prefix, defaulting to the directory part of the request path |
-| `secure` | `Boolean` | Sent over HTTPS only, corresponding to the `Secure` attribute |
-| `httpOnly` | `Boolean` | Readable by the server only, corresponding to `HttpOnly`; OkHttp only records it and does not block access beyond JS |
-| `persistent` | `Boolean` | `expiresAt != MAX_DATE`, determines whether it can be persisted |
-| `hostOnly` | `Boolean` | Corresponds to `Set-Cookie` without a `Domain` attribute |
+## In-memory implementation
 
-Capability comparison of the options:
-
-| Option | Survives process restart | Extra dependency | Suitable for |
-| --- | --- | --- | --- |
-| `CookieJar.NO_COOKIES` | No | None | Pure token auth, no session |
-| Custom in-memory `CookieJar` | No | None | Keeping a session within a single app launch |
-| Custom SharedPreferences storage | Yes | None | When you need to handle serialization and expiry cleanup yourself |
-| `PersistentCookieJar` | Yes | `com.github.franmontiel:PersistentCookieJar` | Reliable persistence with configurable clearing policy |
-| `CookieManager` (WebView) | Yes | None | When login state must be shared with WebView |
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Initiate request"] --> B["BridgeInterceptor calls loadForRequest"]
-    B --> C{"Matching unexpired cookie found"}
-    C -->|"Yes"| D["Join into Cookie request header"]
-    C -->|"No"| E["Send without Cookie header"]
-    D --> F["Send to server"]
-    E --> F
-    F --> G["Receive response headers Set-Cookie"]
-    G --> H["Cookie.parse url header for each entry"]
-    H --> I{"parse returns null"}
-    I -->|"Yes"| J["Discard invalid cookie"]
-    I -->|"No"| K["saveFromResponse writes to storage"]
-    K --> L["Filtered by domain path secure for next use"]
-```
-
-## 4. Code: From the Problematic Approach to the Correct Approach
-
-Counter-example: manually concatenating the `Cookie` header, storing in a plain mutable list, doing no domain/path validation at all, and never cleaning up expired entries.
+An in-memory jar keeps cookies in a process-local collection. It is enough for a single session that may die with the process.
 
 ```kotlin
-// Counter-example: manually maintained cookies leak across domains and are not thread-safe
-object BadCookieStore {
-    private val all = mutableListOf<String>()   // Global singleton + not thread-safe
+class InMemoryCookieJar : CookieJar {
+    private val store = mutableListOf<Cookie>()
 
-    fun intercept(chain: Interceptor.Chain): Response {
-        val request = chain.request().newBuilder()
-            .header("Cookie", all.joinToString("; "))   // Sends every domain's cookies to every domain
-            .build()
-        val response = chain.proceed(request)
-        response.headers("Set-Cookie").forEach { all += it.substringBefore(";") }
-        return response
-    }
-}
-```
-
-Correct example 1: an in-memory `CookieJar` grouped by host with strict matching via `matches`.
-
-```kotlin
-// Correct example 1: in-memory CookieJar, sufficient and thread-safe
-class MemoryCookieJar : CookieJar {
-    private val store = ConcurrentHashMap<String, List<Cookie>>()
-
+    @Synchronized
     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-        if (cookies.isEmpty()) return
-        val merged = (store[url.host].orEmpty() + cookies)
-            .associateBy { it.name }        // For duplicate names, the latest cookie wins
-            .values
-            .filter { it.expiresAt > System.currentTimeMillis() }
-        store[url.host] = merged
+        cookies.forEach { incoming ->
+            store.removeAll { it.name == incoming.name && it.domain == incoming.domain && it.path == incoming.path }
+            if (incoming.expiresAt > System.currentTimeMillis()) store.add(incoming)
+        }
     }
 
+    @Synchronized
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
         val now = System.currentTimeMillis()
-        return store.values.flatten().filter { it.matches(url) && it.expiresAt > now }
+        store.removeAll { it.expiresAt <= now }
+        return store.filter { it.matches(url) }
     }
 }
 
 val client = OkHttpClient.Builder()
-    .cookieJar(MemoryCookieJar())
+    .cookieJar(InMemoryCookieJar())
     .build()
 ```
 
-Correct example 2: use `PersistentCookieJar` for persistence and sync with WebView's `CookieManager`.
+Synchronize access: dispatcher threads call the jar concurrently. Replace cookies with the same name, domain, and path so updates from `Set-Cookie` take effect. Drop expired entries on load.
 
-```kotlin
-// Correct example 2: persist cookies to disk so the login state survives app restarts
-val persistentJar = PersistentCookieJar(
-    SetCookieCache(),
-    SharedPrefsCookiePersistor(context)
-)
+## `PersistentCookieJar` persistence approach
 
-val client = OkHttpClient.Builder()
-    .cookieJar(persistentJar)
-    .build()
+Process death clears an in-memory jar, so the next launch looks logged out even if the server session is still valid. Persistence writes cookies to disk and reloads them at startup.
 
-// Logout: clear both OkHttp and WebView to avoid a leftover login state
-fun logout() {
-    persistentJar.clear()
-    CookieManager.getInstance().removeAllCookies(null)
-}
+The usual design is still a `CookieJar`: `saveFromResponse` updates memory **and** durable storage; `loadForRequest` reads memory that was hydrated from disk. Store only what `Cookie` needs to round-trip, and honor expiry when reading back.
 
-// When sharing the login state with WebView, write cookies obtained by OkHttp into WebView
-fun syncToWebView(url: String) {
-    persistentJar.loadForRequest(url.toHttpUrl()).forEach {
-        CookieManager.getInstance().setCookie(url, "${it.name}=${it.value}")
-    }
-}
-```
+A widely used third-party implementation is `PersistentCookieJar` (for example from the `PersistentCookieJar` library). It combines an in-memory `CookieCache` with a `CookiePersistor` backed by `SharedPreferences`. Install it with `cookieJar(...)` on the same singleton client. Clear persisted cookies on logout; otherwise the next user of the device inherits the previous session.
 
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Assuming OkHttp saves cookies automatically | The default is `CookieJar.NO_COOKIES` and not a single cookie is stored; the login state only "seems fine" because it relies on a token |
-| Using `response.header("Set-Cookie")` to read cookies | One response may contain several `Set-Cookie` headers; you must use `response.headers("Set-Cookie")` to get all of them |
-| Storing by host alone is enough | You also must validate the `path` prefix and `secure` (HTTP requests must not carry Secure cookies); `Cookie.matches(url)` already implements these rules |
-| Not persisting `expiresAt` | If the server-provided expiry is lost, cookies either never expire or vanish on restart; you must serialize `expiresAt` and `hostOnly` |
-| Thinking clearing the cache clears cookies | The two stores are independent; `cache.evictAll()` does not touch cookies, and logout requires an explicit `clear()` |
-| Sharing one SharedPreferences across processes | File-level locks do not span processes and writes overwrite each other; for multi-process scenarios prefer MMKV or server-side sessions |
-
-## 6. Self-Check List
-
-- [ ] Can state that `CookieJar.NO_COOKIES` is the default and what OkHttp's default of not storing cookies implies.
-- [ ] Know which interceptor writes cookies into the request header and which header they are parsed from.
-- [ ] Can implement a thread-safe in-memory `CookieJar` and filter by domain and path using `Cookie.matches(url)`.
-- [ ] Can list the fields that must be saved when persisting (name / value / domain / path / expiresAt / secure / hostOnly).
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Whether you write the jar yourself or use `PersistentCookieJar`, keep one jar for the process. A new jar per request never accumulates a session.

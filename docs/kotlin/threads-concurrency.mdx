@@ -5,216 +5,46 @@ sidebar_label: "Threads & Concurrency Tools"
 description: "Explains @Volatile's visibility guarantee and atomicity gap, the bytecode differences between synchronized and @Synchronized, and the coroutine-side trade-off of Mutex / Semaphore suspending instead of blocking."
 ---
 
-# Threads & Concurrency Tools
+Shared mutable state needs two separate guarantees. **Visibility** means a write on one thread becomes visible to a later read on another thread. **Atomicity** means a compound update, such as read-modify-write, cannot interleave with another update. Kotlin and the JVM offer different tools for those guarantees.
 
-> Home entry: **Threads & Concurrency Tools — @Volatile, synchronized, AtomicXxx, Mutex / Semaphore**
+## `@Volatile`: visibility without atomicity
 
-## 1. Core Takeaways
-
-1. `@Volatile` only guarantees **visibility and forbids instruction reordering**; it does not guarantee atomicity of compound operations. `count++` is still a three-step "read-modify-write", so under multithreading updates are inevitably lost.
-2. `synchronized(lock) { }` is a Kotlin inline function that compiles to the equivalent of a Java synchronized block; `@Synchronized` on a method locks on `this` (or the class). Both **block the thread**, so using them inside coroutines will tie up the thread.
-3. On the coroutine side, prefer `Mutex` (`withLock`) and `Semaphore` (`withPermit`): they **suspend** rather than block, so waiting does not occupy a thread. Note however that `Mutex` is **not reentrant** and only protects code that uses the same `Mutex` instance.
-
-## 2. How It Works
-
-### 1. The Three Levels of Guarantees
-
-| Guarantee | Provided by | Notes |
-| --- | --- | --- |
-| Visibility | `@Volatile`, `synchronized`, atomic classes | A write by one thread is visible to other threads |
-| Atomicity | `AtomicXxx`, `synchronized`, locks | The whole "read-modify-write" cannot be interrupted |
-| Ordering | `@Volatile`, locks | Prevents reordering by the compiler and CPU |
-
-`@Volatile` only covers the first and third items. Its most common correct use is as a **status flag**: one thread writes `running = false`, and a loop in another thread sees it promptly. Using `@Volatile` for a counter is wrong, because `++` is not an atomic operation.
-
-### 2. Kotlin Concurrency Tools Comparison
-
-| Tool | Package | Blocks thread? | Reentrant | Use case |
-| --- | --- | --- | --- | --- |
-| `@Volatile` | `kotlin.jvm` | No | N/A | Status flags, instance fields of double-checked locking |
-| `synchronized(lock) { }` | `kotlin` (stdlib) | Yes | Yes (monitor-based) | Short critical sections, compound operations that must be atomic |
-| `@Synchronized` | `kotlin.jvm` | Yes | Yes | The entire method is a critical section |
-| `AtomicInteger` / `AtomicReference` | `java.util.concurrent.atomic` | No (CAS spin) | N/A | Counters, lock-free state updates |
-| `kotlinx.coroutines.sync.Mutex` | coroutines | No (suspends) | **No** | Mutual exclusion for shared resources inside coroutines |
-| `kotlinx.coroutines.sync.Semaphore` | coroutines | No (suspends) | N/A | Limiting concurrency, e.g. at most 3 concurrent requests |
-| `Dispatchers.Default` / `IO` | coroutines | — | — | Decide which thread pool runs the work; does not solve races |
-
-The second parameter of `Semaphore(permits, acquiredPermits)` lets the initial number of acquired permits be nonzero, which is useful for "reserve first, release later" scenarios.
-
-### 3. Semantic Differences Between synchronized and Mutex
-
-`synchronized` is a JVM monitor: when the lock is unavailable the thread enters the `BLOCKED` state, and the thread is **suspended at the OS level** and cannot be reused to run other coroutine tasks. Blocking on `Dispatchers.Default` (thread count = CPU cores, at least 2) can easily clog the entire thread pool.
-
-`Mutex` is a coroutine primitive: when the lock is unavailable the current coroutine **suspends**, and the thread immediately goes back to running other tasks; once the lock is released the coroutine resumes. Therefore, accessing shared resources inside coroutines should prefer `Mutex`.
-
-However, one pitfall of `Mutex` is that it is **not reentrant**: calling `withLock` again from the same coroutine deadlocks (it does not recognize "I already hold the lock"). `synchronized`, by contrast, is reentrant; this is a behavioral difference, not a bug.
-
-### 4. Default Thread Pool Parameters
-
-| Dispatcher | Parallelism | When to use |
-| --- | --- | --- |
-| `Dispatchers.Default` | `max(2, CPU cores)` | CPU-intensive computation |
-| `Dispatchers.IO` | 64 (configurable via `kotlinx.coroutines.io.parallelism`) | Blocking IO |
-| `Dispatchers.Main` | 1 (main thread) | UI updates |
-| `Dispatchers.Unconfined` | No thread switch | Tests and special cases; use with caution |
-
-So "launching 100 coroutines on `Dispatchers.Default` gives 100-way parallelism" is wrong: real parallelism is limited by the number of threads, and excess coroutines queue up.
-
-## 3. Execution Flow Diagram
-
-```mermaid
-flowchart TD
-    A["Multiple coroutines need to access the same shared state"] --> B{"Is this inside a coroutine?"}
-    B -- "Yes" --> C{"Could the wait be long?"}
-    C -- "Possibly long" --> D["Mutex.withLock suspends the wait, the thread runs other tasks"]
-    C -- "Very short critical section" --> E["synchronized is fine, but remember it blocks the thread"]
-    B -- "No, plain JVM threads" --> F{"Is the operation a single variable read/write?"}
-    F -- "Yes, and only visibility is needed" --> G["@Volatile is enough"]
-    F -- "Yes, but counting or CAS is needed" --> H["AtomicInteger / AtomicReference"]
-    F -- "No, multi-step compound operation" --> I["synchronized or an explicit lock"]
-    D --> J["Automatically released when the critical section ends"]
-    E --> J
-    G --> K["Note: cannot be used for compound operations like count++"]
-    H --> J
-    I --> J
-```
-
-## 4. Code: From Problematic to Correct
-
-### Anti-pattern 1: Using @Volatile as a counter
+`@Volatile` makes reads and writes of that property visible across threads. A write happens-before a later volatile read of the same property. This is enough for a simple flag that one thread sets and another thread polls.
 
 ```kotlin
-// Anti-pattern: @Volatile does not guarantee atomicity; count++ is a three-step read-modify-write
-class Counter {
-    @Volatile
-    var count = 0
+@Volatile
+var cancelled: Boolean = false
+```
 
-    fun inc() {
-        count++   // Under multithreading updates are lost; the result is less than threads x loop count
-    }
+`@Volatile` does **not** make compound operations atomic. `count++` still reads, adds one, and writes. Two threads can both read the same old value and both write the same next value, losing an update. Volatile also does not protect an invariant that spans several fields. Use an atomic type such as `AtomicInteger` for a single counter, or a lock when several fields must change together.
+
+## Bytecode differences: `synchronized` and `@Synchronized`
+
+`synchronized(lock) { ... }` is a Kotlin inline function. It compiles to a monitor block: `monitorenter` on entry and `monitorexit` on every exit path, including exceptions. The lock object is explicit, so you can lock on a private field rather than on `this`.
+
+`@Synchronized` is the JVM method annotation equivalent to Java's `synchronized` method. The compiler sets the method's `ACC_SYNCHRONIZED` flag. The JVM acquires the monitor when the method is entered and releases it when the method returns. An instance method locks on the instance. A companion or static method locks on the class object.
+
+```kotlin
+fun increment() {
+    synchronized(lock) { count++ }
+}
+
+@Synchronized
+fun reset() {
+    count = 0
 }
 ```
 
-### Anti-pattern 2: Using synchronized for a long wait inside a coroutine
+The bytecode difference matters: a `synchronized` block uses explicit monitor instructions around selected statements, while `@Synchronized` locks the entire method on `this` or the class. Prefer a private lock object and the smallest critical section that preserves the invariant. Do not call suspending functions while holding a monitor.
+
+## `Mutex` and `Semaphore`: suspend instead of block
+
+`Mutex` is the coroutine counterpart of a mutual-exclusion lock. `withLock` suspends the coroutine if another coroutine holds the mutex. The thread is released to run other work. `Semaphore` suspends until a permit is available, which limits how many coroutines enter a region at once.
 
 ```kotlin
-// Anti-pattern: calling a suspending function or slow IO inside the critical section blocks the whole thread
-suspend fun fetch() {
-    synchronized(lock) {
-        val data = api.load()   // Still holds the monitor lock while suspended
-        cache = data
-    }
+mutex.withLock {
+    cache[key] = value
 }
 ```
 
-### Good Pattern 1: Use @Volatile for a status flag
-
-```kotlin
-// Only needing "another thread sees the stop signal promptly" is enough reason for @Volatile
-class Worker : Runnable {
-    @Volatile
-    private var running = true
-
-    fun stop() { running = false }   // A single boolean assignment is atomic
-
-    override fun run() {
-        while (running) {             // Each iteration reads the latest value, never cached
-            doWork()
-        }
-    }
-}
-```
-
-### Good Pattern 2: Use atomic classes for counting and state updates
-
-```kotlin
-// Atomic classes use CAS to make the whole read-modify-write atomic without blocking threads
-class Stats {
-    private val count = AtomicInteger(0)
-    private val maxValue = AtomicInteger(0)
-    private val state = AtomicReference(State.IDLE)
-
-    fun inc() = count.incrementAndGet()
-
-    fun transitTo(next: State): Boolean =
-        state.compareAndSet(state.get(), next)   // Failure means someone else changed it first
-
-    // When the new value depends on the old one, use updateAndGet; it retries internally
-    fun keepMax(v: Int) = maxValue.updateAndGet { current -> maxOf(current, v) }
-}
-```
-
-### Good Pattern 3: Use synchronized for compound operations
-
-```kotlin
-class Account(private var balance: Long) {
-
-    // The check and deduction must be a single atomic operation, otherwise concurrent calls can overdraw
-    fun withdraw(amount: Long): Boolean = synchronized(this) {
-        if (balance >= amount) {
-            balance -= amount
-            true
-        } else {
-            false
-        }
-    }
-
-    // Method-level synchronization; the lock object is this
-    @Synchronized
-    fun deposit(amount: Long) {
-        balance += amount
-    }
-}
-```
-
-### Good Pattern 4: Protect shared state with Mutex inside coroutines
-
-```kotlin
-class Cache {
-    private val mutex = Mutex()
-    private val map = mutableMapOf<String, String>()
-
-    suspend fun get(key: String): String = mutex.withLock {
-        // withLock always unlocks in a finally block, so locks are never leaked on exceptions
-        map[key] ?: loadFromDisk(key).also { map[key] = it }
-    }
-}
-```
-
-Note that the lambda passed to `withLock` is `suspend`, so you can safely call suspending functions inside it — that is exactly where it beats `synchronized`.
-
-### Good Pattern 5: Limit concurrency with Semaphore
-
-```kotlin
-// At most 3 download tasks at once; other coroutines suspend waiting for a permit
-private val semaphore = Semaphore(permits = 3)
-
-suspend fun download(url: String): ByteArray =
-    semaphore.withPermit {
-        // The permit is returned whether it succeeds or throws
-        api.fetchBytes(url)
-    }
-```
-
-`Mutex` has one more rule that differs from `synchronized`: it is **not reentrant**, so calling `withLock` again from the same coroutine deadlocks. Therefore split the logic into two layers: a public method that takes the lock and internal methods that do not.
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| `@Volatile` guarantees thread safety | It only guarantees visibility and forbids reordering; compound operations still need locks or atomic classes |
-| `synchronized` is equally safe inside coroutines | It blocks threads instead of suspending coroutines; suspending calls inside the critical section tie up the thread |
-| `Mutex` is reentrant like `synchronized` | `Mutex` is not reentrant; calling `withLock` again from the same coroutine deadlocks |
-| Atomic classes are faster than locks in every scenario | Under high contention, CAS spinning can cost more than locks; locks are better for complex critical sections |
-| `Dispatchers.Default` parallelism equals the number of coroutines | Parallelism equals the number of threads; excess coroutines wait in a queue |
-
-## 6. Self-Check Checklist
-
-- [ ] Can accurately state which two guarantees `@Volatile` provides and which one is missing.
-- [ ] Can compare `synchronized` and `Mutex.withLock` on "blocking vs suspending" and describe the consequences.
-- [ ] Knows that `Mutex` is not reentrant and can show how to split out internal methods.
-- [ ] Can explain where the default parallelism of `Dispatchers.Default` and `Dispatchers.IO` comes from.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+The trade-off is deliberate. A thread lock blocks the worker thread while waiting. A mutex or semaphore suspends only the coroutine, which is cheaper when many tasks wait and dispatchers are shared. These primitives must be used from coroutines, and a default `Mutex` is not reentrant. Use `@Volatile` for a visible flag, atomics for a single counter, `synchronized` or `@Synchronized` for short blocking critical sections, and `Mutex` or `Semaphore` when coroutine code must wait without blocking a thread.

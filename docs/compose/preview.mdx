@@ -5,186 +5,50 @@ sidebar_label: "@Preview"
 description: "Use repeatable @Preview annotations to cover dark mode, large fonts, and multiple devices, feed sample data in batches with PreviewParameter, and see changes instantly with Live Edit."
 ---
 
-# @Preview
+`@Preview` renders a composable in Android Studio without launching the full app. The annotation is repeatable, so one preview function can emit several configurations. `PreviewParameter` feeds a sequence of sample values into that function. Live Edit applies many code changes to a running preview immediately. Together they cover theme, font scale, device size, and data variety while the layout is still cheap to change.
 
-> Home entry: **@Preview — multi-device previews, PreviewParameter parameterized samples, and Live Edit real-time preview**
+## Repeatable @Preview for dark mode, fonts, and devices
 
-## 1. Core Conclusions
-
-1. `@Preview` is a **repeatable annotation**; writing several on the same function gives you multiple variants in the preview panel (light/dark, phone/tablet, different languages). Use `group` to put them in one group; they will be collapsed in the panel.
-2. Preview functions must have no business dependencies: no `ViewModel`, no requests, no disk reads. All data is injected via `@PreviewParameter`, using a `PreviewParameterProvider` that provides four kinds of samples: normal, empty, very long, and error.
-3. Previews can render only if the component is **stateless and constructible**. If you can't write a preview, it usually means the component's state is too tightly coupled—that is itself a design signal, not a problem with the preview tool.
-
-## 2. How It Works
-
-### 2.1 Common Parameters
-
-| Parameter | Example | Purpose |
-| --- | --- | --- |
-| `name` | `name = "Dark"` | Name shown in the panel |
-| `group` | `group = "Theme"` | Group and collapse to avoid too many variants |
-| `showBackground` | `showBackground = true` | Draws a background; otherwise a transparent background is hard to see |
-| `backgroundColor` | `0xFF121212` | Custom background color, long ARGB |
-| `uiMode` | `Configuration.UI_MODE_NIGHT_YES` | Dark mode |
-| `widthDp` / `heightDp` | `widthDp = 320` | Canvas size, for testing narrow-screen overflow |
-| `fontScale` | `fontScale = 1.5f` | Large-font accessibility scenario |
-| `locale` | `locale = "en-rUS"` | Multi-language text length |
-| `device` | `device = Devices.PIXEL_7` | Specific device frame and status bar |
-| `showSystemUi` | `showSystemUi = true` | Include status bar and navigation bar to check insets |
-| `apiLevel` | `apiLevel = 34` | API level used for rendering |
-
-### 2.2 Three Layers of Preview Strategy
-
-| Layer | Goal | Recommended practice |
-| --- | --- | --- |
-| Component level | Each form of a single component | One function with multiple `@Preview`s covering disabled, selected, and very long text |
-| Screen level | Whole-page visuals | Stateless `XxxContent` with fake data, plus dark and large-font variants |
-| Regression level | Prevent visual drift | Preview Screenshot Testing or Roborazzi screenshot comparison |
-
-### 2.3 How PreviewParameter Works
-
-`@PreviewParameter(provider = X::class, limit = 3)` makes the IDE render multiple preview instances by iterating over the provider's `values`. `values` is a `Sequence<T>`, and you can use `generateSequence` to build long lists. `limit` caps the count to avoid the panel getting stuck with too much data. Key point: **a preview function can have at most one `@PreviewParameter` parameter**, and the remaining parameters must be resolvable types beyond defaults—in practice, that one parameter is the only parameter allowed.
-
-### 2.4 What Live Edit Can and Cannot Do
-
-Live Edit pushes changes directly to a running preview or device while you edit code, saving you from reinstalling the APK. It supports changes inside a function body (layout, colors, properties, conditional branches), but **structural changes** (adding/modifying a function signature, adding a class, modifying a `@Composable`'s parameters) fall back to a regular recompile and need redeployment. If a change in a preview doesn't take effect, first suspect that you changed a signature.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Write a stateless Composable"] --> B["Add multiple Preview annotations"]
-    B --> C["The IDE parses the annotations and builds parameters"]
-    C --> D{"Is there a PreviewParameter"}
-    D -- "Yes" --> E["Iterate the sample values from the provider and render each one"]
-    D -- "No" --> F["Render once with defaults or no arguments"]
-    E --> G["The preview panel shows each variant"]
-    F --> G
-    G --> H["Edit the code and save"]
-    H --> I{"Is the change inside the function body"}
-    I -- "Yes" --> J["Live Edit refreshes the preview directly without reinstalling"]
-    I -- "No" --> K["Run a regular incremental build and redeploy"]
-```
-
-## 4. Code: From Problematic to Correct
-
-The bad example constructs a `ViewModel` and triggers network calls directly in the preview; the preview panel either errors out or only shows a fake empty state.
+Place `@Preview` on a `@Composable` function that takes no required arguments, or whose arguments have defaults. Repeat the annotation to add cases:
 
 ```kotlin
-// Bad: the preview depends on a ViewModel and the network, so it either fails to render or only shows a loading state
+@Preview(name = "Light", showBackground = true)
+@Preview(name = "Dark", uiMode = Configuration.UI_MODE_NIGHT_YES, showBackground = true)
+@Preview(name = "Large font", fontScale = 1.5f, showBackground = true)
+@Preview(name = "Tablet", device = Devices.PIXEL_TABLET, showBackground = true)
+@Composable
+fun NoteCardPreview() {
+    AppTheme {
+        NoteCard(title = "Shopping", body = "Milk and bread")
+    }
+}
+```
+
+`uiMode = Configuration.UI_MODE_NIGHT_YES` requests the night configuration. Wrap the preview in your theme so `isSystemInDarkTheme()` and `MaterialTheme` follow that configuration. `fontScale` multiplies text size. `device` accepts `Devices` constants or a spec string. `showBackground = true` paints the default background so light text remains visible. `locale`, `widthDp`, and `heightDp` cover language and custom sizes.
+
+Preview functions belong in the same file or in a debug source set. They must not start real network work. Pass fake state and no-op callbacks.
+
+## PreviewParameter sample batches
+
+When the composable needs a data argument, annotate that parameter with `@PreviewParameter`. Provide a `PreviewParameterProvider<T>` whose `values` sequence yields samples. The preview tool invokes the function once per value.
+
+```kotlin
+class NotePreviewProvider : PreviewParameterProvider<Note> {
+    override val values = sequenceOf(
+        Note(title = "Short", body = "One line"),
+        Note(title = "Long title that wraps onto a second line", body = "Body")
+    )
+}
+
 @Preview(showBackground = true)
 @Composable
-fun BadPreview() {
-    val viewModel: FeedViewModel = viewModel()   // The preview environment has no real dependencies
-    val state by viewModel.uiState.collectAsState()
-
-    FeedScreen(
-        items = state.items,                     // Always an empty list
-        isRefreshing = state.loading,
-        onRefresh = viewModel::refresh,
-    )
+fun NoteRowPreview(@PreviewParameter(NotePreviewProvider::class) note: Note) {
+    AppTheme { NoteRow(note) }
 }
 ```
 
-Good example 1: wrap the component in a stateless entry point and only feed data to the preview.
+`limit` on `@PreviewParameter` caps how many values render. Combine `PreviewParameter` with repeated `@Preview` annotations to cross data samples with dark mode or font scale.
 
-```kotlin
-// Good 1: only a stateless component can be constructed with arbitrary data
-@Composable
-fun FeedContent(
-    items: List<FeedItem>,
-    isRefreshing: Boolean,
-    onRefresh: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    LazyColumn(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        items(items, key = { it.id }) { item -> FeedRow(item) }
-    }
-}
+## Live Edit
 
-@Preview(name = "Normal", showBackground = true, group = "List")
-@Composable
-private fun FeedContentPreview() {
-    AppTheme {
-        FeedContent(
-            items = listOf(
-                FeedItem(1, "Jetpack Compose Recomposition", unread = true),
-                FeedItem(2, "Custom Layout in Practice", unread = false),
-            ),
-            isRefreshing = false,
-            onRefresh = {},
-        )
-    }
-}
-```
-
-Good example 2: one `PreviewParameterProvider` covers key edge cases, rendered in batches with `@PreviewParameter`.
-
-```kotlin
-// Good 2: edge-case data is maintained in one place
-class FeedSamples : PreviewParameterProvider<List<FeedItem>> {
-    override val values: Sequence<List<FeedItem>> = sequenceOf(
-        emptyList(),                                            // Empty state
-        List(3) { FeedItem(it.toLong(), "Title $it", it % 2 == 0) }, // Normal
-        List(2) { FeedItem(100L + it, "Very long title".repeat(10), false) }, // Overflow test
-    )
-}
-
-@Preview(name = "Edge-case samples", showBackground = true, group = "List")
-@Composable
-private fun FeedContentSamplesPreview(
-    @PreviewParameter(provider = FeedSamples::class, limit = 3) items: List<FeedItem>,
-) {
-    AppTheme { FeedContent(items = items, isRefreshing = false, onRefresh = {}) }
-}
-```
-
-Good example 3: use the repeatable annotation to cover dark mode, large fonts, and narrow screens at once—the three most common sources of layout drift in production.
-
-```kotlin
-// Good 3: multiple annotations on the same function produce three independent variants
-@Preview(name = "Light Normal", showBackground = true, group = "Adaptation", device = Devices.PIXEL_7)
-@Preview(
-    name = "Dark Large Font",
-    showBackground = true,
-    group = "Adaptation",
-    uiMode = Configuration.UI_MODE_NIGHT_YES,
-    fontScale = 1.5f,
-)
-@Preview(name = "Narrow 320dp", showBackground = true, group = "Adaptation", widthDp = 320, heightDp = 640)
-@Composable
-private fun ProfileHeaderPreview() {
-    AppTheme {
-        // LocalInspectionMode can be used to replace the real image loader inside a preview
-        ProfileHeader(
-            avatar = if (LocalInspectionMode.current) ColorPainter(Color.Gray) else rememberAsyncImage(),
-            name = "Lin Shen",
-            bio = "Writing a note site about Compose",
-        )
-    }
-}
-```
-
-The dependency split must be clear: annotations come from `ui-tooling-preview` (can go in `implementation`), and the renderer comes from `ui-tooling` (can only be `debugImplementation`).
-
-## 5. Common Pitfalls
-
-| Myth | Fact |
-| --- | --- |
-| "You can freely get a `ViewModel` in a preview" | Previews have no real dependency graph or network; they usually fail at construction or request time, so you must go through a stateless entry point |
-| "One preview per component is enough" | Dark mode, large fonts, narrow screens, and empty data are four high-frequency drift scenarios that need separate coverage |
-| "`@PreviewParameter` can be used on multiple parameters" | Each preview function allows at most one parameterized parameter, and it must be the one provided by the `PreviewParameterProvider` |
-| "Preview functions can take business parameters" | Apart from the `@PreviewParameter` parameter, no other parameters are allowed, otherwise the IDE cannot construct the preview |
-| "Live Edit can change any code" | Changes to function signatures, type structures, etc. still require recompiling and redeploying; only function body changes are live |
-| "`ui-tooling` can be shipped in release builds" | It is large and only used for rendering, so it can only be `debugImplementation`; only the annotation library can go into release |
-
-## 6. Self-Check Checklist
-
-- [ ] You can write three `@Preview` annotations stacked on one function, and explain what `group` does.
-- [ ] You can implement a `PreviewParameterProvider` and list the four kinds of edge-case samples it should cover.
-- [ ] You know what `LocalInspectionMode` is used for, and can give an example of replacing an image loader.
-- [ ] You can distinguish the dependency placement differences between `ui-tooling-preview` and `ui-tooling`.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Live Edit updates a running preview or a debuggable app when you change composable code, literals, and modifiers, without a full recompile in many cases. Structural changes, new files, and some signature changes still need Apply Changes or a rebuild. Keep preview functions small and deterministic so Live Edit can refresh the same surface you are editing. If a preview stops updating, rebuild once, then continue with Live Edit for incremental visual checks.

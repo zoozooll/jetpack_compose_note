@@ -5,160 +5,52 @@ sidebar_label: "Compression"
 description: "Explains OkHttp's built-in transparent gzip decompression, the right way to compress request bodies, and how Content-Encoding interacts with Content-Length."
 ---
 
-# Compression
+OkHttp can decompress gzip responses automatically and can send a compressed request body when you wrap it yourself. Response decompression is transparent when OkHttp added `Accept-Encoding`. Request compression is never automatic. `Content-Encoding` and `Content-Length` describe the bytes on the wire, which may differ from the bytes your code reads.
 
-> Home entry: **Compression — automatic gzip decompression, transparent request body compression, and Content-Encoding**
+## Transparent gzip decompression
 
-## 1. Key Takeaways
-
-1. OkHttp's `BridgeInterceptor` automatically adds `Accept-Encoding: gzip` when **you haven't manually set `Accept-Encoding`**; if the response has `Content-Encoding: gzip`, it wraps the response body with `GzipSource` and **automatically removes both `Content-Encoding` and `Content-Length`**, so `body.string()` in the business layer returns the decompressed plain text.
-2. As soon as you manually write `Accept-Encoding` (even just `gzip`), transparent decompression stops working and you must decompress yourself — this is the root cause of "the response turns into garbage".
-3. **OkHttp does not compress request bodies**; you need to write an interceptor yourself: compress the body, add `Content-Encoding: gzip`, and make `contentLength()` return the compressed byte count — otherwise the upload degrades to chunked transfer.
-
-## 2. How It Works
-
-The key logic of `BridgeInterceptor` (simplified):
+If the application does not set `Accept-Encoding`, `BridgeInterceptor` adds `Accept-Encoding: gzip`. When the response carries `Content-Encoding: gzip`, OkHttp inflates the stream before interceptors and callers above the bridge see the body. It also strips `Content-Encoding` and `Content-Length` from that decompressed response, because those headers described the compressed bytes.
 
 ```kotlin
-// Two parts: add the header before sending, decompress after receiving the response
-if (userRequest.header("Accept-Encoding") == null) {
-  requestBuilder.header("Accept-Encoding", "gzip")   // Added only when the user hasn't set it explicitly
-}
-
-var transparentGzip = false
-if (userRequest.header("Accept-Encoding") == null &&
-  response.header("Content-Encoding").equals("gzip", ignoreCase = true)) {
-  transparentGzip = true
-  responseBuilder.body(GzipSource(body.source()).asResponseBody(contentLength, contentType))
-  // After decompression the length is unknown and the encoding has changed; both headers must be removed
-  responseBuilder.removeHeader("Content-Length")
-  responseBuilder.removeHeader("Content-Encoding")
-}
-```
-
-Boundaries of the three headers:
-
-| Header / Mechanism | Layer | Notes |
-| --- | --- | --- |
-| `Accept-Encoding` | Request → Response | Tells the server which compression algorithms the client supports; OkHttp only adds `gzip` automatically |
-| `Content-Encoding` | Describes the body encoding | `gzip` / `br` / `zstd`, etc.; OkHttp 4.x only handles `gzip` transparently |
-| `Content-Length` | Byte length | Changes after compression; OkHttp removes the header after decompression |
-| `Transfer-Encoding: chunked` | Transfer mode | Used automatically when `contentLength()` returns -1; unrelated to compression |
-| `Content-Type` | Data type | Compression doesn't change the media type, so you can't use it to decide whether to decompress |
-
-Comparison of common combinations:
-
-| Scenario | What the client must do | Server requirement |
-| --- | --- | --- |
-| Normal GET with gzip response | Nothing; OkHttp decompresses automatically | Supports gzip compression |
-| Manually setting `Accept-Encoding: br` | Implement brotli decompression yourself (add a dependency), noting transparent decompression is disabled | Supports br |
-| gzip request body (small JSON uploads) | Write an interceptor to compress + set `Content-Encoding` | Supports parsing gzip request bodies |
-| Large file uploads | **Do not** compress; low benefit and burns CPU | — |
-| Streaming download + Range | Disable gzip (send `Accept-Encoding: identity`) | Do not compress 206 responses |
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Build Request"] --> B{"Is there already an Accept-Encoding header"}
-    B -->|"Yes"| C["Respect user setting, no transparent handling"]
-    B -->|"No"| D["BridgeInterceptor adds gzip"]
-    D --> E["Send request, server returns response"]
-    E --> F{"Is Content-Encoding gzip"}
-    F -->|"No"| G["Return body as-is"]
-    F -->|"Yes"| H["Wrap response body with GzipSource"]
-    H --> I["Remove Content-Encoding and Content-Length"]
-    I --> J["Business layer body.string returns plain text"]
-    C --> K["Business layer must decompress itself, otherwise garbled"]
-```
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-Anti-pattern: manually adding `Accept-Encoding: gzip` "to ensure compression", then treating the raw bytes as a string.
-
-```kotlin
-// Anti-pattern: manually setting Accept-Encoding disables transparent decompression
 val request = Request.Builder()
-    .url("$BASE/config")
-    .header("Accept-Encoding", "gzip")     // Turns off OkHttp's transparent gzip
-    .build()
-
-val text = client.newCall(request).execute().use { response ->
-    response.body!!.string()               // Returns compressed, garbled bytes
-}
-```
-
-Correct version 1: don't set anything; leave it to OkHttp. To inspect encoding, look at response headers rather than decompressing yourself.
-
-```kotlin
-// Correct version 1: let BridgeInterceptor handle adding the header and decompressing
-val request = Request.Builder()
-    .url("$BASE/config")
+    .url("https://api.example.com/notes")
+    .get()
     .build()
 
 client.newCall(request).execute().use { response ->
-    // Note: after decompression Content-Encoding has been removed, so this is usually null
-    val encoding = response.header("Content-Encoding")
-    val text = response.body?.string().orEmpty()    // Plain text
-    log("encoding=$encoding, length=${text.length}")
+    val json = response.body!!.string() // already decompressed
 }
 ```
 
-Correct version 2: a request body gzip interceptor with a threshold to avoid making small payloads bigger.
+If **you** set `Accept-Encoding`, OkHttp leaves the response body compressed and leaves `Content-Encoding` in place. You then own decompression. Network interceptors sit below the bridge, so they may still observe gzip on the wire even when application code sees plain text.
+
+## Right way to compress request bodies
+
+OkHttp does not gzip request bodies for you. Wrap the original `RequestBody` in a custom body that writes through `GzipSink`, and set `Content-Encoding: gzip` on the request. The server must accept gzip request entities.
 
 ```kotlin
-// Correct version 2: compress the entire request body
-class GzipRequestInterceptor(
-    private val thresholdBytes: Long = 1024,
-) : Interceptor {
-
-    override fun intercept(chain: Interceptor.Chain): Response {
-        val original = chain.request()
-        val body = original.body ?: return chain.proceed(original)
-
-        // Leave it alone if already compressed, too small, or of unknown length (streaming)
-        if (original.header("Content-Encoding") != null) return chain.proceed(original)
-        if (body.contentLength() in 0 until thresholdBytes) return chain.proceed(original)
-
-        val plain = Buffer().also { body.writeTo(it) }.readByteArray()
-        val compressed = ByteArrayOutputStream().use { out ->
-            GZIPOutputStream(out).use { it.write(plain) }
-            out.toByteArray()
-        }
-
-        // toRequestBody computes contentLength automatically, equal to the compressed byte count
-        val gzippedBody = compressed.toRequestBody(body.contentType())
-
-        return chain.proceed(
-            original.newBuilder()
-                .header("Content-Encoding", "gzip")
-                .method(original.method, gzippedBody)
-                .build()
-        )
+class GzipRequestBody(private val body: RequestBody) : RequestBody() {
+    override fun contentType() = body.contentType()
+    override fun contentLength() = -1L
+    override fun writeTo(sink: BufferedSink) {
+        GzipSink(sink).buffer().use { gzip -> body.writeTo(gzip) }
     }
 }
+
+val raw = """{"title":"OkHttp"}""".toRequestBody("application/json".toMediaType())
+val request = Request.Builder()
+    .url("https://api.example.com/notes")
+    .header("Content-Encoding", "gzip")
+    .post(GzipRequestBody(raw))
+    .build()
 ```
 
-The server must be able to handle request bodies with `Content-Encoding: gzip`; frameworks like Spring only decompress responses by default, and request body decompression must be enabled at the container layer.
+`contentLength()` returns `-1` because the compressed size is unknown until the body is written. OkHttp then uses chunked transfer. Do not gzip an already compressed payload such as JPEG or MP4; the size often grows.
 
-## 5. Common Pitfalls
+## How `Content-Encoding` interacts with `Content-Length`
 
-| Misconception | Reality |
-| --- | --- |
-| Manually writing `Accept-Encoding: gzip` | Disables transparent decompression; OkHttp assumes "you'll handle it yourself" and leaves the body compressed |
-| Reading `Content-Length` after decompression | OkHttp has removed that header; the decompressed length differs from the original, so reading it yields null or a wrong value |
-| Thinking OkHttp supports br / zstd decompression | OkHttp 4.x only handles `gzip` transparently out of the box; other algorithms require manual decompression and disabling transparent handling |
-| Enabling gzip on a download request that also uses Range | Compression breaks byte offsets; resumable downloads must send `Accept-Encoding: identity` and the server must not compress 206 responses |
-| Printing the body with a logging interceptor and then reading it again | `body.string()` can only be read once; after reading, the stream is empty — use `peekBody(1024)` instead |
-| Compressing large file uploads too | Images and videos are already compressed; gzipping again only wastes CPU and may cause OOM from memory copies |
+`Content-Length` is the number of bytes in the HTTP entity after any content coding. For a gzip response, `Content-Length` is the compressed size. After transparent decompression, that length no longer matches the decoded string, which is why OkHttp removes both headers from the response it returns to the application.
 
-## 6. Self-Check List
+For a gzip request, `Content-Encoding: gzip` tells the server to inflate. `Content-Length`, if present, must equal the compressed byte count. A wrapper that reports the uncompressed length will truncate or stall the request. Prefer `contentLength() = -1` unless you buffer the gzip output and measure it.
 
-- [ ] Can state the two preconditions for transparent gzip: the request doesn't manually set `Accept-Encoding`, and the response has `Content-Encoding: gzip`.
-- [ ] Know that after decompression OkHttp removes `Content-Encoding` and `Content-Length`.
-- [ ] Can write a request body gzip interceptor and correctly set `Content-Encoding` and the compressed `contentLength()`.
-- [ ] Can explain why resumable download requests should send `Accept-Encoding: identity`.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Logging interceptors at `BODY` level may show compressed or decompressed payloads depending on whether they are installed as network or application interceptors. Compare lengths only against the headers that belong to the same layer.

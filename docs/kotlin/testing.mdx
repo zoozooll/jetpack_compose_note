@@ -5,215 +5,58 @@ sidebar_label: "Testing"
 description: "Explains the multiplatform assertion facade of kotlin.test, JUnit5's extension model, the every / coEvery difference in MockK, and the right way to use runTest virtual time and Turbine to collect Flows."
 ---
 
-# Testing
+Kotlin tests can share assertion code across platforms, run on the JVM with JUnit, stub collaborators with MockK, and drive coroutines and flows with virtual time. Each library covers a different layer of that stack.
 
-> Home entry: **Testing — kotlin.test, JUnit5, MockK, runTest, and Turbine for testing Flow**
+## Multiplatform assertions in `kotlin.test`
 
-## 1. Core Takeaways
-
-1. `kotlin.test` is an **assertion facade** and ships no test engine itself; on the JVM it maps `@Test` and `assertEquals` to JUnit5 through `kotlin-test-junit5`, so multiplatform projects can write the same set of assertions.
-2. MockK distinguishes regular functions from suspending functions: `every { }` pairs with `fun`, while `coEvery { }` pairs with `suspend fun`; only `coVerify` can verify suspending calls, and using the wrong one throws `MockKException`.
-3. `runTest` uses `TestScope` plus virtual time to skip `delay`, but **uses `StandardTestDispatcher` by default**: coroutines do not start executing automatically, so you must advance with `advanceUntilIdle()` or `runCurrent()`, otherwise the state is still at its initial value when you assert.
-
-## 2. How It Works
-
-### 1. Three Layers: Assertion Library, Test Engine, Mocking
-
-| Layer | Representative | Responsibility | Required |
-| --- | --- | --- | --- |
-| Assertion facade | `assertEquals` and `assertFailsWith` from `kotlin.test` | Provides a unified API across platforms | Optional, but needed for multiplatform projects |
-| Test engine | JUnit5, JUnit4, Kotest | Discovers `@Test`, manages lifecycle and parameterization | Required (on the JVM) |
-| Mocking framework | MockK, Mockito | Builds fake objects and verifies calls | Optional |
-
-The job of `kotlin-test-junit5` is to glue the first two layers together: `kotlin.test.Test` is mapped to `org.junit.jupiter.api.Test` via `@ActualTypeAlias`. So having both `kotlin.test.Test` and `org.junit.jupiter.api.Test` in a project does not conflict, but a method can only be annotated with one of them, otherwise it will be executed twice.
-
-### 2. Key Changes from JUnit4 to JUnit5
-
-| Capability | JUnit4 | JUnit5 |
-| --- | --- | --- |
-| Test method annotation | `@Test` (`org.junit.Test`) | `@Test` (`org.junit.jupiter.api.Test`) |
-| Lifecycle | `@Before` / `@After` / `@BeforeClass` | `@BeforeEach` / `@AfterEach` / `@BeforeAll` (requires `@TestInstance(PER_CLASS)` or static methods) |
-| Grouping | `@RunWith` + inner classes | `@Nested` natively supports nesting and can share outer state |
-| Parameterization | Requires the `Parameterized` runner | `@ParameterizedTest` + `@ValueSource` / `@MethodSource` |
-| Conditional execution | Requires `Assume` | Built-in annotations such as `@EnabledOnOs` and `@DisabledIf` |
-| Extension mechanism | `@Rule` / `Runner` | `@ExtendWith(Extension::class)` |
-
-On Android projects, JUnit5 needs extra Gradle configuration (`useJUnitPlatform()`), otherwise test methods are silently skipped — a common reason for "I wrote tests but the report shows 0 test cases".
-
-### 3. MockK Core API Comparison
-
-| Intent | Regular function | Suspending function |
-| --- | --- | --- |
-| Create a mock | `mockk<T>()` | Same as left |
-| Stub | `every { obj.foo() } returns 1` | `coEvery { obj.foo() } returns 1` |
-| Verify a call | `verify { obj.foo() }` | `coVerify { obj.foo() }` |
-| Partial fake object | `spyk(realObj)` | Same as left |
-| Relaxed mock | `mockk<T>(relaxed = true)` | Same as left; unstubbed suspending functions return default values |
-| Static methods | `mockkStatic(Utils::class)` | Same as left; must call `unmockkStatic` afterwards |
-
-`relaxed = true` is convenient but dangerous: it makes every undefined call return a default value, so tests "pass" without actually verifying behavior. Team conventions usually only allow it when constructing deep dependency trees.
-
-### 4. runTest's Virtual Time Model
-
-`runTest` creates a `TestScope` in which `delay` does not really wait; instead it suspends the coroutine onto a virtual time queue. The default scheduler is `StandardTestDispatcher`:
-
-- Coroutines started with `launch` / `async` **do not execute immediately**; they wait until the scheduler is advanced;
-- `advanceTimeBy(1000)` advances virtual time by 1000ms and runs tasks that become due;
-- `runCurrent()` runs all pending tasks at the current virtual time point;
-- `advanceUntilIdle()` keeps advancing until there are no pending tasks left (virtual time may jump far ahead).
-
-If the code under test contains **real blocking calls** (`Thread.sleep`, blocking IO), virtual time cannot skip them, so the test will still be genuinely slow.
-
-When testing code that touches `Dispatchers.Main`, you also need to replace the main dispatcher:
+`kotlin.test` is a **multiplatform assertion facade**. Common code can use `@Test`, `assertEquals`, `assertTrue`, `assertNull`, and `assertFailsWith` without depending on a JVM-only framework. On each target, a platform runner executes those tests. On the JVM, that runner is typically JUnit.
 
 ```kotlin
-@BeforeTest fun setUp() = Dispatchers.setMain(StandardTestDispatcher())
-@AfterTest fun tearDown() = Dispatchers.resetMain()
-```
+import kotlin.test.Test
+import kotlin.test.assertEquals
 
-### 5. What Problem Turbine Solves
-
-Collecting a Flow is suspending and may never complete; calling `toList()` directly on an infinite flow will hang forever. Turbine's `test { }` collects inside a controlled scope and provides semantic assertions such as `awaitItem()`, `awaitComplete()`, and `awaitError()`. When the test ends, it checks whether any unconsumed events remain, proactively reporting missed assertions.
-
-## 3. Execution Flow Diagram
-
-```mermaid
-sequenceDiagram
-    participant T as "Test method runTest"
-    participant S as "TestScope virtual scheduler"
-    participant C as "Coroutine under test"
-    participant F as "Turbine collector"
-    T->>S: "Start runTest, virtual time reset to zero"
-    S->>C: "Coroutine enqueued, not executed immediately"
-    T->>S: "advanceUntilIdle advances virtual time"
-    S->>C: "Runs up to the first delay, virtual time jumps"
-    C-->>F: "Emit the first value"
-    T->>F: "awaitItem asserts the received value"
-    C-->>F: "Upstream closes, flow completes"
-    T->>F: "awaitComplete confirms normal completion"
-    T->>T: "Before runTest ends, check for leftover coroutines"
-```
-
-## 4. Code: From Problematic to Correct
-
-### Anti-pattern 1: Asserting directly in runTest before the coroutine runs
-
-```kotlin
-// Anti-pattern: under StandardTestDispatcher coroutines do not start automatically, so state is still at its initial value when asserting
-@Test
-fun loadState() = runTest {
-    val vm = FeedViewModel(repo)
-    vm.load()                       // viewModelScope.launch inside only enqueues the coroutine
-    assertEquals(State.Ready, vm.state.value)  // Fails: still Loading
-}
-```
-
-### Anti-pattern 2: Stubbing a suspending function with every
-
-```kotlin
-// Anti-pattern: suspending functions must use coEvery, otherwise MockKException is thrown at runtime
-@Test
-fun load() = runTest { every { repo.fetch() } returns Data() }  // fetch is suspend
-```
-
-### Good Pattern 1: kotlin.test assertions + JUnit5 engine
-
-```kotlin
-// kotlin.test assertions work across platforms; @Test is mapped to JUnit5 by kotlin-test-junit5
-class MoneyTest {
-
+class PriceTest {
     @Test
-    fun `addition keeps the currency`() {
-        val result = Money(100, "CNY") + Money(200, "CNY")
-        assertEquals(300, result.cents)
-        assertEquals("CNY", result.currency)
-    }
-
-    @Test
-    fun `mismatched currencies should throw`() {
-        // assertFailsWith returns the caught exception, so you can further assert on its message
-        val e = assertFailsWith<IllegalArgumentException> { Money(1, "CNY") + Money(1, "USD") }
-        assertTrue(e.message!!.contains("currencies do not match"))
+    fun formatsWholeUnits() {
+        assertEquals("12", formatPrice(12))
     }
 }
 ```
 
-### Good Pattern 2: MockK for regular and suspending functions
+Write assertions against `kotlin.test` in common modules. Use platform-specific APIs only in platform source sets.
+
+## JUnit 5's extension model
+
+JUnit 5 replaces older runners and rules with **extensions**. An extension implements callback interfaces such as `BeforeEachCallback` or `AfterEachCallback`, or a parameter resolver. Register a custom extension with `@ExtendWith`. Built-in features such as `@TempDir` are also implemented as extensions.
+
+Extensions can prepare resources, inject parameters, and observe test lifecycle events. Kotlin JVM tests commonly run on the JUnit 5 engine while still using `kotlin.test` assertions. Keep extension setup in the JVM test source set; it is not part of the multiplatform facade.
+
+## MockK: `every` versus `coEvery`
+
+MockK stubs a regular function with `every` and verifies it with `verify`. A `suspend` function must be stubbed with `coEvery` and verified with `coVerify`. The `co` prefix marks a coroutine call.
 
 ```kotlin
-class FeedViewModelTest {
-
-    private val repo = mockk<Repo>()
-
-    @Test
-    fun `successful load should update state`() = runTest {
-        // Use coEvery for suspending functions
-        coEvery { repo.fetch() } returns listOf(Item(1))
-
-        val vm = FeedViewModel(repo)
-        vm.load()
-        advanceUntilIdle()      // Advance the virtual scheduler so launch actually executes
-
-        assertEquals(listOf(Item(1)), vm.state.value.items)
-        coVerify(exactly = 1) { repo.fetch() }   // Use coVerify for suspending calls
-    }
-}
+every { clock.now() } returns 10L
+coEvery { api.load(7) } returns User(7, "Ari")
 ```
 
-### Good Pattern 3: Controlling virtual time correctly
+Using `every` on a suspend function does not match MockK's coroutine stubbing path. Match the stub to the function kind: `every` for ordinary functions, `coEvery` for suspend functions.
+
+## `runTest` virtual time and Turbine
+
+`runTest` from `kotlinx-coroutines-test` runs a test coroutine with **virtual time**. `delay` does not wait on the wall clock; the scheduler advances time when the test is idle. Use `advanceTimeBy`, `advanceUntilIdle`, and `currentTime` to control that clock. Do not use `Thread.sleep` to wait for coroutine delays.
+
+Turbine collects a `Flow` inside `test`. `awaitItem` expects the next emission, `awaitComplete` expects normal completion, and `awaitError` expects failure. Consume every event, or cancel the turbine, before the `test` block ends.
 
 ```kotlin
 @Test
-fun `requests only after 300ms debounce`() = runTest {
-    coEvery { repo.search(any()) } returns emptyList()
-
-    val vm = SearchViewModel(repo)
-    vm.onQueryChanged("ko")
-
-    advanceTimeBy(299)          // 300ms has not been reached, so nothing should trigger
-    coVerify(exactly = 0) { repo.search(any()) }
-
-    advanceTimeBy(2)            // Crosses the threshold
-    coVerify(exactly = 1) { repo.search("ko") }
-}
-```
-
-### Good Pattern 4: Testing Flow with Turbine
-
-```kotlin
-@Test
-fun `state flow should emit Loading then Ready`() = runTest {
-    coEvery { repo.fetch() } returns listOf(Item(1))
-
-    viewModel.uiState.test {
-        assertEquals(State.Loading, awaitItem())   // Initial value
-        viewModel.load()
-        assertEquals(State.Ready(listOf(Item(1))), awaitItem())
-        cancelAndIgnoreRemainingEvents()           // StateFlow never completes, so cancel explicitly
+fun emitsLoadedState() = runTest {
+    viewModel.state.test {
+        assertEquals(UiState.Loading, awaitItem())
+        assertEquals(UiState.Ready, awaitItem())
+        cancelAndIgnoreRemainingEvents()
     }
 }
 ```
 
-When you need to assert an exception, use `awaitError()`: after the upstream does `throw IOException`, `awaitItem()` yields the normal values and `awaitError()` returns the caught exception, which you can then inspect by type.
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| `kotlin.test` ships its own test engine | It is only an assertion facade; on the JVM it relies on `kotlin-test-junit5` to be discovered and executed |
-| Coroutines run automatically inside `runTest` | The default `StandardTestDispatcher` requires advancing with `advanceUntilIdle()` / `runCurrent()` |
-| Using `every` to stub suspending functions works too | You must use `coEvery` / `coVerify`, otherwise `MockKException` is thrown at runtime |
-| `StateFlow` can be collected with `toList()` | It never completes, so the test hangs until timeout; use Turbine and cancel explicitly |
-| Virtual time skips all time-consuming work | It only affects `delay`; `Thread.sleep` and blocking IO still take real time |
-| Adding JUnit5 annotations is enough for tests to run | Gradle needs `useJUnitPlatform()`, otherwise test cases are silently skipped |
-
-## 6. Self-Check Checklist
-
-- [ ] Can explain how `kotlin.test`, JUnit5, and `kotlin-test-junit5` divide responsibilities.
-- [ ] Can describe the difference in execution timing between `StandardTestDispatcher` and `UnconfinedTestDispatcher`.
-- [ ] Can accurately distinguish when to use `every` / `coEvery` and `verify` / `coVerify`.
-- [ ] Can write a Turbine test that asserts multiple events in order and asserts an exception.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Place Turbine collection inside `runTest` so delays and flow timing use the same virtual clock. Use `kotlin.test` for assertions, JUnit 5 extensions for JVM lifecycle setup, MockK with the matching stub function, and `runTest` plus Turbine for coroutine and flow tests.

@@ -5,150 +5,42 @@ sidebar_label: "Scope Functions"
 description: "Distinguish the five scope functions completely along two dimensions — how the receiver is referenced and what is returned — and give the best-fit use cases for each."
 ---
 
-# Scope Functions
+A **scope function** runs a lambda in a temporary scope around one object. The five standard functions are `let`, `run`, `with`, `apply`, and `also`. They differ on two independent axes: how the lambda refers to that object, and what the call returns.
 
-> Home entry: **Scope Functions — receiver access, return values, and typical scenarios for let / run / with / apply / also**
+## Two dimensions: receiver reference and return value
 
-## 1. Core Conclusions
+The object is either a **lambda argument**, named `it` by default, or a **lambda receiver**, named `this`. The call either returns the **lambda result** or the **original object**.
 
-1. The five functions differ along only two dimensions: **how the receiver is referenced** (`it` or `this`) and **what is returned** (the lambda result or the receiver itself).
-2. Only `apply` and `also` return the receiver (good for chained configuration); only `let`, `run`, and `with` return the lambda result (good for transformations and computations).
-3. They are all `inline` functions, so there is **no extra object allocation overhead**; the real cost is readability and the ambiguity caused by nested `it` shadowing.
+| Function | How the object is referenced | What the call returns |
+| --- | --- | --- |
+| `let` | Argument `it` | Lambda result |
+| `run` | Receiver `this` | Lambda result |
+| `with` | Receiver `this` | Lambda result |
+| `apply` | Receiver `this` | The original object |
+| `also` | Argument `it` | The original object |
 
-## 2. How It Works
-
-### Comparison Table of the Five
-
-| Function | Receiver reference | Return value | Extension function | Typical scenario |
-| --- | --- | --- | --- | --- |
-| `let` | `it` | Last line of the lambda | Yes, `T.let` | Handling a non-null branch, mapping a value to a new type |
-| `run` | `this` | Last line of the lambda | Yes, `T.run` | Need to access members and return a new value |
-| `with` | `this` | Last line of the lambda | No, `with(obj) {}` | Perform several operations on the same object and return a result |
-| `apply` | `this` | The receiver itself | Yes, `T.apply` | Object initialization and configuration |
-| `also` | `it` | The receiver itself | Yes, `T.also` | Side effects: logging, validation, extra actions |
-
-Memory trick: **`apply` means "apply configuration", `also` means "do something along the way"**; both return the original object, so they can be inserted in the middle of a call chain.
-
-### Why Choosing Between this and it Matters
-
-- `this` versions (`run` / `with` / `apply`) let you access members without a qualifier, but they **shadow the outer `this`**, making it easy to call the wrong member inside nested classes or lambdas.
-- `it` versions (`let` / `also`) keep the outer `this`, which is safer inside `buildString { ... }` and `View` callbacks, but add one more name, hurting readability when deeply nested.
-
-A practical rule: **use the `this` version when you need to call several members on the receiver; use the `it` version when you only need to pass the value along.**
-
-### Why let Is Preferred for Nullability
-
-`x?.let { }` smart-casts the type of `it` to **non-null**, and avoids the problem where reassigning an outer variable inside the lambda invalidates the smart cast. That is the core value of `let` over `if (x != null)`.
-
-### What inline Enables
-
-All five functions are `inline`, therefore:
-
-- no `Function1` object is created;
-- `return` inside the lambda performs a non-local return from the enclosing function, which is why `return` works inside `forEach`;
-- you can call `suspend` functions inside the lambda (provided the enclosing context is suspend).
-
-## 3. Execution Flowchart
-
-```mermaid
-flowchart TD
-    A["Have an object that needs processing"] --> B{"Return the original object for further chaining?"}
-    B -- "Yes" --> C{"Need to access multiple members inside the lambda?"}
-    C -- "Yes" --> D["apply: this receiver, returns the receiver"]
-    C -- "No" --> E["also: it receiver, returns the receiver"]
-    B -- "No" --> F{"Need to return a new value?"}
-    F -- "Yes" --> G{"Extension call or argument call?"}
-    G -- "Extension" --> H["run: this receiver, returns lambda result"]
-    G -- "Argument" --> I["with: this receiver, returns lambda result"]
-    F -- "No, mainly null branch or type transformation" --> J["let: it receiver, returns lambda result"]
-```
-
-## 4. Code: From Problematic to Correct
-
-Counterexample: stacking only `let`, where `it` shadows layer by layer, so readers cannot tell what `it` refers to.
+`let`, `run`, `apply`, and `also` are extension functions. `with` is an ordinary function whose first argument is the receiver. `run` also has a no-receiver form that simply executes a block and returns its result.
 
 ```kotlin
-// Counterexample: three nested lets; the meaning of `it` is guesswork, and you cannot tell
-// which step is configuration and which is value extraction
-fun createIntent(user: User?) {
-    user?.let {
-        Intent().let { intent ->
-            intent.setAction("VIEW").let {
-                it.putExtra("id", user.id)
-                startActivity(intent)
-            }
-        }
-    }
-}
+val length: Int = name.let { it.length }
+val area: Int = rect.run { width * height }
+val user = User().apply { displayName = "Ari" }
+val logged = user.also { println(it.displayName) }
 ```
 
-Positive example 1: use `apply` for configuration, `also` for side effects, and `run` for value extraction — the intent is expressed in the function name.
+Because `apply` and `also` return the original object, they chain. Because `let`, `run`, and `with` return the lambda result, they transform or compute.
+
+## Best-fit use for each function
+
+- `let` fits a nullable value, a short transformation, or a local name for an expression. `name?.let { greet(it) }` runs only when `name` is not null. Prefer `it` when the object is a value being passed onward.
+- `run` fits a computation that reads several members of a non-null receiver and produces a different result. Inside the block, members are called on `this`.
+- `with` fits the same computation when the object is already a named value and a chain is unnecessary: `with(canvas) { drawGrid() }`. It is a statement-style grouping tool, not an extension.
+- `apply` fits object configuration. Set properties, then keep the same instance: builders, `Intent` extras, and freshly constructed objects are typical cases.
+- `also` fits a side effect that must not replace the value: logging, validation, or tapping a chain. The original object continues through the expression.
 
 ```kotlin
-fun createIntent(user: User) {
-    // apply: returns the Intent itself, good for grouped configuration
-    val intent = Intent().apply {
-        action = "VIEW"
-        putExtra("id", user.id)
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-
-    // also: returns the Intent itself, good for inserting side effects without breaking the chain
-    val logged = intent.also { println("Starting Intent: ${it.action}") }
-
-    startActivity(logged)
-}
-
-// run: compute a new value within the object's scope
-val summary: String = user.run {
-    "$name (age $age, ${emails.size} emails)"
-}
-
-// with: perform consecutive operations on the same object and return the computed result
-val total: Int = with(cart) {
-    items.sumOf { it.price } + shippingFee
-}
+val port = config?.let { it.port } ?: 8080
+val summary = with(report) { "$title: $count items" }
 ```
 
-Positive example 2: `let` is the go-to for "safe handling of nullable values" and "mapping a value to a new type".
-
-```kotlin
-fun bindAvatar(url: String?) {
-    // inside let, `it` has type String rather than String?, so no further null check is needed
-    url?.let { nonNullUrl ->
-        imageLoader.load(nonNullUrl, imageView)
-    }
-}
-
-// map the parse result from String to a config object; the return value is the last line of let
-val config: Config? = rawJson?.let { json ->
-    parser.parse(json)
-}
-
-// also validates at the entry point without changing the return value
-fun send(request: Request) = request
-    .also { require(it.url.isNotBlank()) { "url must not be blank" } }
-    .also { logger.log(it) }
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Fact |
-| --- | --- |
-| The five functions are just stylistic differences with different performance | All are `inline` with no lambda object allocation; performance differences are negligible, and picking the wrong one only affects readability |
-| `apply` can return the lambda result | No. `apply` always returns the receiver; use `run` or `with` when you need a return value |
-| `also` is good for object initialization | No. Use `apply` for initialization (`this` lets you write members directly); `also`'s `it` requires a qualifier |
-| `let` and `if (x != null)` are fully equivalent | `let` binds the value to a new `it`; even if the outer `var` is reassigned, the smart cast inside the lambda is unaffected |
-| More nested scope functions means "more functional" | Nested `it` shadows outer variables with the same name; with more than two levels, extract local variables |
-| `with` can be chained like the other four | `with` is not an extension function and returns the lambda result, so it cannot follow `obj.` |
-
-## 6. Self-Test Checklist
-
-- [ ] I can write from memory the "receiver reference + return value" comparison table for the five scope functions.
-- [ ] I can explain the concrete advantage of `let` over `if (x != null)` for smart casts.
-- [ ] I can correctly choose `apply` / `also` / `run` in a real scenario (such as building an Intent or assembling a request body).
-- [ ] I can explain why scope functions are `inline` and how that affects the semantics of `return`.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Choose `it` when the lambda mainly passes the object to another function. Choose `this` when the lambda mainly calls members on the object. Return the lambda result when the goal is a new value. Return the original object when the goal is configuration or a side effect. Avoid nesting several scope functions in one expression; a named local variable is often clearer.

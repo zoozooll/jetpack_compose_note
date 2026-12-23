@@ -5,181 +5,48 @@ sidebar_label: "derivedStateOf"
 description: "When a value is derived from multiple states and is only needed when it changes infrequently over a large range, derivedStateOf compresses high-frequency invalidations into low-frequency notifications."
 ---
 
-# derivedStateOf
+UI often needs a value computed from other state, such as whether a list has scrolled past the first item. If the composable reads the raw high-frequency state, every small change invalidates the reader. `derivedStateOf` builds a derived `State` that recalculates from its inputs and notifies readers only when the derived result changes. It is useful when inputs change often across a large range and the UI cares about a coarser result.
 
-> Homepage entry: **derivedStateOf — State derived from other state, reducing unnecessary recomposition**
+## A value derived from multiple states
 
-## 1. Key Takeaways
+A derived value is a function of one or more snapshot state objects. Typical inputs are scroll offsets, text fields, or several flags that combine into a single Boolean. The calculation should be cheap and free of side effects, because it can run whenever an input changes.
 
-1. `derivedStateOf { }` creates a **derived state**: its value is a function of other states, and it follows the rule "recompute when dependencies change, but do not notify readers if the result equals the previous one".
-2. Its value lies in **reducing frequency**. The typical scenario is `listState.firstVisibleItemIndex > 0`: while scrolling, the index changes every frame, but the boolean result flips only once when it crosses 0, so a component that reads this boolean recomposes only twice.
-3. It must be wrapped in `remember`: `val showFab by remember { derivedStateOf { ... } }`. Without `remember`, a new derived object is created on every recomposition, and both caching and deduplication stop working.
-
-## 2. How It Works
-
-### 2.1 Notification condition
-
-The internal logic of a derived state can be summarized in three steps:
-
-```text
-Dependent State is written
-  → Mark the derived value invalid, but do not compute it yet
-  → Only when someone reads the derived value is calculation re-executed
-  → Compare old and new results with equals: notify upper readers only if they differ
-```
-
-So it is a combination of **lazy evaluation + result deduplication**. This also explains why it reads like an ordinary variable yet turns "invalidation every frame" into "invalidation once in a while".
-
-### 2.2 Trade-offs against the other two approaches
-
-| Approach | When it computes | Recomposition when the result is the same | Suitable scenario |
-| --- | --- | --- | --- |
-| Compute `val x = a && b` directly in composition | Every recomposition | Yes, because it reads the raw state | Computation is extremely cheap and composition frequency is not high anyway |
-| `remember(a, b) { a && b }` | Once whenever dependencies change | Recomputes whenever dependencies change, regardless of the result | Avoiding repeated computation of expensive objects |
-| `remember { derivedStateOf { a && b } }` | Lazily on read | No, equal results suppress notification | Dependencies change at high frequency, results change at low frequency |
-
-The key difference is in the last column: `derivedStateOf` deduplicates at the "result" layer, while `remember(keys)` works at the "dependency" layer.
-
-### 2.3 When not to use it
-
-| Scenario | Better approach |
-| --- | --- |
-| Data comes from a database or network and needs to be asynchronous | Use `Flow.map` / `stateIn` in the ViewModel |
-| Filtering or sorting a large list | Have the ViewModel output the already-processed list, avoiding heavy work during composition |
-| Just concatenating two parameters into a string | Compute it directly; adding `derivedStateOf` is only an extra layer of indirection |
-| Needs to be shared across screens | The state belongs to the ViewModel, not to a particular composition position |
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["LazyListState scrolls, firstVisibleItemIndex is written every frame"] --> B["The derived state is marked invalid"]
-    B --> C{"Does any component read showFab?"}
-    C -- "No" --> D["No computation, zero overhead"]
-    C -- "Yes" --> E["Run calculation and get the boolean result"]
-    E --> F{"Is it equals to the previous result?"}
-    F -- "Equal" --> G["Do not notify readers, no recomposition"]
-    F -- "Different" --> H["Notify the recomposition scope of the readers"]
-    H --> I["FloatingActionButton visibility toggles"]
-```
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-Counter-example 1 reads the high-frequency state directly in the parent, and counter-example 2 forgets `remember`.
+`derivedStateOf` records which state objects the calculation reads. Those reads become the inputs of the derived state. The result is itself a `State`, so composition can read it and subscribe to it.
 
 ```kotlin
-// Counter-example 1: the parent reads the index directly, so every scrolling frame recomposes the whole UI
 @Composable
-fun BadNoteList(listState: LazyListState) {
-    // Reading the raw state → subscribes to the index, which changes every frame
-    val showFab = listState.firstVisibleItemIndex > 0
-
-    Box {
-        LazyColumn(state = listState) { items(100) { Text("Item $it") } }
-        // This is re-executed on every scroll, even though the result is only true / false
-        if (showFab) FloatingActionButton(onClick = {}) { Text("↑") }
-    }
-}
-
-// Counter-example 2: remember is missing, so the derived object is rebuilt on every recomposition and both caching and deduplication fail
-@Composable
-fun BadDerived(listState: LazyListState) {
-    val showFab = derivedStateOf { listState.firstVisibleItemIndex > 0 }
-    if (showFab.value) Text("Scrolled")
-}
-```
-
-Correct example 1: the standard "high-frequency source, low-frequency result" pattern.
-
-```kotlin
-// Correct example 1: derive a boolean; while scrolling, readers are notified only once when the threshold is crossed
-@Composable
-fun NoteList(listState: LazyListState) {
-    // remember keeps the derived object across recompositions so result deduplication can take effect
-    val showFab by remember {
+fun ScrollToTopButton(listState: LazyListState) {
+    val showButton by remember {
         derivedStateOf { listState.firstVisibleItemIndex > 0 }
     }
-
-    Box(modifier = Modifier.fillMaxSize()) {
-        LazyColumn(state = listState) {
-            items(100) { index -> Text("Item $index") }
-        }
-        // This branch only recomposes when showFab actually flips
-        AnimatedVisibility(
-            visible = showFab,
-            modifier = Modifier.align(Alignment.BottomEnd),
-        ) {
-            FloatingActionButton(onClick = { /* trigger scrolling */ }) { Text("↑") }
+    if (showButton) {
+        Button(onClick = { }) {
+            Text("Top")
         }
     }
 }
 ```
 
-Correct example 2 demonstrates combining multiple states into one derived result, and pushing "expensive or shared" derivation down into the ViewModel.
+## Needed only when it changes infrequently over a large range
+
+`firstVisibleItemIndex` and pixel offsets change on many frames during a fling. A button that only cares whether the index is greater than zero does not need to recompose on every pixel. The interesting range is large, and the UI threshold is crossed infrequently.
+
+If the derived result changes as often as the inputs, `derivedStateOf` adds overhead and does not reduce recomposition. In that case, read the inputs directly or compute the value in the composable body. Do not wrap every calculation in `derivedStateOf`.
+
+## Compressing high-frequency invalidations into low-frequency notifications
+
+When an input changes, the derived state recalculates. If the new result equals the previous result, readers of the derived state are not invalidated. High-frequency writes to the inputs become low-frequency notifications to the UI.
+
+Wrap the `derivedStateOf` call in `remember` so the same derived holder survives recomposition. If the calculation closes over values that are not snapshot state, pass those values as `remember` keys so the derived state is recreated when they change.
 
 ```kotlin
-// Correct example 2: three inputs derive one validation result; changing any input only recomputes a boolean
 @Composable
-fun SignUpForm() {
-    var email by rememberSaveable { mutableStateOf("") }
-    var password by rememberSaveable { mutableStateOf("") }
-    var agreed by rememberSaveable { mutableStateOf(false) }
-
-    // Depends on three states, but the output is only valid or invalid
-    val canSubmit by remember {
-        derivedStateOf {
-            email.contains("@") && password.length >= 8 && agreed
-        }
+fun FilteredCount(items: List<Item>, query: String) {
+    val matchCount by remember(items, query) {
+        derivedStateOf { items.count { it.title.contains(query) } }
     }
-
-    Column {
-        TextField(value = email, onValueChange = { email = it })
-        TextField(value = password, onValueChange = { password = it })
-        Checkbox(checked = agreed, onCheckedChange = { agreed = it })
-        // The button only recomposes when canSubmit flips, not on every keystroke
-        Button(enabled = canSubmit, onClick = { /* submit */ }) { Text("Sign up") }
-    }
-}
-
-// Extension: derived values that are shared across screens or expensive to compute belong in the ViewModel's Flow, using map plus distinctUntilChanged for deduplication
-class SearchViewModel(private val repository: NoteRepository) : ViewModel() {
-    private val keyword = MutableStateFlow("")
-
-    // map + distinctUntilChanged is equivalent to derivation + result deduplication, but runs in a coroutine
-    val results: StateFlow<List<Note>> = keyword
-        .map { query -> repository.search(query) }
-        .distinctUntilChanged()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
-
-    fun onKeywordChange(value: String) { keyword.value = value }
-}
-
-// The UI consumes it directly; no filtering or sorting happens during composition
-@Composable
-fun SearchScreen(viewModel: SearchViewModel = viewModel()) {
-    val results by viewModel.results.collectAsStateWithLifecycle()
-    LazyColumn { items(results) { Text(it.title) } }
+    Text("Matches: $matchCount")
 }
 ```
 
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| "Every computation should be wrapped in `derivedStateOf`" | If the result changes at the same frequency as the dependencies, nothing is saved; it only adds one more read and comparison |
-| "`derivedStateOf` deduplicates even without `remember`" | A new object is created on every recomposition, historical results are lost, and deduplication fails |
-| "It makes expensive computations faster" | It only reduces the number of notifications; the computation itself still runs during composition. Heavy work belongs in the ViewModel or a coroutine |
-| "It can be used inside a ViewModel" | It depends on the snapshot system and composition, so it can only be used within a composition scope; use `Flow` in a ViewModel |
-| "Reading the derived value once is enough, so it can go in an effect" | An effect reads a one-time value; to continuously drive the UI it must be read during composition |
-| "`derivedStateOf` and `remember(key)` are interchangeable" | The former deduplicates by result and evaluates lazily; the latter recomputes by dependency. Their semantics differ |
-
-## 6. Self-Check Checklist
-
-- [ ] You can describe the three-step logic of derived state, especially at which step "equal results suppress notification" happens.
-- [ ] You can write the correct `remember + derivedStateOf` combination for the `firstVisibleItemIndex` scenario.
-- [ ] You can distinguish `derivedStateOf` from `remember(keys)` in terms of the deduplication dimension.
-- [ ] You can judge which derived values should move to the ViewModel and be done with `Flow.map`, and explain why.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Use `derivedStateOf` for threshold and combination logic. Use `remember` with keys for ordinary caching of a calculation that should rerun whenever its keys change.

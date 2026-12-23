@@ -5,207 +5,48 @@ sidebar_label: "Material 3 Components"
 description: "Organizes the semantic differences and real signatures of the Button family, Card, Chip, TextField, Switch, and Dialog / BottomSheet."
 ---
 
-# Material 3 Components
+Material 3 controls encode intent in their type. A filled `Button` marks the primary action on a surface. A `FilterChip` marks a toggleable filter. Choosing the control by visual similarity alone produces screens whose semantics, focus order, and accessibility labels no longer match the task.
 
-> Overview entry: **Material 3 Components — Button, Card, Chip, TextField, Switch, Dialog, BottomSheet**
+## Button family and Card
 
-## 1. Key Takeaways
+The Button family shares one content slot, `content: @Composable RowScope.() -> Unit`, and the same required `onClick: () -> Unit`. Emphasis is the difference:
 
-1. Material 3 controls differ not in appearance but in **semantic hierarchy**: `Button` / `FilledTonalButton` / `OutlinedButton` / `TextButton` express a progression from "highest emphasis" to "lowest emphasis". Picking the wrong one results in two competing primary buttons on a screen.
-2. The `TextField` family has three entry points: `TextField` (filled), `OutlinedTextField` (outlined), and `BasicTextField` (no decoration, draw it yourself). The first two come with `label` / `supportingText` / `isError` semantic slots; `BasicTextField` has none of that and suits custom rich-text input.
-3. `Dialog` / `AlertDialog` / `ModalBottomSheet` are all **separate windows or overlays** with a lifecycle detached from the page: don't hold `remember` business state inside an overlay long-term, and clean up explicitly on close, otherwise you get the "state is still there after reopening" problem.
-
-## 2. How It Works
-
-### The Button family
-
-| Component | Visual emphasis | Typical use |
-| --- | --- | --- |
-| `Button` | Filled with the primary color, highest | The page's single primary action (submit, confirm) |
-| `FilledTonalButton` | Secondary color fill | Secondary action alongside the primary button |
-| `ElevatedButton` | Filled with shadow | Scenarios that need to "lift" off the background |
-| `OutlinedButton` | Outlined, no fill | Medium emphasis, close to card backgrounds |
-| `TextButton` | Text only | Dialog buttons, inline actions |
-| `IconButton` / `FilledIconButton` | Icon | Toolbars, trailing list items |
-
-All buttons share `onClick: () -> Unit`, `modifier`, `enabled`, `shape`, `colors = ButtonDefaults.buttonColors(...)`, and `contentPadding`. When `enabled = false`, `disabledContainerColor` in `colors` must be used to keep it distinguishable.
-
-### The TextField family
-
-| Component | Decoration | Key parameters |
-| --- | --- | --- |
-| `OutlinedTextField` | Outlined container + floating label | `value`, `onValueChange`, `label`, `supportingText`, `isError`, `singleLine`, `keyboardOptions` |
-| `TextField` | Filled container | Same as above, feels more "solid" |
-| `BasicTextField` | None | `value`, `onValueChange`, `textStyle`, `decorationBox`, `visualTransformation` |
-
-`supportingText` and `isError` work as a pair: `isError = true` tints the outline, label, and supporting text with the `error` color. `keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)` controls the soft keyboard type, and `KeyboardActions` controls Enter behavior.
-
-### The Chip family
-
-| Component | Semantics | Selectable |
-| --- | --- | --- |
-| `AssistChip` | Assistive action, such as "Add to calendar" | No |
-| `FilterChip` | Filter condition | Yes, `selected: Boolean` |
-| `InputChip` | Already-entered content (such as a recipient) | Yes, with `onDismissRequest` |
-| `SuggestionChip` | Dynamic suggestion, such as "Nearby restaurants" | No |
-
-### The three overlays
-
-| Component | Position | Close method | OptIn required |
-| --- | --- | --- | --- |
-| `AlertDialog` | Centered on screen | Button click / `onDismissRequest` | No |
-| `Dialog` | Custom | You control it | No |
-| `ModalBottomSheet` | Rises from the bottom | Swipe down / tap scrim / `sheetState.hide()` | `ExperimentalMaterial3Api` |
-
-`ModalBottomSheet`'s `rememberModalBottomSheetState(skipPartiallyExpanded = true)` controls whether the partially expanded state is skipped. Closing should call `sheetState.hide()` and then change state in `invokeOnCompletion`, otherwise you get a "closes then pops back up" flicker.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Need an action entry point"] --> B{"Is it the page's primary action"}
-    B -- "Yes" --> C["Button filled with the primary color"]
-    B -- "No" --> D{"Level of emphasis"}
-    D -- "Medium" --> E["FilledTonalButton or OutlinedButton"]
-    D -- "Lowest" --> F["TextButton or IconButton"]
-    C --> G["Needs user input"]
-    E --> G
-    F --> G
-    G --> H{"Needs a container and floating label"}
-    H -- "Yes" --> I["OutlinedTextField or TextField"]
-    H -- "No" --> J["BasicTextField with custom look"]
-    I --> K["Confirm whether the action is safe or reversible"]
-    J --> K
-    K -- "Needs interruptive confirmation" --> L["AlertDialog centered confirmation"]
-    K -- "Lightweight option list" --> M["ModalBottomSheet rises from bottom"]
-    K -- "Execute directly" --> N["No overlay needed"]
-    L --> O["Clean up temporary overlay state on close"]
-    M --> O
-    O --> N
-```
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-The counterexample puts the input state inside the overlay, lacks error semantics, and has a confused button hierarchy.
+- `Button` is the filled, highest-emphasis action.
+- `FilledTonalButton` is a secondary filled action with a tonal container.
+- `ElevatedButton` adds a shadow when the surface needs separation.
+- `OutlinedButton` is a medium-emphasis action with a border.
+- `TextButton` is the lowest-emphasis action, typically in dialogs and toolbars.
 
 ```kotlin
-// Counterexample: state written inside Dialog, lost or left behind on close, and no error hint
-@Composable
-fun BadRenameDialog(onConfirm: (String) -> Unit, onDismiss: () -> Unit) {
-    Dialog(onDismissRequest = onDismiss) {
-        Column(modifier = Modifier.background(Color.White, RoundedCornerShape(16.dp)).padding(16.dp)) {
-            var text by remember { mutableStateOf("") }
-            TextField(value = text, onValueChange = { text = it })   // No label, no error state
-            Button(onClick = { onConfirm(text) }) { Text("OK") }    // Primary action and cancel are both filled buttons
-            Button(onClick = onDismiss) { Text("Cancel") }
-        }
-    }
+Button(onClick = onSave) { Text("Save") }
+OutlinedButton(onClick = onCancel) { Text("Cancel") }
+TextButton(onClick = onLearnMore) { Text("Learn more") }
+```
+
+`Card`, `ElevatedCard`, and `OutlinedCard` are containers. The non-clickable overloads take `content: @Composable ColumnScope.() -> Unit`. The clickable overloads add a required `onClick`. Use a card to group related content. Use a button when the whole control is the action.
+
+## Chip, TextField, and Switch
+
+Chips are compact actions or filters. `AssistChip` and `SuggestionChip` fire `onClick`. `FilterChip` and `InputChip` also take `selected: Boolean`. `InputChip` exposes `trailingIcon` for a remove affordance; the click on that icon is wired by the caller. Every chip requires a `label` composable.
+
+`TextField` and `OutlinedTextField` are stateful only through the caller. The current Material 3 signature accepts either `value: String` with `onValueChange: (String) -> Unit`, or a `TextFieldState`. Keep the source of truth outside the field. `Switch` takes `checked: Boolean` and `onCheckedChange: ((Boolean) -> Unit)?`. A `null` callback makes the switch display-only; pair that with a parent click target when the whole row should toggle.
+
+## Dialog and BottomSheet
+
+`AlertDialog` is a focused modal window. It requires `onDismissRequest` and `confirmButton`, and usually supplies `title` and `text`. The system back gesture and a tap outside invoke `onDismissRequest`; the caller then removes the dialog from composition.
+
+`ModalBottomSheet` is also modal, but it is a sheet anchored to the bottom edge. It requires `onDismissRequest` and typically a remembered `SheetState` from `rememberModalBottomSheetState`. Hide the sheet through that state when you need the exit animation to finish before leaving composition. `BottomSheetScaffold` keeps a persistent sheet in the same layout as the page content; it is the wrong choice for a blocking confirmation.
+
+```kotlin
+if (showConfirm) {
+    AlertDialog(
+        onDismissRequest = { showConfirm = false },
+        confirmButton = { TextButton(onClick = onDelete) { Text("Delete") } },
+        dismissButton = { TextButton(onClick = { showConfirm = false }) { Text("Cancel") } },
+        title = { Text("Delete note?") },
+        text = { Text("This action cannot be undone.") }
+    )
 }
 ```
 
-Correct example 1 is a form snippet showing `OutlinedTextField` error semantics, controlled `Switch` usage, and multi-select `FilterChip`.
-
-```kotlin
-// Correct example 1: error state, supporting text, controlled switch and filter chips
-@Composable
-fun SearchForm(
-    query: String,
-    onQueryChange: (String) -> Unit,
-    useRecent: Boolean,
-    onUseRecentChange: (Boolean) -> Unit,
-    tags: Set<String>,
-    onToggleTag: (String) -> Unit
-) {
-    val isError = query.length > 30
-
-    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        OutlinedTextField(
-            value = query,
-            onValueChange = onQueryChange,
-            label = { Text("Keyword") },
-            supportingText = {
-                Text(if (isError) "At most 30 characters" else "Fuzzy matching supported")
-            },
-            isError = isError,
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Search recent history only", modifier = Modifier.weight(1f))
-            Switch(checked = useRecent, onCheckedChange = onUseRecentChange)  // Controlled: state lives above
-        }
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("Images", "Videos", "Documents").forEach { tag ->
-                FilterChip(
-                    selected = tag in tags,
-                    onClick = { onToggleTag(tag) },
-                    label = { Text(tag) },
-                    leadingIcon = if (tag in tags) {
-                        { Icon(Icons.Default.Check, contentDescription = null) }
-                    } else null
-                )
-            }
-        }
-    }
-}
-```
-
-Correct example 2 demonstrates the proper overlay closing flow: `ModalBottomSheet` calls `hide()` first and then the callback, and `AlertDialog` uses `TextButton` for cancel.
-
-```kotlin
-// Correct example 2: safe closing of the bottom sheet + dialog button hierarchy
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun ConfirmSheet(visible: Boolean, onDismiss: () -> Unit, onDelete: () -> Unit) {
-    if (!visible) return
-
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val scope = rememberCoroutineScope()
-
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
-        Column(modifier = Modifier.padding(24.dp)) {
-            Text("Delete this record?", style = MaterialTheme.typography.titleMedium)
-            Spacer(modifier = Modifier.height(16.dp))
-            Button(
-                onClick = {
-                    // Hide first, change visibility after the animation completes, avoid instant disappearance
-                    scope.launch { sheetState.hide() }.invokeOnCompletion {
-                        onDelete()
-                        onDismiss()
-                    }
-                },
-                modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-            ) { Text("Delete") }
-            TextButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) {
-                Text("Cancel")
-            }
-        }
-    }
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Putting two `Button`s on a screen means "two primary actions" | Use one `Button` with `FilledTonalButton` / `TextButton` for a clear hierarchy |
-| `isError = true` is enough | Also provide `supportingText` explaining the reason, otherwise the user only knows "something is wrong" |
-| `Switch` can keep state internally | It's a controlled component; `checked` and `onCheckedChange` must be held externally |
-| `ModalBottomSheet` can be closed by toggling `visible` | Use `sheetState.hide()`, otherwise the swipe-down animation is lost and it may flicker |
-| `BasicTextField` comes with label and error hints | It only offers raw input; decoration must be implemented in `decorationBox` |
-| `FilterChip` and `AssistChip` are interchangeable | `FilterChip` has `selected` semantics and is recognized by accessibility as selectable; `AssistChip` is not |
-
-## 6. Self-Check Checklist
-
-- [ ] Can order `Button`, `FilledTonalButton`, `OutlinedButton`, and `TextButton` by emphasis, and give a usage scenario for each.
-- [ ] Can write an `OutlinedTextField` with `label`, `supportingText`, `isError`, and `singleLine`.
-- [ ] Knows `Switch` is a controlled component, and can explain why it can't `remember` state itself.
-- [ ] Can write the safe closing flow for `ModalBottomSheet`, and explain how `AlertDialog` differs from `Dialog`.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Match the control to the job: action, container, filter, text entry, binary setting, blocking confirmation, or supplemental sheet. The Material 3 name is the contract the rest of the UI and the accessibility tree will follow.

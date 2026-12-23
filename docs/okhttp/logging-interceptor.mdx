@@ -5,151 +5,51 @@ sidebar_label: "HttpLoggingInterceptor"
 description: "Explains what the four log levels of HttpLoggingInterceptor output and their performance cost, and gives a release strategy that automatically degrades by build type."
 ---
 
-# HttpLoggingInterceptor
+`HttpLoggingInterceptor` from `com.squareup.okhttp3:logging-interceptor` prints request and response traffic through a `Logger`. Its `Level` controls how much is written: `NONE`, `BASIC`, `HEADERS`, and `BODY`. Higher levels cost more CPU, allocate more strings, and can leak secrets, so release builds should degrade automatically.
 
-> Home entry: **HttpLoggingInterceptor — BASIC / HEADERS / BODY levels and the strategy for disabling it in production**
+## What the four levels output
 
-## 1. Key Takeaways
+**`NONE`** prints nothing. Use it when logging must be fully off.
 
-1. `HttpLoggingInterceptor` comes from the separate artifact `com.squareup.okhttp3:logging-interceptor` and controls output volume via `level`, with four levels: `NONE`, `BASIC`, `HEADERS`, and `BODY`; the default is `NONE`.
-2. `BODY` reads the request body and response body **fully into memory** before printing; large file downloads and image list APIs easily cause memory churn, making it the main source of production logging incidents.
-3. It must be controlled by build type: use `BODY` in Debug and `NONE` in Release; mask login-state fields with `redactHeader()`, and do not rely on manually inspecting logs.
+**`BASIC`** prints the request line (method and URL), the response line (status and URL), and the elapsed time. Bodies and headers are omitted. This is the cheapest useful level.
 
-## 2. How It Works
+**`HEADERS`** prints everything in `BASIC`, plus request and response headers. You can see `Authorization`, cookies, and cache validators. Redact sensitive headers with `redactHeader("Authorization")`.
 
-The difference between the four levels is "how many fields get printed", and the cost rises accordingly:
-
-| Level | Output | Performance and risk | Suitable stage |
-| --- | --- | --- | --- |
-| `NONE` | Nothing | None | Production default |
-| `BASIC` | Request method, URL, response code, duration, message size | Very low | Staged rollouts, initial production troubleshooting |
-| `HEADERS` | `BASIC` plus request and response headers | Low | Integration debugging of auth, caching, and compression issues |
-| `BODY` | `HEADERS` plus the full request and response bodies | High; the whole body goes into memory | Local development |
-
-Implementation details determine where the cost comes from:
-
-- `BASIC` and `HEADERS` only read metadata and never touch the data stream, so they have almost no performance impact.
-- `BODY` writes the `RequestBody` into a `Buffer` and reads the `ResponseBody` into a `Buffer` before printing. Writing the request body to a memory buffer usually has `contentLength()` to bound it, but the response body is read in full: a 20MB API response means 20MB of extra memory.
-- Custom output is implemented via the `HttpLoggingInterceptor.Logger` interface; the default implementation goes through `Platform.get().log`, which writes to Logcat in chunks on Android, and overly long logs get truncated.
-- `redactHeader("Authorization")` only affects request header output at the `HEADERS` and `BODY` levels; the value is replaced with `██`.
-
-Placement also affects content: placed in an application interceptor (`addInterceptor`) it only sees the request issued by the business code and the final response; placed in a network interceptor (`addNetworkInterceptor`) it sees the real messages of every redirect and retry, but the same request gets printed multiple times, doubling the log volume.
-
-### Taking Over Output with a Logger
-
-The default implementation goes through `Platform.get().log`, writing to Logcat in chunks on Android, and overly long entries get truncated by the system. In practice it is more common to implement `HttpLoggingInterceptor.Logger` yourself:
-
-- Add a unified prefix and thread name to make filtering through large logs easier;
-- Write to a file only in debug builds to help reproduce intermittent issues;
-- Keep only the head and tail of oversized messages to avoid bloating log files.
-
-It is worth noting that `Logger` only decides "where to write", not "how much to print"; the amount printed is still controlled by `level`.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Request enters HttpLoggingInterceptor"] --> B{"Is level NONE"}
-    B -->|Yes| C["proceed directly without printing anything"]
-    B -->|No| D["Record start time and request method"]
-    D --> E{"Is level at least HEADERS"}
-    E -->|Yes| F["Assemble request headers and mask sensitive headers per redactHeader"]
-    E -->|No| G["Log only URL and request method"]
-    F --> H{"Is level BODY"}
-    G --> H
-    H -->|Yes| I["Write request body to Buffer and log it, watching memory usage"]
-    H -->|No| J["proceed to get the response"]
-    I --> J
-    J --> K["Log response code, duration, and response headers"]
-    K --> L{"Is level BODY"}
-    L -->|Yes| M["Read and print the full response body, then hand it back to the business code"]
-    L -->|No| N["Return the response directly"]
-```
-
-## 4. Code: From Problematic to Correct
-
-Anti-pattern: hard-coding `BODY` regardless of build type, and printing logs directly with `println`.
+**`BODY`** prints everything in `HEADERS`, plus request and response bodies when they are plain text. Binary bodies are summarized rather than dumped. The interceptor must buffer the body to log it, then rebuild a readable body for the caller.
 
 ```kotlin
-// Anti-pattern: BODY stays on in production, so large responses go straight into memory; tokens appear in logs in plaintext
-val client = OkHttpClient.Builder()
-    .addInterceptor(
-        HttpLoggingInterceptor().apply {
-            level = HttpLoggingInterceptor.Level.BODY   // Also active in production
-        }
-    )
-    .build()
-
-// Anti-pattern 2: printing with println yourself, with no way to level or disable it
-client.newCall(request).execute().use {
-    println("response=${it.body?.string()}")   // Consumes the body, so the business code gets null
+val logging = HttpLoggingInterceptor().apply {
+    level = HttpLoggingInterceptor.Level.HEADERS
+    redactHeader("Authorization")
+    redactHeader("Cookie")
 }
 ```
 
-Correct approach 1: automatically degrade by build type and mask sensitive headers.
+Install the interceptor on the client. As an application interceptor it logs the logical call once. As a network interceptor it logs each hop, including redirects, and can show headers OkHttp added on the wire.
+
+## Performance cost
+
+`NONE` has negligible cost. `BASIC` writes a few short lines per call. `HEADERS` grows with header count and still avoids body copies.
+
+`BODY` is the expensive level. It reads the full request body when the body is not one-shot, and it reads the full response body into memory to print it. Large downloads, multipart uploads, and image payloads inflate latency, heap use, and log volume. Logging can also change timing enough to hide races. Never enable `BODY` for unbounded streams.
+
+## Release strategy by build type
+
+Choose the level from the build type when you construct the singleton client. Debug builds may use `BODY` or `HEADERS` on a developer device. Release builds should use `NONE`, or `BASIC` if operations still need a coarse request trail without payloads.
 
 ```kotlin
-// Good 1: only log BODY in Debug builds
-private fun loggingInterceptor(): HttpLoggingInterceptor {
-    val logger = HttpLoggingInterceptor.Logger { message ->
-        // Custom output to make collection or file writing easier
-        Log.d("OkHttp", message)
+val logging = HttpLoggingInterceptor().apply {
+    level = if (BuildConfig.DEBUG) {
+        HttpLoggingInterceptor.Level.BODY
+    } else {
+        HttpLoggingInterceptor.Level.NONE
     }
-    return HttpLoggingInterceptor(logger).apply {
-        level = if (BuildConfig.DEBUG) {
-            HttpLoggingInterceptor.Level.BODY
-        } else {
-            HttpLoggingInterceptor.Level.NONE
-        }
-        // Mask sensitive headers; applies to both HEADERS and BODY levels
-        redactHeader("Authorization")
-        redactHeader("Cookie")
-    }
+    redactHeader("Authorization")
 }
 
 val client = OkHttpClient.Builder()
-    .addInterceptor(loggingInterceptor())
+    .addInterceptor(logging)
     .build()
 ```
 
-Correct approach 2: observe network traffic only for specific hosts, and only in debug builds.
-
-```kotlin
-// Good 2: use a network interceptor to observe real messages, but only for test hosts
-val debugClient = OkHttpClient.Builder()
-    .addInterceptor(AuthInterceptor(tokenStore))
-    .addNetworkInterceptor { chain ->
-        val host = chain.request().url.host
-        // Enable only for test-environment hosts to avoid polluting business logs
-        if (host.endsWith("test.example.com")) {
-            HttpLoggingInterceptor(::println)
-                .setLevel(HttpLoggingInterceptor.Level.HEADERS)
-                .intercept(chain)
-        } else {
-            chain.proceed(chain.request())
-        }
-    }
-    .build()
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Log level only affects log volume, not performance | `BODY` reads the entire response body into memory, and large responses cause noticeable memory churn |
-| Keeping `BODY` in production helps troubleshoot | Production should disable it or drop to `NONE`; use `BASIC` when you need to investigate timing and status codes |
-| `redactHeader` masks everything at every level | It only applies to levels that output request headers; `BODY` still prints sensitive fields inside business data |
-| Reading the body after logging does not affect the business code | Calling `body.string()` yourself consumes and closes the body, so the business side reads `null` |
-| Putting it in a network interceptor is better because it sees more | Redirects and retries print the same request multiple times, multiplying log volume |
-| The default level is `BASIC` | The default is `NONE`; if you do not set it explicitly, nothing is output |
-
-## 6. Self-Check List
-
-- [ ] Can name the four levels, what each outputs, and the stage each suits.
-- [ ] Can explain why the `BODY` level brings memory risk.
-- [ ] Can mask sensitive request headers with `redactHeader` and explain its scope.
-- [ ] Can write a solution that switches levels based on `BuildConfig.DEBUG` and automatically disables logging in production.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Keep redaction on in every build type. Debug logs are often copied into bug reports. If a release build needs diagnostics, prefer `BASIC` plus `EventListener` timings over `BODY`. Do not leave a runtime switch that remote config can raise to `BODY` in production without a privacy review.

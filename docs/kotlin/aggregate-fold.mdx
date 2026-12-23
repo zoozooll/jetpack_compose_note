@@ -5,151 +5,42 @@ sidebar_label: "Aggregation & Folding"
 description: "Explains the initial-value difference between fold and reduce, how their behavior differs on empty collections, and the principles for choosing between sumOf, maxByOrNull, sortedBy, and distinctBy."
 ---
 
-# Aggregation & Folding
+**Aggregation** combines many collection elements into one result, or selects a representative element. **Folding** walks the collection while carrying an accumulator. Kotlin offers general fold operators and more specific operators for sums, maxima, sorting, and uniqueness. Choose by the result you need.
 
-> Home entry: **Aggregation & Folding — fold / reduce / sumOf / maxByOrNull / sortedBy / distinctBy**
+## `fold` versus `reduce`: initial value and empty collections
 
-## 1. Key Takeaways
+`fold(initial)` starts with the value you provide and combines each element into the accumulator. The accumulator type may differ from the element type, so `fold` can build a string from numbers or a map from records.
 
-1. `fold` takes an initial value, and the accumulator type can differ from the element type; `reduce` uses the first element as the initial value, locks the type to the element type, and **throws `UnsupportedOperationException` on an empty collection**.
-2. `fold` traverses **from left to right**, while `foldRight` goes from right to left. When the result type differs, you can only choose `fold`, because mutable accumulators (such as `StringBuilder`) degrade in efficiency with `foldRight`.
-3. `sumOf` automatically selects the `Int` / `Long` / `Double` overload, and `maxByOrNull` / `minByOrNull` return nullable types (`null` for an empty collection). These are the correct replacements for the deprecated `maxBy` / `minBy`.
+`reduce` has no separate initial value. It starts with the first element, so the accumulator type is the element type. If the collection is empty, `reduce` has nothing to start from and throws `UnsupportedOperationException`. `fold` with an explicit initial value returns that initial value for empty input. `reduceOrNull` returns `null` when the collection is empty.
 
-## 2. Under the Hood
+```kotlin
+val total = listOf(1, 2, 3).fold(0) { acc, value -> acc + value }
+val joined = listOf("a", "b").fold("start") { acc, value -> "$acc-$value" }
+val firstOrNull = emptyList<Int>().reduceOrNull { acc, value -> acc + value }
+```
 
-### The Difference Between fold and reduce
-
-| Dimension | `fold(initial)` | `reduce` |
+| Operator | Starting point | Empty collection |
 | --- | --- | --- |
-| Initial value | Must be provided | Uses the first element |
-| Result type | Can differ from the element type | Must be the same as the element type |
-| Empty collection | Returns the initial value | Throws `UnsupportedOperationException` |
-| Single-element collection | Computes `op(initial, e)` | Returns the element directly; `op` is not called |
-| Typical use | Accumulating into another structure | Same-type sum/product/max |
+| `fold(initial)` | Caller-supplied initial value | Returns the initial value |
+| `reduce` | First element | Throws |
+| `reduceOrNull` | First element | Returns `null` |
 
-`reduce`'s empty-collection exception is only exposed at **runtime**, which is its biggest risk compared with `fold`: the type system does not warn you that the collection might be empty.
+Use `fold` when you need a custom initial value or a result type different from the elements. Use `reduce` only when the collection is known to be non-empty and the result type matches the elements.
 
-### Common Aggregation Functions Compared
+## Choosing `sumOf`, `maxByOrNull`, `sortedBy`, and `distinctBy`
 
-| Function | Empty collection result | Return type | Notes |
-| --- | --- | --- | --- |
-| `sum()` | `0` | Numeric type | Only supports numeric elements |
-| `sumOf { }` | `0` / `0L` / `0.0` | Determined by the selector | Recommended; avoids intermediate objects |
-| `fold` | Initial value | Generic `R` | Most general |
-| `reduce` | Throws an exception | Element type | Unsafe on empty collections |
-| `maxByOrNull` | `null` | `T?` | Replaces the deprecated `maxBy` |
-| `maxOrNull` | `null` | `T?` | Requires `T : Comparable<T>` |
-| `average()` | `NaN` | `Double` | Numeric only |
+These operators express a more specific intent than a general fold.
 
-### Stability of sortedBy and distinctBy
-
-- `sortedBy` is a **stable sort** (backed by a merge variant of `java.util.Arrays.sort`), so equal elements keep their original order; use `sortedByDescending` for descending order and `sortedWith(compareBy(...).thenBy(...))` for multiple keys.
-- `distinctBy` deduplicates by the selector and keeps the element from its **first occurrence**; internally it uses `HashSet` for duplicate detection, with O(n) complexity.
-- Both `sortedBy` and `distinctBy` return a new collection without modifying the original.
-
-### Why sumOf Beats map Followed by sum
-
-`list.map { it.price }.sum()` first creates a `List<Int>` and then sums it, paying for an extra full allocation; `list.sumOf { it.price }` accumulates directly during traversal with zero intermediate collections, and can automatically choose the `Int` / `Long` / `Double` overload to avoid boxing.
-
-## 3. Flowchart
-
-```mermaid
-flowchart TD
-    A["Need to aggregate a collection"] --> B{"Could the collection be empty?"}
-    B -- "Yes" --> C{"Need a nullable result or a default value?"}
-    C -- "Nullable" --> D["maxByOrNull / minByOrNull / firstOrNull"]
-    C -- "Default value" --> E["fold with an initial value"]
-    B -- "Definitely non-empty" --> F{"Same result type as the element type?"}
-    F -- "Yes" --> G["reduce or sumOf"]
-    F -- "No" --> H["fold with a custom accumulator type"]
-    E --> I["Then shape the result with sortedBy / distinctBy as needed"]
-    G --> I
-    H --> I
-    D --> I
-```
-
-## 4. Code: From Problematic to Correct
-
-Bad example: using `reduce` on a collection that may be empty crashes on an empty list; using the deprecated `maxBy` returns a nullable value that is never handled.
+- `sumOf { ... }` adds numeric values, or numeric results derived from each element. Use it when the answer is a total. Prefer it over `map { ... }.sum()` when you want to avoid an intermediate list of mapped numbers.
+- `maxByOrNull { ... }` returns the **element** whose selector key is largest, or `null` when the collection is empty. Use it when you need the record that owns the maximum, not only the maximum key. `maxOfOrNull` returns the key itself.
+- `sortedBy { ... }` returns a **new list** of all elements ordered by a key. Use it when you need the full ordered sequence. It does more work than selecting a single maximum.
+- `distinctBy { ... }` keeps the first element for each distinct key and preserves encounter order. Use it when uniqueness is defined by a field, not by full-object equality.
 
 ```kotlin
-// Bad example 1: reduce throws UnsupportedOperationException on an empty collection
-fun totalPrice(orders: List<Order>): Int =
-    orders.map { it.price }.reduce { acc, p -> acc + p }
-
-// Bad example 2: maxBy is deprecated, and its T? return type is treated as non-null
-@Suppress("DEPRECATION")
-fun bestSeller(items: List<Item>): Item =
-    items.maxBy { it.sales }!!    // Throws NPE on an empty collection
+val payroll = employees.sumOf { it.salary }
+val top = employees.maxByOrNull { it.salary }
+val ranked = employees.sortedBy { it.salary }
+val uniqueIds = employees.distinctBy { it.id }
 ```
 
-Good example 1: `fold` handles empty collections and different accumulator types, while `sumOf` replaces map + sum.
-
-```kotlin
-// fold: initial value is 0, an empty collection safely returns 0; the accumulator type can differ from the element type
-fun totalPrice(orders: List<Order>): Int =
-    orders.fold(0) { acc, order -> acc + order.price }
-
-// fold accumulating into another structure: a Map of totals per category
-fun amountByCategory(orders: List<Order>): Map<String, Int> =
-    orders.fold(mutableMapOf()) { acc, order ->
-        acc[order.category] = (acc[order.category] ?: 0) + order.price
-        acc
-    }
-
-// fold accumulating into a StringBuilder, avoiding repeated string concatenation in the loop
-fun joinNames(users: List<User>): String =
-    users.fold(StringBuilder()) { sb, user ->
-        if (sb.isNotEmpty()) sb.append(", ")
-        sb.append(user.name)
-    }.toString()
-
-// sumOf: zero intermediate collections, and automatically selects the Long overload to avoid overflow
-fun totalBytes(files: List<FileMeta>): Long = files.sumOf { it.sizeBytes.toLong() }
-```
-
-Good example 2: empty-collection-safe extrema, stable sorting, and deduplication combined.
-
-```kotlin
-data class Item(val sku: String, val sales: Int, val price: Int, val updatedAt: Long)
-
-// maxByOrNull returns T?, so the caller must handle null; the compiler forces you to face empty collections
-fun bestSeller(items: List<Item>): Item? = items.maxByOrNull { it.sales }
-
-// Multi-key sorting: sales descending first, then updatedAt descending for ties
-fun ranked(items: List<Item>): List<Item> = items.sortedWith(
-    compareByDescending<Item> { it.sales }.thenByDescending { it.updatedAt }
-)
-
-// distinctBy keeps the first occurrence; useful after sorting when you want "only the latest entry per sku"
-fun latestPerSku(items: List<Item>): List<Item> =
-    items.sortedByDescending { it.updatedAt }.distinctBy { it.sku }
-
-fun main() {
-    val empty = emptyList<Item>()
-    println(empty.fold(0) { acc, i -> acc + i.sales })   // 0, safe
-    println(empty.maxByOrNull { it.sales })              // null
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| `reduce` and `fold` differ only by an initial-value parameter | They also differ in empty-collection behavior (`reduce` throws `UnsupportedOperationException`) and in result-type freedom |
-| `reduce` calls the lambda once on a single-element collection | It does not: it returns the element directly, with zero calls to `op`; code relying on side effects of `op` will break |
-| `maxBy` is still available in the standard library | It is deprecated; use `maxByOrNull`, whose return type is nullable, and handle the null branch |
-| `sumOf` and `map{}.sum()` are completely equivalent | The former has zero intermediate collections; when accumulating `Int`, use `sumOf { it.x.toLong() }` to avoid overflow |
-| `distinctBy` keeps the last duplicate element | It keeps the **first** occurrence; to keep the latest entry, sort first |
-| `fold` and `foldRight` differ only in order | For immutable structures the order is interchangeable, but mutable accumulators such as `StringBuilder` degrade to O(n²) with `foldRight` |
-
-## 6. Self-Check Checklist
-
-- [ ] I can describe the exact behavior differences between `fold` and `reduce` on empty and single-element collections.
-- [ ] I can explain why `sumOf` is better than `map { }.sum()`, and write a version that avoids `Int` overflow.
-- [ ] I can write multi-key sorting (`compareBy().thenBy()`) combined with "deduplicate and keep the latest".
-- [ ] I can list at least three empty-collection-safe aggregation functions and their return values.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Prefer the operator whose name matches the question. `sumOf` answers "what is the total". `maxByOrNull` answers "which item is largest". `sortedBy` answers "what is the full order". `distinctBy` answers "which items remain after removing duplicate keys". Collection operators are eager and may allocate intermediate collections. Use a `Sequence` only when lazy evaluation or early termination helps on large data, and measure before optimizing.

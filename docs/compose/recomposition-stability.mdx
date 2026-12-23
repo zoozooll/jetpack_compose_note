@@ -5,199 +5,40 @@ sidebar_label: "Recomposition Stability"
 description: "Explains how the Compose compiler infers type stability, why unstable parameters prevent children from skipping recomposition, and the three ways to fix it."
 ---
 
-# Recomposition Stability
+Stability is the Compose compiler’s judgment about whether a type can be compared safely across recompositions. A stable type promises that `equals` is consistent with the public data the UI cares about, and that the runtime can tell when a value has not changed. Unstable parameters make a child harder to skip. The compiler infers stability from the type, and application code can restore skippability in three standard ways.
 
-> Home entry: **Recomposition Stability — stable / immutable, @Stable, and avoiding full recomposition caused by unstable parameters**
+## How the compiler infers type stability
 
-## 1. Core Conclusions
+The compiler treats primitives, `String`, and function types as stable. A class is inferred stable when all of its public properties are stable and the class is not known to mutate those properties in a way composition cannot observe.
 
-1. Whether a composable can "skip recomposition" depends on **whether each of its parameters is stable**: as long as a single parameter is judged unstable by the compiler, the whole function becomes non-skippable, and it runs whenever its parent recomposes—even if the parameter values have not changed at all.
-2. The annotations carry two different meanings: `@Immutable` promises that "all properties of an instance never change after creation", while `@Stable` promises that "property changes are notified (e.g. via `mutableStateOf`), and `equals` is consistent with the properties". Misusing `@Immutable` on a class that contains `mutableStateOf` makes Compose **permanently skip that update**, freezing the UI.
-3. The three interfaces `List` / `Map` / `Set` are all unstable in the eyes of the compiler (their implementations may be `MutableList`); a `data class` with a `val items: List<X>` property is no longer stable as a whole. There are only three fixes: switch to immutable collections from `kotlinx.collections.immutable`, add an annotation, or pass `( ) -> Unit` and primitives instead.
-
-## 2. How It Works
-
-### How the Compiler Determines Stability
-
-| Condition | Conclusion |
-| --- | --- |
-| All properties are `val` and their types are themselves stable | Stable |
-| Any `var` property exists (even without `mutableStateOf`) | Unstable |
-| A property type is the `List` / `Set` / `Map` interface | Unstable |
-| Property type `Flow` / `State` | `State` is stable; a bare `Flow` is unstable |
-| Classes from modules that do not enable the Compose compiler | Cannot be inferred; treated as unstable |
-| Generic type parameter `T` without a `@Stable` constraint | Unstable |
-
-### Semantic Difference Between the Two Annotations
-
-| Annotation | What It Promises | Cost of Misuse |
-| --- | --- | --- |
-| `@Immutable` | After an instance is created, none of its public properties ever change; `equals` can be compared safely | Applied to an object that changes → Compose thinks the value never changed and skips updates, so the UI stops refreshing |
-| `@Stable` | Properties may change, but changes are notified through `State`, and `equals` stays consistent with the properties | Applied to a class with inconsistent `equals` → updates that should be skipped are not, or updates that should happen are skipped |
-| Neither | Inferred by the compiler | With a `List` parameter, inferred as unstable |
-
-A typical legitimate use of `@Stable` is implementing your own "observable collection" or "state holder":
+`@Immutable` tells the compiler that public data never changes after construction. `@Stable` tells the compiler that the type will notify composition when its observable data changes, even if some fields are mutable, as `MutableState` does. These annotations are contracts. Marking a mutable, unobservable class as stable causes missed updates.
 
 ```kotlin
-@Stable
-class SearchUiState(private val query: MutableState<String>) {
-    var query: String
-        get() = query.value
-        set(value) { query.value = value }
-}
-```
-
-### Stability Configuration and Compiler Reports
-
-| Approach | How | When to Use |
-| --- | --- | --- |
-| Immutable collections | Use `ImmutableList` / `persistentListOf()` from `kotlinx.collections.immutable` | Domain data classes that contain collections |
-| Annotations | Add `@Immutable` or `@Stable` to the data class | The class truly satisfies the contract |
-| Stability configuration file | `composeCompiler { stabilityConfigurationFile = ... }` lists trusted classes | Third-party library types whose source you cannot change |
-| Compiler reports | `reportsDestination` generates `*-composables.txt` / `*-classes.txt` | Pinpoint which class is unstable and which function is non-skippable |
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Compose compiler scans composable signatures"] --> B["Infer stability for each parameter type"]
-    B --> C{"Can the type be inferred in this module?"}
-    C -- "No, e.g. third-party library" --> D["Look up the stability configuration file"]
-    D --> E{"Declared stable in the config file?"}
-    E -- "Yes" --> F["Mark as stable"]
-    E -- "No" --> G["Mark as unstable"]
-    C -- "Yes" --> H{"Are all properties val with stable types?"}
-    H -- "Yes" --> F
-    H -- "No" --> I{"Has @Immutable or @Stable annotation?"}
-    I -- "Yes" --> F
-    I -- "No" --> G
-    F --> J{"Are all parameters stable?"}
-    J -- "Yes" --> K["Mark function as skippable"]
-    J -- "No" --> L["Function is not skippable; parent recomposition always invokes it"]
-    K --> M["On recomposition, compare each parameter with equals"]
-    M --> N{"Are all parameters equal?"}
-    N -- "Yes" --> O["Skip this recomposition; do not execute the function body"]
-    N -- "No" --> P["Execute the function body and update nodes"]
-    L --> P
-```
-
-## 4. Code: From Bad to Good
-
-The bad example's data class has `var` and `MutableList`, so any component that receives it becomes non-skippable every time.
-
-```kotlin
-// Bad example: var property + MutableList → compiler judges it unstable
-data class BadArticle(
-    var title: String,                       // var is immediately treated as unstable
-    val tags: MutableList<String>            // mutable collection, also unstable
-)
-
-@Composable
-fun BadArticleCard(article: BadArticle) {    // this function is not skippable
-    Column {
-        Text(article.title)
-        Text(article.tags.joinToString())
-    }
-}
-
-@Composable
-fun BadFeed(articles: List<BadArticle>) {
-    // every time the parent recomposes, all cards execute again
-    Column { articles.forEach { BadArticleCard(it) } }
-}
-```
-
-Good example 1 replaces mutable fields with immutable collections and `val`, letting the compiler infer stability directly.
-
-```kotlin
-// Good example 1: all vals + immutable collections → automatically inferred as stable
-// Requires the kotlinx-collections-immutable dependency alongside androidx.compose.runtime
-data class Article(
-    val id: String,
-    val title: String,
-    val tags: ImmutableList<String> = persistentListOf()
-)
-
-@Composable
-fun ArticleCard(article: Article, onClick: (String) -> Unit) {
-    // stable parameters + stable lambda → skippable; does not re-execute when the title is unchanged
-    Column(modifier = Modifier.clickable { onClick(article.id) }) {
-        Text(article.title)
-        Text(article.tags.joinToString())
-    }
-}
-
-@Composable
-fun Feed(articles: ImmutableList<Article>, onOpen: (String) -> Unit) {
-    LazyColumn {
-        items(articles, key = { it.id }) { item ->
-            ArticleCard(article = item, onClick = onOpen)
-        }
-    }
-}
-```
-
-Good example 2 shows the two fallback approaches: annotating types that really are immutable, and using a stability configuration file to cover third-party types.
-
-```kotlin
-// Good example 2a: annotate only classes that genuinely satisfy the contract
 @Immutable
-data class UserProfile(
-    val id: String,
-    val name: String,
-    val avatarUrl: String
-)
+data class User(val id: String, val name: String)
+```
 
-// Good example 2b: properties change but notify through State, so use @Stable
-@Stable
-class FormState {
-    var email by mutableStateOf("")
-    var agreed by mutableStateOf(false)
-}
+A `data class` whose properties are all stable value types is inferred stable without an annotation. A class that holds a `List` from the standard library is inferred unstable, because the compiler cannot prove the list will not be mutated.
 
-/*
-  app/build.gradle.kts — enable compiler reports and the stability configuration
+## Why unstable parameters prevent skipping
 
-  composeCompiler {
-      // Generates *-composables.txt and *-classes.txt; shows directly which function is not skippable
-      reportsDestination = layout.buildDirectory.dir("compose_reports")
-      metricsDestination = layout.buildDirectory.dir("compose_metrics")
-      // When third-party library classes cannot be modified, declare trust via the config file
-      stabilityConfigurationFile = rootProject.layout.projectDirectory.file("stability.conf")
-  }
+Without strong skipping, a skippable composable compares each parameter with the previous composition. Stable parameters can be compared with `equals`. If any parameter is unstable, the compiler cannot trust that comparison, so the function is not skippable. When the parent recomposes, the child runs even if the unstable object is the same instance with the same contents.
 
-  Example stability.conf content (one fully qualified class name per line):
-  com.thirdparty.model.Settings
-  com.thirdparty.model.RemoteConfig
-*/
+Unstable lambdas have the same effect when they capture unstable values and are recreated on every parent recomposition. The child sees a new parameter and cannot skip.
 
+## Three ways to fix instability
+
+1. Change the type so inference succeeds: use `val` properties of stable types, and prefer immutable collections such as `kotlinx.collections.immutable.ImmutableList` when a list must cross a composable boundary.
+2. Apply `@Immutable` or `@Stable` when the type meets the contract but inference cannot see it, for example a class compiled in a module the Compose compiler did not process.
+3. Wrap or convert the value before the call: copy an unstable list into an immutable list, or pass only the stable fields the child needs.
+
+```kotlin
 @Composable
-fun ProfileHeader(profile: UserProfile, form: FormState) {
-    Column {
-        Text(profile.name)                 // UserProfile is stable → skippable
-        Text(form.email)                   // reads State; on change, recomposes precisely down to this line
+fun UserList(users: ImmutableList<User>) {
+    users.forEach { user ->
+        Text(user.name)
     }
 }
 ```
 
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| A `data class` is always stable | As soon as it contains `var` or `List` / `Map` / `Set` interface types, it is judged unstable |
-| Adding `@Immutable` only helps | Adding it to a mutable class makes Compose permanently skip updates, leaving the UI stuck on old values |
-| A list returned by `listOf()` is stable | Its static type is still `List`; the compiler cannot confirm a `MutableList` will never be passed in |
-| An unstable parameter just means "one extra comparison" | It makes the entire composable lose the ability to skip, and it runs on every parent recomposition |
-| Lambda parameters are always stable | If a variable captured by the lambda is unstable, the lambda itself is unstable; hoist the callback or use a method reference |
-| Guessing where it is slow by reading the code is enough | You must check the `restartable skippable` markers in the compiler reports; guessing leads to fixing the wrong place |
-
-## 6. Self-Check List
-
-- [ ] Can state the specific conditions the compiler uses to judge a type stable, and give three common unstable types.
-- [ ] Can distinguish the promises of `@Immutable` and `@Stable`, and explain the consequences of misusing `@Immutable`.
-- [ ] Can change a `List` parameter to `ImmutableList` and keep lambda parameters stable.
-- [ ] Know how to generate Compose compiler reports and what problem the stability configuration file solves.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Fix the type at the boundary where the composable is declared. Annotating a type that still mutates without notifying composition hides bugs rather than improving skip rates.

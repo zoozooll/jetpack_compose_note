@@ -5,189 +5,52 @@ sidebar_label: "Recomposition Scope & Skipping"
 description: "Explains what determines the boundaries of a recomposition scope, why read location matters more for performance than data structure, and the three practical ways to apply deferReads."
 ---
 
-# Recomposition Scope and Skipping
+A recomposition scope is the unit the runtime can restart without restarting the whole tree. The Compose compiler creates those scopes around restartable composable functions. Skipping then decides whether a child scope must run when its parent runs. Performance depends less on how data is shaped and more on where snapshot state is read, because a read subscribes the scope that performed it. Deferring reads, often called deferReads, moves those subscriptions to a later phase or a narrower scope.
 
-> Home entry: **Recomposition Scope and Skipping — restartable / skippable, deferReads, deferred reads via lambda parameters**
+## What determines recomposition scope boundaries
 
-## 1. Core Conclusions
+The compiler marks most non-inline `@Composable` functions as restartable. Each restartable function is a recomposition scope. Inline composables such as `Column` content lambdas do not create their own scope; they execute in the caller’s scope.
 
-1. Every **composable function call site** is a recomposition scope. A state change only invalidates and restarts the "smallest scope that read it", not the entire parent chain. So "where you read" matters more for performance than "what you store it as".
-2. `restartable` means the function can be restarted independently as a scope; `skippable` means it can be skipped entirely when none of its parameters have changed. Functions marked with both in the compiler report are the most efficient with respect to state; having only `restartable` without `skippable` means unstable types are mixed into the parameters.
-3. Deferring reads of a `State` from the composition phase to the layout/draw phase (`Modifier.offset { }`, `Modifier.graphicsLayer { }`, `drawBehind { }`) is what the official docs call deferReads: high-frequency changes like animations and scrolling therefore **do not trigger recomposition at all**, only rerunning layout or draw.
-
-## 2. How It Works
-
-### The Same Value, Different Read Locations
-
-| Approach | Read phase | Cost under high-frequency change |
-| --- | --- | --- |
-| `val y = scrollState.value; Modifier.offset(y.dp)` | Composition | Recomposes that scope and its children every frame |
-| `Modifier.offset { IntOffset(0, scrollState.value) }` | Layout | Only relayouts every frame |
-| `Modifier.graphicsLayer { translationY = scrollState.value.toFloat() }` | Draw | Only redraws every frame, the cheapest |
-| `Modifier.drawBehind { drawCircle(radius = size.minDimension / 2) }` | Draw | Same as above |
-| `Text("${scrollState.value}")` | Composition | The text node must be rebuilt; cannot be avoided |
-
-Note the last row: some reads **cannot be deferred**, because the text content itself is a composition product. In that case what you should do is not force deferral, but shrink the scope that reads it—extract `Text` into a small standalone function that only accepts an `Int`.
-
-### Two Versions of Common Modifiers
-
-| Composition-phase version | Deferred version | Deferred to |
-| --- | --- | --- |
-| `Modifier.alpha(a)` | `Modifier.graphicsLayer { alpha = a }` | Draw |
-| `Modifier.offset(x.dp, y.dp)` | `Modifier.offset { IntOffset(x, y) }` | Layout |
-| `Modifier.background(color)` | `Modifier.drawBehind { drawRect(color) }` | Draw |
-| `Modifier.rotate(deg)` | `Modifier.graphicsLayer { rotationZ = deg }` | Draw |
-| `Modifier.scale(s)` | `Modifier.graphicsLayer { scaleX = s; scaleY = s }` | Draw |
-
-### How Scopes Are "Shrunk"
-
-| Technique | How it works |
-| --- | --- |
-| Extract a child composable function | The call site forms a new scope; state is only read in the child scope |
-| Deferred reads via lambda parameters | Pass a `() -> Float`; the read happens in the child scope or the layout phase |
-| `derivedStateOf` | Folds high-frequency raw values into a low-frequency result, triggering only when the result changes |
-| Pass `State<T>` instead of `T` | Lets the receiver decide when to read; the parent scope is no longer invalidated by value changes |
-| `rememberUpdatedState` | Lets long-lived coroutines read the latest callback without putting the callback in the key and restarting |
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["State is written, e.g. scrollState.value changes"] --> B["The snapshot system records the list of readers of that state"]
-    B --> C["Notifies the recomposition scope where each reader lives"]
-    C --> D{"In which phase does the read happen"}
-    D -- "Composition phase" --> E["Mark the corresponding scope as needing recomposition"]
-    D -- "Layout phase" --> F["Only mark as needing relayout"]
-    D -- "Draw phase" --> G["Only mark as needing redraw"]
-    E --> H["On the next frame's flush, recompose according to the invalidation list"]
-    H --> I{"Is every parameter of this scope unchanged"}
-    I -- "Yes and skippable" --> J["Skip the function body and reuse the previous result"]
-    I -- "No or not skippable" --> K["Execute the function body and generate new node update instructions"]
-    K --> L["Child scopes continue to be skipped if their parameters are unchanged"]
-    F --> M["Run measure and layout"]
-    G --> N["Run draw without touching composition"]
-    J --> M
-    L --> M
-```
-
-## 4. Code: From Problematic to Correct
-
-The bad example reads the scroll position in the top-level composition, making the whole page a victim of high-frequency recomposition.
+A scope is invalidated when snapshot state it read is written. The runtime can then restart that function from its start. Boundaries therefore follow composable function calls, not layout nodes and not source files.
 
 ```kotlin
-// Bad: the scroll position is read during composition; scrolling once recomposes the entire page
 @Composable
-fun BadParallaxHeader(listState: LazyListState) {
-    val offset = listState.firstVisibleItemScrollOffset   // Read during composition
+fun Title(text: String) {
+    Text(text)
+}
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(200.dp)
-                .offset(y = (offset / 2).dp)                // The dp-based offset is also composition phase
-                .background(MaterialTheme.colorScheme.primaryContainer)
-        )
-        LazyColumn(state = listState) {
-            items(50) { index -> Text("Line $index", modifier = Modifier.padding(16.dp)) }
-        }
-    }
+@Composable
+fun Screen(title: String, count: Int) {
+    Title(title)
+    Text("Count: $count")
 }
 ```
 
-Good example 1 pushes reads into the layout and draw phases, so composition doesn't move at all while scrolling.
+`Title` is its own scope. A change to `count` can recompose `Screen` and skip `Title` if `title` is unchanged.
+
+## Why read location matters more than data structure
+
+A scope subscribes to every snapshot state it reads during composition. If a parent reads a high-frequency value and then passes a derived display string to children, the parent recomposes on every write, and every child that cannot skip runs as well.
+
+Splitting the same data into smaller classes does not help if the read still happens in a wide scope. Moving the read into the child that displays the value, or into a later phase, shrinks the invalidated region. Read location is the subscription site. Data structure only matters after that site is chosen.
+
+## Three practical ways to apply deferReads
+
+DeferReads means delaying a state read until the latest phase or the narrowest scope that needs it. Three patterns cover most cases.
+
+1. Pass a lambda that reads the state, instead of reading the state in the parent and passing the value. The child or the layout phase invokes the lambda.
+2. Use lambda-based modifiers such as `Modifier.offset` with a lambda, or `Modifier.graphicsLayer` with a lambda, so the read happens during layout or drawing.
+3. Read the state inside the smallest restartable composable that needs it, rather than in a large parent that also hosts unrelated UI.
 
 ```kotlin
-// Good 1: deferred reads; scrolling only triggers layout or draw
 @Composable
-fun ParallaxHeader(listState: LazyListState) {
-    Column(modifier = Modifier.fillMaxSize()) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(200.dp)
-                // Read during layout; only triggers remeasure
-                .offset { IntOffset(0, -listState.firstVisibleItemScrollOffset / 2) }
-                // Read alpha during draw; only triggers redraw
-                .graphicsLayer {
-                    alpha = (1f - listState.firstVisibleItemScrollOffset / 400f)
-                        .coerceIn(0.3f, 1f)
-                }
-                .background(MaterialTheme.colorScheme.primaryContainer)
-        )
-        LazyColumn(state = listState) {
-            items(50) { index -> Text("Line $index", modifier = Modifier.padding(16.dp)) }
-        }
-    }
-}
-```
-
-Good example 2 combines "shrinking the scope + deferred reads" for text updates that cannot be deferred, and folds high-frequency state with `derivedStateOf`.
-
-```kotlin
-// Good 2a: text must be rebuilt, so restrict the read to the smallest child scope
-@Composable
-fun ScrollIndicator(listState: LazyListState) {
-    // Only this tiny function recomposes on scroll; siblings are unaffected
-    Text(
-        text = "Scrolled ${listState.firstVisibleItemIndex} items",
-        style = MaterialTheme.typography.labelMedium
-    )
-}
-
-// Good 2b: fold a high-frequency Int into a low-frequency Boolean
-@Composable
-fun ScrollToTopButton(listState: LazyListState, onToTop: () -> Unit) {
-    val scope = rememberCoroutineScope()
-    val visible by remember {
-        // Only outputs a new value when crossing the threshold; other frames cause no invalidation
-        derivedStateOf { listState.firstVisibleItemIndex > 5 }
-    }
-
-    AnimatedVisibility(visible = visible) {
-        Button(onClick = { scope.launch { listState.animateScrollToItem(0) } }) {
-            Text("Back to top")
-        }
-    }
-}
-
-// Good 2c: pass the setter down as a lambda so the read stays in the child scope
-@Composable
-fun ProgressSlider(progress: () -> Float, onProgressChange: (Float) -> Unit) {
-    // progress is a function, not a value, so this scope isn't invalidated when progress changes
+fun OffsetBox(offsetPx: State<Int>) {
     Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(8.dp)
-            .drawBehind {
-                drawRect(Color.LightGray)
-                drawRect(
-                    color = Color.Blue,
-                    size = size.copy(width = size.width * progress().coerceIn(0f, 1f))
-                )
-            }
+        Modifier.offset {
+            IntOffset(x = offsetPx.value, y = 0)
+        }
     )
 }
 ```
 
-## 5. Common Pitfalls
-
-| Myth | Fact |
-| --- | --- |
-| Shrinking the data structure reduces recomposition | What determines the recomposition scope is the read location, not the data container itself |
-| `Modifier.offset(dp)` and `offset { }` differ only in syntax | The former reads in the composition phase, the latter in the layout phase; under high-frequency animation they differ by an order of magnitude |
-| Passing state as `State<T>` is "a lower-level style" | It hands the read permission to the receiver and is a way to actively shrink the scope, but it makes inner recomposition less obvious |
-| `derivedStateOf` is a replacement for `remember` | It solves "folding high-frequency input into low-frequency output"; if nothing changes, `remember` is enough |
-| All reads should be stuffed into `graphicsLayer` | It only affects drawing; anything that changes layout must use `offset { }` or `layout { }` |
-| Skipping a recomposition means children don't execute | When a parent is skipped its children are not re-invoked either, but a child that reads State itself still recomposes independently |
-
-## 6. Self-Check Checklist
-
-- [ ] You can explain why a composable function call site is a recomposition scope.
-- [ ] You can list at least three ways to defer state reads from the composition phase to the layout/draw phase.
-- [ ] You can shrink the invalidation range using both `derivedStateOf` and "passing `State` / passing a lambda".
-- [ ] You can read the `restartable` and `skippable` markers in the compiler report and judge why `skippable` is missing.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+The parent can pass `offsetPx` without reading `.value`. The offset lambda reads the state during layout, so composition can skip while the box still moves.

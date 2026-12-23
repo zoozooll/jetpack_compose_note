@@ -5,148 +5,51 @@ sidebar_label: "Common Modifiers"
 description: "Explains each of padding, size, fillMaxWidth, weight, offset, clip, background, and border: which phase they act in, parameter meanings, and common misuse."
 ---
 
-# Common Modifiers
+Eight modifiers cover most everyday layout and decoration. `padding`, `size`, `fillMaxWidth`, `weight`, and `offset` act in the layout phase. `clip`, `background`, and `border` act in the draw phase. Each one has a small parameter set, and misuse usually comes from treating them as interchangeable.
 
-> Home entry: **Common Modifiers — padding, size, fillMaxWidth, weight, offset, clip, background, border**
+## Layout modifiers: padding, size, fillMaxWidth, weight, and offset
 
-## 1. Core Conclusions
+`padding` subtracts space from the incoming constraints, measures the content in the remaining area, then adds the padding back when reporting size. `padding(16.dp)` applies the same inset on every side. `padding(horizontal = 16.dp, vertical = 8.dp)` splits the axes. Several `padding` calls stack; they do not replace each other.
 
-1. Among these eight, only `offset` and `weight` have special semantics: `offset` **does not change the measured size** and only shifts placement (neighboring siblings do not move aside); `weight` can only be used inside `RowScope` / `ColumnScope` and distributes **remaining space**.
-2. The `size` family has four variants: `size`, `width` / `height`, `sizeIn` / `sizeIn(minWidth, maxWidth, ...)`, and `requiredSize`. The first three are limited by parent constraints; `requiredSize` **ignores parent constraints** and forces its size, easily causing a child to overflow its parent container.
-3. `clip` together with `background` / `border` happens in the draw phase, and order determines what covers what; for rounded corners you must call `clip` before `background` for the background to actually be clipped to the rounded shape.
+`size(width, height)` asks for a fixed size, then clamps that request to the parent constraints. `sizeIn(minWidth, maxWidth, minHeight, maxHeight)` only bounds a range. `requiredSize` ignores parent constraints and can overflow the parent, so it is reserved for cases that truly need to break the incoming bounds.
 
-## 2. How It Works
+`fillMaxWidth(fraction = 1f)` sets both minimum and maximum width to a fraction of the parent maximum width. `fillMaxHeight` and `fillMaxSize` do the same for height and both axes. These modifiers need a parent that provides a finite maximum. Inside a vertically scrolling column the maximum height is unbounded, so `fillMaxHeight` cannot expand.
 
-The `Modifier` family can be grouped into three sets by phase; understanding the grouping is more effective than memorizing APIs:
+`weight(weight, fill = true)` exists only in `RowScope` and `ColumnScope`. The parent measures unweighted children first, then distributes leftover space by weight. With `fill = true`, the child is forced to occupy its share. With `fill = false`, the child may stay smaller than its share. `weight` is a share of remaining space, not a percentage of the parent.
 
-| Group | API | Phase | Changes measured size | Key parameters |
-| --- | --- | --- | --- | --- |
-| Size constraints | `size` / `sizeIn` / `requiredSize` / `fillMaxWidth` / `fillMaxSize` | Layout | Yes | `size: Dp`, `fraction: Float`, `minWidth` / `maxWidth` |
-| Space distribution | `weight(weight: Float, fill: Boolean = true)` | Layout | Yes (occupies remaining space) | With `fill = false` it does not expand itself and only takes the content width |
-| Position offset | `offset(x: Dp, y: Dp)`, `offset { IntOffset }` | Layout (placement) | No | Translates after placement; may exceed parent bounds |
-| Draw decoration | `background(color, shape)`, `border(width, color, shape)`, `clip(shape)` | Draw | No | Default `shape = RectangleShape` |
+`offset(x, y)` and `offset { IntOffset }` shift placement after measurement. The measured size stays the same, and siblings do not move aside, so an offset child can overlap neighbors. Use `offset` for visual nudges. Use `padding` when the layout itself should reserve space.
 
-### Differences in the size family
+## Draw modifiers: clip, background, and border
 
-| Syntax | Behavior | Use case |
-| --- | --- | --- |
-| `Modifier.size(48.dp)` | Fixes both width and height, subject to the parent's `maxConstraints` | Icons, avatars |
-| `Modifier.sizeIn(minWidth = 48.dp, maxWidth = 120.dp)` | Only constrains within a range | Adaptive buttons |
-| `Modifier.fillMaxWidth(0.5f)` | Takes 50% of the parent's maximum width | Dividers, half-width cards |
-| `Modifier.requiredSize(300.dp)` | Ignores parent constraints; may overflow | Rarely used; use with caution |
-| `Modifier.wrapContentSize()` | Aligns content in some direction within the size given by the parent | Combined with `fillMaxSize` for centering |
+`clip(shape)` clips later drawing and later content to a shape. The default shape on `background` and `border` is `RectangleShape`. `background(color, shape)` paints a fill. `border(width, color, shape)` paints a stroke. Neither `background` nor `border` changes the measured size.
 
-### The essence of weight
-
-`weight` is not "splitting the width proportionally"; it is "**first subtracting the space occupied by all fixed-size children, then distributing the remaining space by weight**". So when a row contains both fixed-width and `weight` children, the fixed-width portion is deducted first:
-
-| Child | Syntax | Actual width (parent width 360dp) |
-| --- | --- | --- |
-| Avatar | `Modifier.size(40.dp)` | 40 |
-| Title | `Modifier.weight(1f)` | All of the remaining 320dp |
-| Icon | `Modifier.size(24.dp)` | 24 |
-
-If a `weight` child's content is wider than the space allocated to it, it overflows — `weight` provides the constraint `minWidth = maxWidth = allocated value`, and `Text` does not wrap by default, so it draws outside its bounds. In that case add `overflow = TextOverflow.Ellipsis` or `maxLines = 1` to the `Text`.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Row measurement begins<br/>Parent gives max width 360"] --> B["First measure all children without weight"]
-    B --> C["Accumulate fixed sizes 40 + 24 = 64"]
-    C --> D["Remaining space 360 - 64 = 296"]
-    D --> E["Distribute remaining space by weight"]
-    E --> F["Pass fixed constraints to weighted children<br/>minWidth equals maxWidth equals allocated value"]
-    F --> G["Children run their own size and padding chains internally"]
-    G --> H["Placement: offset translates at this stage<br/>Not involved in measurement, does not affect sibling positions"]
-    H --> I["Draw: clip clips, then background and border are painted in order"]
-```
-
-Note the division of labor between measurement and drawing: `offset` only affects step H, so it can overlap siblings; `clip` only affects step I, so it cannot clip a `background` that sits further out than itself.
-
-## 4. Code: From Problematic to Correct
-
-First, consider a misuse of `weight`: the outer `Row` sets both `fillMaxWidth` and fixed-width children, and the `Text` has no line limit, so long text pushes the right icon off the screen.
+Order decides what is clipped. `clip` must come before `background` and `border` when the fill and stroke should follow rounded corners. `background` should come before inner `padding` when the fill should cover the padded area. A `border` drawn outside a `clip` can still appear, but child content is clipped only by a `clip` that wraps that content.
 
 ```kotlin
-// Counterexample: the space allocated by weight cannot fit the text, and the overflow draws past the bounds
 @Composable
-fun BadRow(title: String) {
-    Row(modifier = Modifier.fillMaxWidth()) {
-        Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(40.dp))
-        Text(
-            text = title,
-            modifier = Modifier.weight(1f)   // Constraints are fixed, but Text neither wraps nor ellipsizes by default
-        )
-        Icon(Icons.Default.MoreVert, contentDescription = null, modifier = Modifier.size(24.dp))
-    }
-}
-```
-
-The correct approach is to add `maxLines` and `overflow` to the text inside `weight`, letting the content adapt to the allocated space.
-
-```kotlin
-// Correct example 1: text inside weight ellipsizes on its own, so the layout is not burst by content
-@Composable
-fun GoodRow(title: String) {
+fun GoodCard(title: String) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .padding(16.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp))
+            .padding(16.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(40.dp))
         Text(
             text = title,
-            modifier = Modifier
-                .weight(1f)
-                .padding(horizontal = 12.dp),
+            modifier = Modifier.weight(1f),
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            overflow = TextOverflow.Ellipsis,
         )
-        Icon(Icons.Default.MoreVert, contentDescription = null, modifier = Modifier.size(24.dp))
+        Text(
+            text = "New",
+            modifier = Modifier.offset(y = (-2).dp),
+        )
     }
 }
 ```
 
-The second correct example uses all eight modifiers on one card; note that `clip` must come before `background` and `border`.
-
-```kotlin
-// Correct example 2: card composition; clip first so the rounded background and border are clipped
-@Composable
-fun GoodCard() {
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(16.dp)
-            .clip(RoundedCornerShape(16.dp))          // Clip first
-            .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(16.dp))
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp))
-            .padding(16.dp)                            // Inset again; the background still fills the card
-    ) {
-        Text(text = "Rounded card", modifier = Modifier.offset(y = 2.dp))  // Fine-tuning does not affect size
-    }
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| `offset` pushes siblings aside | It only translates during placement and does not participate in measurement; sibling positions stay unchanged, so overlapping is possible |
-| `weight` is a percentage of the parent container | It is relative to **the remaining space after fixed sizes are deducted**, and is only available inside `RowScope` / `ColumnScope` |
-| `background` has built-in rounded corners | You must pass the `shape` parameter, and `clip` must come before it to actually clip child content |
-| `requiredSize` is "safer" than `size` | It ignores parent constraints and overflows without error; use it only when you truly need to override constraints |
-| `fillMaxWidth()` and `weight(1f)` are interchangeable | In a `Row`, `fillMaxWidth` makes the first child swallow the entire width |
-| `border` occupies layout space | It is draw content and does not change the measured size |
-
-## 6. Self-Check List
-
-- [ ] You can explain how `size`, `sizeIn`, `requiredSize`, and `fillMaxWidth` differ in constraints and their use cases.
-- [ ] You can explain the allocation order of `weight` and why fixed-width children affect the result.
-- [ ] You know `offset` does not change measured size and can give an example where it differs semantically from `padding`.
-- [ ] You can write a rounded card with `clip` + `background` + `border` in the correct order.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Give weighted text a line limit so it stays inside the allocated width. Keep `offset` for small visual shifts. Clip before you paint when the card uses rounded corners.

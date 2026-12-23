@@ -5,204 +5,51 @@ sidebar_label: "Coroutine Exception Handling"
 description: "Explains the exception propagation paths of launch and async, the isolation boundary of supervisorScope, why CoroutineExceptionHandler only takes effect on root coroutines, and the rule that CancellationException must be rethrown."
 ---
 
-# Coroutine Exception Handling
+Coroutine failures follow the parent-child **job hierarchy**. In a regular scope, an uncaught child failure usually cancels the parent and the parent's other children. Cancellation then travels through the tree. `launch` and `async` expose that failure on different paths. `supervisorScope` changes the isolation boundary. `CoroutineExceptionHandler` is a last-resort reporter, not a general `try`/`catch`.
 
-> Home entry: **Coroutine Exception Handling — CoroutineExceptionHandler, SupervisorJob, try/catch boundaries**
+## Exception paths of `launch` and `async`
 
-## 1. Key Takeaways
+An uncaught exception in `launch` cancels that coroutine and propagates to the parent. If the failure reaches a **root** coroutine, the runtime reports it. In Android and other hosts, that report may crash the process unless a handler is installed.
 
-1. Coroutine exceptions **propagate upward along the Job tree**: an uncaught exception in a child coroutine cancels its parent Job, the parent Job then cancels all remaining sibling coroutines, and the entire subtree fails together.
-2. `CoroutineExceptionHandler` only takes effect on the **root coroutine**; attaching it to a child coroutine is simply ignored, because it is only invoked when there is no parent coroutine to take over, and a child coroutine's exception is always handed to the parent Job first.
-3. `CancellationException` is not an "error" — it is a cancellation signal. Once `catch (e: Exception)` swallows it, cancellation no longer propagates upward, and both `finally` and `join()` behave abnormally. Therefore it **must be rethrown**.
-
-## 2. Under the Hood
-
-### 1. Who Is the Real "Handler" of an Exception
-
-An exception thrown inside a coroutine does not stop at the line where it was thrown. Inside `launch` there is effectively `try { block() } catch (e: Throwable) { ... }`: after catching, it calls `job.cancel` and hands the exception to the parent Job's `childCancelled`. So a child coroutine crashing = parent Job cancelled = sibling coroutines cancelled.
-
-Only when the exception climbs to a **root coroutine** (no parent Job — typically `GlobalScope`, a direct `launch` on `CoroutineScope(Job())`, or `viewModelScope.launch`) does it enter `handleCoroutineException`: first it looks for a `CoroutineExceptionHandler`; if none is found, it hands off to the thread's `Thread.uncaughtExceptionHandler` (on Android, that triggers a crash).
-
-### 2. Differences Between launch / async / Scope Functions
-
-| Construction | Exception carrier | When thrown | Does `CoroutineExceptionHandler` take effect |
-| --- | --- | --- | --- |
-| `launch` | Thrown directly to the Job | Immediately | Effective on root coroutines; ignored on child coroutines |
-| `async` | Stored in `Deferred` | When `await()` is called | No; the exception is wrapped in `Deferred` |
-| `coroutineScope { }` | Propagated up to the caller | Immediately | No; handled by the caller's `try/catch` |
-| `supervisorScope { }` | Only affects the failing child coroutine | Immediately | Child `launch`es each go through their own handler |
-| `runBlocking { }` | Thrown to the caller | Immediately | Effective as a root coroutine |
-
-`async` is the most misunderstood: its purpose is to "bring the result or exception back", so exceptions are **not** reported automatically — they are cached in the `Deferred`. If you call `async` without `await`, the exception is silently discarded for good.
-
-### 3. What SupervisorJob Isolates
-
-The only difference between `Job()` and `SupervisorJob()` is that `supervisorJob.childCancelled()` directly returns `false`, meaning "I will not cancel myself because you failed". Therefore:
-
-- If one `launch` inside `supervisorScope { }` fails, only that one is cancelled; sibling coroutines keep running, and `supervisorScope` itself returns normally.
-- Even when the **last** child coroutine inside `supervisorScope` fails, `supervisorScope` still returns normally and does not throw to its own caller — this is the key difference from `coroutineScope`.
-- An `async` failure under `SupervisorJob` still only throws when `await()` is called; `SupervisorJob` only prevents propagation, it does not report the exception.
-
-### 4. The Default Combination on Android
-
-Both `viewModelScope` and `lifecycleScope` are `SupervisorJob() + Dispatchers.Main.immediate`. This means:
-
-- An exception thrown in `viewModelScope.launch` does **not** cancel other `launch`es;
-- But it is a root coroutine, and nobody handles the exception → default handler → **the app crashes**.
-
-So "using SupervisorJob means it won't crash" is wrong: it isolates sibling coroutines, not crashes.
-
-## 3. Flowchart
-
-```mermaid
-flowchart TD
-    A["Exception thrown inside a coroutine"] --> B{"Is it a CancellationException?"}
-    B -- "Yes" --> C["Treated as normal cancellation; not reported, no stack trace printed"]
-    B -- "No" --> D["Hand it to the parent Job's childCancelled"]
-    D --> E{"Does a parent Job exist?"}
-    E -- "Yes" --> F["Cancel the parent Job and all its sibling coroutines"]
-    F --> G["The exception keeps bubbling up to the next parent Job"]
-    E -- "No, this is already a root coroutine" --> H["Enter handleCoroutineException"]
-    H --> I{"Is a CoroutineExceptionHandler configured?"}
-    I -- "Yes" --> J["Invoke the handler's handleException"]
-    I -- "No" --> K["Hand off to Thread.uncaughtExceptionHandler; crashes on Android"]
-    J --> L["Done"]
-    K --> L
-```
-
-## 4. Code: From Problematic to Correct
-
-### Bad Example 1: Attaching the handler to a child coroutine, expecting it to catch
+An exception in `async` is stored in the returned `Deferred`. `await()` rethrows it to the caller, so a local `try`/`catch` around `await()` can handle it. A failed child `async` can still cancel a **regular** parent before anyone calls `await()`. Catching around `await()` does not undo sibling cancellation that already happened.
 
 ```kotlin
-// Bad example: the handler is passed to launch, but because this is not a root coroutine, it is ignored
-val handler = CoroutineExceptionHandler { _, e ->
-    Log.e("TAG", "Caught an exception", e) // Never called
-}
-
 scope.launch {
-    launch(handler) {
-        error("Child coroutine failed") // Exception goes to the parent Job, which then cancels the whole scope
-    }
-    delay(1000)
-    Log.d("TAG", "This line won't execute, because the sibling's failure cancelled the parent Job")
-}
-```
-
-### Bad Example 2: Swallowing CancellationException along with other exceptions
-
-```kotlin
-// Bad example: catching Exception also swallows the cancellation signal
-viewModelScope.launch {
     try {
-        while (isActive) {
-            delay(1000)
-            refresh()
-        }
+        val value = async { load() }.await()
+        show(value)
     } catch (e: Exception) {
-        // CancellationException is caught too, so cancellation can't propagate upward
-        // Worse, if a suspending function is called here, it will throw again immediately
-        Log.e("TAG", "Error", e)
+        showError(e)
     }
 }
 ```
 
-### Good Example 1: supervisorScope isolation + each child coroutine handling its own failure
+Use `try`/`catch` at the point that owns the result. Do not assume that `async` hides a failure from the parent merely because the exception is also stored on the `Deferred`.
+
+## Isolation boundary of `supervisorScope`
+
+`supervisorScope` creates a scope whose children fail independently. One child throwing does not cancel its siblings. The supervisor still waits for children, and the failed child's result must still be handled. For `async` inside `supervisorScope`, catch around `await()`. For `launch` inside `supervisorScope`, the child failure does not cancel siblings, but it is still uncaught in that child unless the child handles it.
+
+`SupervisorJob` is the job type that provides the same isolation when you build a long-lived scope. Use supervision when independent tasks should continue after one task fails, such as several UI loads on one screen.
+
+## Why `CoroutineExceptionHandler` only takes effect on root coroutines
+
+`CoroutineExceptionHandler` is a context element that reports **uncaught** exceptions. It runs only when a failure reaches a root coroutine and is not already handled by the parent. A child coroutine's uncaught exception is delivered to the parent first. The parent cancels, and the handler on the child is not the recovery path.
+
+Install the handler on the root scope or on the root `launch` if you need a process-level log. It does not replace `try`/`catch`, does not recover a failed `await()`, and does not run for `CancellationException`.
+
+## `CancellationException` must be rethrown
+
+Cancellation is implemented by throwing `CancellationException`. A broad `catch (e: Exception)` also catches that type. If you swallow it, the coroutine may continue after it was cancelled, which breaks structured concurrency. Catch `CancellationException` first and rethrow it, or catch only the specific failures you can handle.
 
 ```kotlin
-suspend fun loadDashboard() = supervisorScope {
-    // Each subtask fails independently, without affecting the others
-    launch {
-        runCatching { loadBanner() } // Failure only affects this UI block
-            .onFailure { Log.w("TAG", "banner failed", it) }
-    }
-    launch {
-        runCatching { loadFeed() }
-            .onFailure { Log.w("TAG", "feed failed", it) }
-    }
+try {
+    doWork()
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Exception) {
+    reportFailure(e)
 }
 ```
 
-Here `supervisorScope` guarantees that `loadFeed` throwing does not cancel `loadBanner`, while `runCatching` (which is just `try/catch` internally) absorbs the exception in place so it doesn't go any further up.
-
-### Good Example 2: Distinguishing cancellation from real exceptions
-
-```kotlin
-viewModelScope.launch {
-    try {
-        while (isActive) {
-            delay(1000)
-            refresh()
-        }
-    } catch (e: CancellationException) {
-        throw e // The cancellation signal must be rethrown, otherwise join / finally semantics are broken
-    } catch (e: IOException) {
-        // Only real business exceptions are handled here
-        _uiState.update { it.copy(error = e.message) }
-    }
-}
-```
-
-If you must use a broad `catch (e: Exception)`, the standard pattern is:
-
-```kotlin
-catch (e: Exception) {
-    if (e is CancellationException) throw e
-    // Only handle the remaining exceptions here
-}
-```
-
-### Good Example 3: Adding a handler to the root coroutine as the last line of defense
-
-```kotlin
-class FeedViewModel : ViewModel() {
-
-    // Only effective on "root coroutines": the launch here is a root coroutine
-    private val handler = CoroutineExceptionHandler { _, e ->
-        _uiState.update { it.copy(fatal = e.message ?: "Unknown error") }
-    }
-
-    fun retry() {
-        viewModelScope.launch(handler) {
-            repo.sync() // An uncaught exception goes to the handler instead of crashing the app
-        }
-    }
-}
-```
-
-### Good Example 4: async must be awaited, and failures must be acceptable
-
-```kotlin
-suspend fun loadBoth(): Pair<Data, Config> = coroutineScope {
-    val data = async { api.data() }     // Exception stored in Deferred
-    val config = async { api.config() }
-
-    // Use awaitAll or await individually; only then is the exception thrown here
-    // Either failure cancels the coroutineScope, and the other async is cancelled too
-    data.await() to config.await()
-}
-```
-
-If you want the two tasks not to affect each other, switch to `supervisorScope` and wrap each `async` with `runCatching { }.await()`, or isolate them before using `awaitAll`.
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Pass `CoroutineExceptionHandler` to every `launch` | Only the root coroutine's handler is invoked; child coroutine handlers are ignored, so child coroutines should use `try/catch` internally |
-| Using `SupervisorJob` prevents crashes | `SupervisorJob` only stops exceptions from cancelling siblings; a root coroutine's exception still reaches the default handler and crashes |
-| An `async` failure is automatically printed or caught by a handler | The exception is wrapped in `Deferred`; if you never `await`, it is silently lost forever |
-| `catch (e: Exception)` is a safe catch-all | It also catches `CancellationException`, breaking cancellation propagation; you must check for it and rethrow |
-| `coroutineScope` and `supervisorScope` are interchangeable | In `coroutineScope`, any child failure fails the whole scope and throws to the caller; the isolation semantics are completely different |
-| Exceptions in `runBlocking` are silently ignored | It rethrows to the calling thread, which usually fails the test or crashes the main thread directly |
-
-## 6. Self-Check Checklist
-
-- [ ] I can draw the full chain: "child coroutine throws → parent Job cancelled → sibling coroutines cancelled → root coroutine → handler".
-- [ ] I can explain why `CoroutineExceptionHandler` has no effect on child coroutines, and why `async` only throws when awaited.
-- [ ] I can write a `catch` structure that distinguishes `CancellationException` from business exceptions, and explain the consequences of not rethrowing.
-- [ ] I can state the Job type used by `viewModelScope`, and under what circumstances it still crashes.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Rethrow cancellation, handle expected failures locally, use `supervisorScope` when siblings must be isolated, and treat `CoroutineExceptionHandler` as a root-level reporter.

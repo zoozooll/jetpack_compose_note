@@ -5,187 +5,42 @@ sidebar_label: "produceState / snapshotFlow"
 description: "produceState folds a coroutine data stream into State for composition, while snapshotFlow does the reverse: turns reads of snapshot state into a Flow."
 ---
 
-# produceState / snapshotFlow
+Composition reads `State`. Many data sources speak `Flow` or other coroutine APIs. `produceState` and `snapshotFlow` are the two adapters between those models. `produceState` runs a coroutine producer and exposes its latest value as `State` that a composable can read. `snapshotFlow` observes snapshot reads and emits a `Flow` for collectors outside composition.
 
-> Home entry: **produceState / snapshotFlow — turn non-Compose data into State; turn State into Flow**
+## `produceState` folds a coroutine stream into `State`
 
-## 1. Core Conclusions
+`produceState` starts a producer coroutine when it enters composition and whenever its keys change. Inside the producer, `value` is a `MutableState`. Assigning `value` publishes a new result to composition. The producer is cancelled when the call site leaves composition or when a key change restarts it.
 
-1. `produceState(initialValue, key1, producer)` is a "coroutine version of remember": it creates a `State<T>` for the composition, writes to it via `value` inside a coroutine, and cancels automatically when leaving composition. It is great for folding callback-based or suspend-based data sources into a single `State`.
-2. `snapshotFlow { }` is the bridge in the opposite direction: it takes a lambda that reads snapshot state, returns `Flow<T>`, **emits only when the read result changes**, and deduplicates with `equals`.
-3. Both are only responsible for "moving data", not for "business logic". If data needs to be shared across screens or needs caching or retry policies, the right place is a `Flow` + `stateIn` in a ViewModel, not piling up `produceState` in composition.
-
-## 2. How It Works
-
-### 2.1 Signatures of the Two APIs
-
-```text
-produceState(
-    initialValue: T,
-    key1: Any?,
-    producer: suspend ProduceStateScope<T>.() -> Unit,
-): State<T>
-
-snapshotFlow(block: () -> T): Flow<T>
-```
-
-`ProduceStateScope` provides read/write access to `value` and an `awaitDispose` suspend function (returns when leaving composition), commonly used for teardown like "unsubscribe". `key1` has the same semantics as in `LaunchedEffect`: when it changes, the old coroutine is cancelled and a new one starts.
-
-### 2.2 How to Choose Among Four Paths
-
-| Goal | Recommended approach | Reason |
-| --- | --- | --- |
-| A one-off suspend load whose result is only for the current screen | `produceState` | Declarative, auto-cancelling, no need to manage `mutableStateOf` manually |
-| Multi-step state updates inside an effect | `LaunchedEffect` + `remember { mutableStateOf }` | More straightforward when the flow is long and has many branches |
-| Observe continuous changes of snapshot state and report/persist them | `snapshotFlow` | Natural deduplication; pair with `debounce` for high frequency |
-| Consume a ViewModel `Flow` | `collectAsStateWithLifecycle` | Lifecycle-aware, with clear state ownership |
-
-### 2.3 Semantic Details of snapshotFlow
-
-- It **only starts tracking when collected**; without a collector it doesn't register a snapshot observer, so it doesn't leak.
-- It reads snapshot state such as `State` / `SnapshotStateList`; reading plain variables does not trigger re-emission.
-- It deduplicates internally with `equals`, so `snapshotFlow { listState.firstVisibleItemIndex }` does not emit when the index is unchanged.
-- It is a cold flow; every `collect` observes anew. To share results, use `stateIn` / `shareIn`.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    subgraph P["produceState direction: external data → State"]
-        A1["Enter composition, create State and assign the initial value"] --> A2["Start a coroutine to run producer"]
-        A2 --> A3["Suspend for loading or subscribe to a callback"]
-        A3 --> A4["Write value, triggering recomposition of readers"]
-        A4 --> A5["Leave composition, coroutine is cancelled"]
-    end
-    subgraph S["snapshotFlow direction: State → Flow"]
-        B1["collect starts and registers a snapshot observer"] --> B2["Run block, reading multiple States"]
-        B2 --> B3{"Is the read result equal to the previous one"}
-        B3 -- "Equal" --> B4["Discard without emitting"]
-        B3 -- "Different" --> B5["Emit the new value downstream"]
-        B5 --> B6["Downstream debounce or collect handles it"]
-        B6 --> B2
-    end
-```
-
-## 4. Code: From Problematic to Correct
-
-Bad example 1 manages `mutableStateOf` manually but forgets cleanup; bad example 2 feeds non-snapshot data to `snapshotFlow`.
+This is the right tool when a composable must subscribe to a non-Compose source and present a single current value: a callback API, a one-shot suspend load, or a `Flow` collected by hand. For a `StateFlow` that already represents UI state, `collectAsStateWithLifecycle` is usually the clearer choice.
 
 ```kotlin
-// Bad 1: manual three-piece boilerplate easily misses cancellation and initialization, plus an extra null branch
 @Composable
-fun BadProfile(repository: NoteRepository, userId: String) {
-    var user by remember { mutableStateOf<User?>(null) }
-
-    LaunchedEffect(userId) {
-        user = repository.load(userId)      // If the request is cancelled, state may stay at the old value
+fun UserName(userId: String, repository: UserRepository): State<String> {
+    return produceState(initialValue = "", userId) {
+        value = repository.loadName(userId)
     }
-
-    // The UI must handle null even though logically there is always a value after loading
-    Text(text = user?.name ?: "Loading")
-}
-
-// Bad 2: reading a plain variable in snapshotFlow will never emit again
-private var counter = 0
-
-@Composable
-fun BadSnapshot() {
-    LaunchedEffect(Unit) {
-        // counter is not snapshot state; writing it is invisible to the Flow
-        snapshotFlow { counter }.collect { println("Count $it") }
-    }
-}
-
-// Bad 3: collecting directly in composition creates a new collection chain on every recomposition
-@Composable
-fun BadCollect(listState: LazyListState) {
-    snapshotFlow { listState.firstVisibleItemIndex }
-        .collect { index -> log(index) }     // Compile error: composition is not a coroutine scope
 }
 ```
 
-Good example 1: fold the suspend load into a non-null `State` with `produceState`.
+The initial value is shown until the producer writes `value`. Keys such as `userId` restart the producer when the input changes.
+
+## `snapshotFlow` turns snapshot reads into a `Flow`
+
+`snapshotFlow` takes a block that reads snapshot state and returns a `Flow`. The block runs, records the state objects it read, and emits the result. When those objects change, the block runs again. If the new result is equal to the previous emission, the `Flow` does not emit.
+
+Use `snapshotFlow` when coroutine code needs to react to Compose state: logging a scroll position, combining a `mutableStateOf` value with another `Flow`, or driving a `ViewModel` input from UI state. Collect the `Flow` inside a `LaunchedEffect` or another composition-aware scope so collection stops when the composable leaves.
 
 ```kotlin
-// Good 1: loading state, result, and cancellation are all handled by produceState
 @Composable
-fun Profile(repository: NoteRepository, userId: String) {
-    // userId as key: a change cancels the old request and reloads
-    val user by produceState<User?>(initialValue = null, userId) {
-        value = repository.load(userId)     // Suspend call, right inside the producer
+fun TrackQuery(analytics: Analytics) {
+    var query by remember { mutableStateOf("") }
+    OutlinedTextField(value = query, onValueChange = { query = it })
+    LaunchedEffect(analytics) {
+        snapshotFlow { query }
+            .debounce(300)
+            .collect { analytics.logQuery(it) }
     }
-
-    // Show a placeholder before loading finishes; logically there is no explosion of intermediate-state branches
-    Text(text = user?.name ?: "Loading...")
-}
-
-// Use awaitDispose when teardown is needed
-@Composable
-fun Ticker(onTick: (Long) -> Unit) {
-    val time by produceState(initialValue = 0L) {
-        val job = launch {
-            while (true) {
-                value = System.currentTimeMillis()
-                delay(1_000)
-            }
-        }
-        // Suspends and returns when leaving composition; clean up external resources here
-        awaitDispose { job.cancel() }
-    }
-    Text("Timestamp: $time")
 }
 ```
 
-Good example 2 demonstrates the State-to-Flow direction: `snapshotFlow` for debounced reporting, and why "business-level data streams" should be handed to a ViewModel's `stateIn`.
-
-```kotlin
-// Good 2: State → Flow, naturally deduplicated, then debounced
-@Composable
-fun ScrollAnalytics(listState: LazyListState, analytics: Analytics) {
-    LaunchedEffect(listState) {          // Collecting must happen inside a coroutine
-        snapshotFlow { listState.firstVisibleItemIndex }
-            .distinctUntilChanged()      // Belt and suspenders: snapshotFlow already deduplicates with equals
-            .debounce(300)               // Don't report every item during fast scrolling
-            .collect { index -> analytics.logScroll(index) }
-    }
-}
-
-// Extension: business-level data streams go to a ViewModel's stateIn; the composition layer only consumes
-class ProfileViewModel(
-    private val repository: NoteRepository,
-    private val userId: String,
-) : ViewModel() {
-    // WhileSubscribed stops the upstream automatically when there are no subscribers
-    val user: StateFlow<User?> = flow { emit(repository.load(userId)) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
-}
-
-@Composable
-fun ProfileScreen(viewModel: ProfileViewModel = viewModel()) {
-    // The composition layer only consumes, lifecycle-aware, no produceState needed
-    val user by viewModel.user.collectAsStateWithLifecycle()
-    Text(text = user?.name ?: "Loading...")
-}
-```
-
-## 5. Common Pitfalls
-
-| Myth | Fact |
-| --- | --- |
-| "`produceState` doesn't need a key" | Dependent parameters must be used as keys, otherwise a changed parameter still uses the old coroutine and old data |
-| "`snapshotFlow` can observe any variable" | It only works for snapshot state; writes to plain fields or `mutableListOf` are invisible |
-| "Collecting directly in composition is fine" | Composition is not a coroutine scope; you must put it in `LaunchedEffect` or `rememberCoroutineScope` |
-| "`snapshotFlow` never repeats emissions" | It deduplicates with `equals` internally, but still emits when collection contents change; high-frequency scenarios still need `debounce` |
-| "Use `produceState` as a ViewModel" | It is destroyed with composition and lost when switching screens; cross-screen sharing must use a ViewModel |
-| "`awaitDispose` is a mandatory teardown" | The coroutine itself is cancelled; only use `awaitDispose` when external resources need cleanup |
-
-## 6. Self-Check Checklist
-
-- [ ] You can write the signatures of `produceState` and `snapshotFlow`, and explain what `key` does.
-- [ ] You can decide whether a given data load should use `produceState`, `LaunchedEffect`, or a ViewModel's `stateIn`.
-- [ ] You can explain why `snapshotFlow` deduplicates automatically, and why it fails when reading plain variables.
-- [ ] You can write a complete "scroll position → debounce → report" pipeline.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+`produceState` moves data toward composition. `snapshotFlow` moves composition state toward coroutines. Together they keep `State` as the language of UI and `Flow` as the language of asynchronous streams.

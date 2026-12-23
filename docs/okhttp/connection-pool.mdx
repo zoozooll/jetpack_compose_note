@@ -5,153 +5,41 @@ sidebar_label: "ConnectionPool"
 description: "Breaks down ConnectionPool's default 5 idle connections and 5-minute lifetime policy, and explains the benefits of keep-alive reuse and how to tune it."
 ---
 
-# ConnectionPool
+OkHttp's `ConnectionPool` stores idle HTTP connections so later calls to the same address can reuse them. The default policy keeps at most 5 idle connections and evicts a connection that has been idle for 5 minutes. Reuse depends on closing every `ResponseBody` so the connection can return to the pool.
 
-> Home entry: **ConnectionPool — keep-alive reuse, maximum idle connections, and keep-alive duration**
+## Default 5 idle connections and 5-minute lifetime
 
-## 1. Core Takeaways
+`ConnectionPool()` is equivalent to `ConnectionPool(5, 5, TimeUnit.MINUTES)`. The first argument is the maximum number of **idle** connections, not the maximum number of live connections. Active calls may open more sockets than this idle cap. When a call finishes and the idle count would exceed 5, OkHttp closes the oldest idle connection.
 
-1. The default `ConnectionPool` constructor is `ConnectionPool(5, 5, TimeUnit.MINUTES)`: the pool keeps at most **5 idle connections**, and each idle connection lives for at most **5 minutes**; anything beyond the limit or the timeout is reclaimed by the cleanup task.
-2. What gets reused is the **entire connection**, including the TCP three-way handshake and the TLS handshake. On mobile networks a full handshake can take hundreds of milliseconds to several seconds, so the reuse rate is the most direct lever on time to first byte.
-3. `maxIdleConnections` is **a total shared across the whole pool**, not 5 per domain; within the same `Address` (same host, port, proxy, and TLS configuration) there is also the constraint of keeping at most one connection per address or multiplexing via HTTP/2.
-
-## 2. How It Works
-
-`ConnectionPool` exposes only a few APIs, but each one can help troubleshoot problems:
-
-| API | Meaning | Typical use |
-| --- | --- | --- |
-| `ConnectionPool(maxIdleConnections, keepAliveDuration, unit)` | Constructor arguments, defaults `5` connections and `5` minutes | Pre-build a singleton pool |
-| `connectionCount()` | Total connections in the pool, including those in use | Observe whether connections are growing |
-| `idleConnectionCount()` | Number of currently idle connections | Determine whether reuse is working |
-| `evictAll()` | Immediately close all idle connections | Release resources when going to the background or on memory warnings |
-
-The cleanup policy comes from a cleanup task registered on `TaskRunner`: it walks all connections and closes those whose idle time exceeds `keepAliveDuration`; if the number of idle connections exceeds `maxIdleConnections`, it closes the least recently used ones first. So "5 idle connections" is not a hard cap on connections in use—it only governs "how many can be left sitting idle".
-
-HTTP/1.1 reuse requires the response to allow persistent connections: if the server returns `Connection: close`, the connection is closed after the response finishes and never enters the pool; if it returns `Keep-Alive: timeout=5`, OkHttp takes the smaller value as the upper bound on that connection's idle lifetime. HTTP/2 is naturally long-lived, with one connection carrying multiple streams, and `keepAliveDuration` determines how long it stays idle before being reclaimed.
-
-Practical tuning experience:
-
-- When the home screen has high concurrency (for example, 10 API calls on first screen), the default 5 idle slots get evicted repeatedly after requests finish, forcing a new handshake the next time the page opens; you can raise `maxIdleConnections` to around `10`.
-- In the background or in low-power mode you can proactively call `evictAll()` to avoid holding sockets and occupying system resources for a long time.
-- Never use a tiny value to "disable" the connection pool in order to "work around server connection limits"—the cost is a new handshake for every request and multiplied time to first byte.
-
-### Three Prerequisites for Reuse
-
-A connection can be reused only when all of these hold: the address is the same, the connection has not been marked as non-reusable, and there is no conflicting request on that connection at this moment. The first two are decided by OkHttp; the third is a natural HTTP/1.1 limitation—one connection can carry only one request at a time, so 5 concurrent requests need 5 connections; HTTP/2 can open multiple streams on one connection, so concurrency no longer needs extra connections.
-
-| Connection state | Can it be reused? |
-| --- | --- |
-| Idle and within `keepAliveDuration` | Yes |
-| Currently handling a request, protocol is HTTP/1.1 | No, another connection is needed |
-| Currently handling a request, protocol is HTTP/2 | Yes, the new request uses a new stream |
-| Response header has `Connection: close` | No, the connection is closed proactively |
-| Response body was neither fully read nor closed | No, the connection is discarded outright |
-| TLS configuration does not match the target address | No, treated as a different Address |
-
-A good rule of thumb for the idle allowance is roughly half the peak concurrency of the first screen: with 10 concurrent API calls on the first screen, 5 to 10 idle slots are enough; adding more only keeps idle sockets occupying memory with diminishing returns.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Initiate request"] --> B["Look up the connection pool by Address"]
-    B --> C{"Usable connection found"}
-    C -->|Hit and not closed| D["Reuse directly, skip handshake"]
-    C -->|Miss| E["New TCP handshake and TLS handshake"]
-    E --> F["Establish connection and mark it in use"]
-    D --> G["Write request and read response"]
-    F --> G
-    G --> H{"Does the response allow persistent connections"}
-    H -->|Allowed| I["Return to pool and mark idle"]
-    H -->|Connection close| J["Close connection directly"]
-    I --> K{"More than 5 idle or idle longer than 5 minutes"}
-    K -->|Yes| L["Cleanup task closes the least recently used connection"]
-    K -->|No| M["Keep it for the next reuse"]
-```
-
-## 4. Code: From the Problematic Approach to the Correct Approach
-
-Counter-example: crushing the connection pool into near-uselessness to "save resources", or creating a new pool for every request.
+The second and third arguments are the keep-alive duration. A cleanup task scans the pool and closes connections that have been idle longer than that duration. HTTP/2 connections can multiplex many streams on one socket, so a small idle cap still supports high concurrency to one host.
 
 ```kotlin
-// Counter-example 1: pushing idle connections and lifetime to the extreme disables reuse entirely
+val pool = ConnectionPool(
+    maxIdleConnections = 5,
+    keepAliveDuration = 5,
+    timeUnit = TimeUnit.MINUTES,
+)
 val client = OkHttpClient.Builder()
-    .connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
-    .build()
-// Result: every request repeats the TCP and TLS handshakes, doubling time to first byte on weak networks
-
-// Counter-example 2: creating a new ConnectionPool per request, so pooled connections are never visible to later requests
-fun buildClient(): OkHttpClient = OkHttpClient.Builder()
-    .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
+    .connectionPool(pool)
     .build()
 ```
 
-Correct example 1: a singleton pool with a sensible idle limit, plus an entry point for proactive release in the background.
+`connectionCount()` reports all connections in the pool. `idleConnectionCount()` reports those with no active streams. `evictAll()` closes idle connections immediately, which is useful after a network change or at process shutdown.
+
+## Benefits of keep-alive reuse
+
+A new HTTPS call pays DNS, TCP handshake, and TLS handshake before the first request byte. Reusing a pooled connection skips that setup. Subsequent requests on the same connection start sooner and use less CPU and radio time on mobile networks.
+
+Keep-alive also reduces server load: fewer accepts, fewer TLS sessions, and fewer ephemeral ports on the client. The benefit appears only when the same `OkHttpClient` (or a `newBuilder()` derivative) owns the pool and when response bodies are closed promptly.
+
+## How to tune the pool
+
+Keep the defaults for a typical app that talks to a few API hosts. Raise `maxIdleConnections` when the process regularly keeps traffic open to many distinct hosts at once, so useful idle sockets are not closed just to honor a cap of 5.
+
+Shorten `keepAliveDuration` when servers or middleboxes close idle sockets sooner than 5 minutes. A pooled connection that the peer already closed fails on the next use and then reconnects. Lengthen the duration only when you know the peer keeps idle connections longer and you want to avoid repeat handshakes.
 
 ```kotlin
-// Correct example 1: share one pool and client, size the idle allowance to first-screen concurrency
-object HttpPools {
-    // First screens commonly fire 8-10 concurrent calls; 10 idle slots reduce repeated handshakes
-    val connectionPool = ConnectionPool(
-        maxIdleConnections = 10,
-        keepAliveDuration = 5,
-        timeUnit = TimeUnit.MINUTES,
-    )
-
-    val client: OkHttpClient = OkHttpClient.Builder()
-        .connectionPool(connectionPool)
-        .build()
-
-    // Call when moving to the background or on a memory warning to release idle sockets
-    fun trimIdleConnections() {
-        connectionPool.evictAll()
-    }
-}
+val tuned = ConnectionPool(10, 2, TimeUnit.MINUTES)
 ```
 
-Correct example 2: use the pool counters to verify that reuse actually happens instead of guessing.
-
-```kotlin
-// Correct example 2: observe idle connections after two consecutive requests to confirm reuse
-fun checkReuse() {
-    val pool = HttpPools.connectionPool
-    repeat(2) {
-        HttpPools.client.newCall(request).execute().use { it.body?.string() }
-    }
-    println("total connections=${pool.connectionCount()} idle=${pool.idleConnectionCount()}")
-    // Expected: total connections is 1 and idle is 1, meaning the second request reused the same connection
-}
-
-// Paired with EventListener, you can see precisely whether connectionAcquired happens on a new connection
-val client = OkHttpClient.Builder()
-    .connectionPool(HttpPools.connectionPool)
-    .eventListener(object : EventListener() {
-        override fun connectionAcquired(call: Call, connection: Connection) {
-            println("Reused connection ${connection.route().socketAddress}")
-        }
-    })
-    .build()
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| `maxIdleConnections` means 5 per domain | It is the total idle count shared across the pool; within the same Address there are additional reuse constraints |
-| The bigger the connection pool the better | Idle connections hold sockets and memory, and servers may also limit connections per IP |
-| Idle connections are kept forever | Connections idle longer than `keepAliveDuration` (default 5 minutes) are closed by the cleanup task |
-| A connection always returns to the pool when the response ends | If the server returns `Connection: close` or the response body is not fully read, the connection is closed |
-| Setting a small pool avoids server connection limits | The cost is a fresh handshake per request and multiplied time to first byte |
-| Giving each client its own pool is more "isolated" | Multiple pools compete for connections and reduce reuse; share a single instance |
-
-## 6. Self-Check List
-
-- [ ] Can state the exact values and units of `ConnectionPool`'s two default parameters.
-- [ ] Can explain the difference between `connectionCount()` and `idleConnectionCount()`.
-- [ ] Know which situations prevent a connection from returning to the pool.
-- [ ] Can use `EventListener.connectionAcquired` to verify whether reuse really occurs.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Share one pool through the singleton client. A pool per request never has an idle connection to reuse. After tuning, watch for leaked-body logs: a larger pool only delays the moment when unclosed responses exhaust available connections.

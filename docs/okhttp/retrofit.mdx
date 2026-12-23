@@ -5,163 +5,36 @@ sidebar_label: "Retrofit Integration"
 description: "Starting from Proxy.newProxyInstance and ServiceMethod parsing, explains how Retrofit translates interface methods into OkHttp Calls, and the exception semantics of suspend interfaces."
 ---
 
-# Retrofit Integration
+Retrofit turns a Kotlin or Java interface into HTTP calls. `Retrofit.create` builds a dynamic proxy. Each interface method is parsed once into a `ServiceMethod`, which builds an OkHttp `Call`, converts the body, and adapts the result to the declared return type.
 
-> Home entry: **Retrofit Integration — Converter / CallAdapter, suspend interfaces, dynamic proxy internals**
+## Proxy.newProxyInstance and ServiceMethod parsing
 
-## 1. Core Conclusions
+`create(service)` calls `Proxy.newProxyInstance` with the interface class loader, the interface array, and an `InvocationHandler`. When application code invokes a method, the handler skips `Object` methods and otherwise calls `loadServiceMethod`. That method caches a `ServiceMethod` parsed from annotations such as `@GET`, `@Path`, and `@Body`.
 
-1. `retrofit.create(Api::class.java)` returns a JDK dynamic proxy object. Each time an interface method is called, the proxy pulls the `@GET` path, parameter names, and `Converter` from the cached `ServiceMethod`, assembles an `OkHttpCall`, and hands it to the `CallAdapter`—Retrofit itself performs no network requests; all real IO lives in OkHttp.
-2. `Converter.Factory` handles bidirectional translation between `RequestBody` and `ResponseBody`, while `CallAdapter.Factory` transforms `Call<T>` into `LiveData<T>`, `Flow<T>`, `Deferred<T>`, or the return value of a coroutine `suspend` function.
-3. On non-2xx responses, a `suspend` interface **throws `retrofit2.HttpException`** rather than returning an error code; if you want to inspect the status code yourself, return `Response<T>` and make sure to `close()` the `errorBody()`.
-
-## 2. How It Works
-
-### 2.1 Four Steps from Interface Method to OkHttp Call
-
-`create()` generates the proxy with `Proxy.newProxyInstance(method.getDeclaringClass().getClassLoader(), arrayOf(service), invocationHandler)`. `InvocationHandler.invoke` does just one thing: `loadServiceMethod(method).invoke(args)`.
-
-`ServiceMethod.parseAnnotations` does the following:
-
-1. Parses method annotations (`@GET` / `@POST`) and parameter annotations (`@Path`, `@Query`, `@Body`, ...) to obtain the relative path template;
-2. Uses `Converter.Factory` to find the `responseBodyConverter` for the return type and the `requestBodyConverter` for `@Body` parameters;
-3. Uses `CallAdapter.Factory` to find an adapter (for example, `suspend` types are adapted by `KotlinExtensions` into `Call<T>` + `await()`);
-4. On invocation, fills the actual arguments into `RequestBuilder`, generates a `Request`, and wraps it into an `OkHttpCall`.
-
-So Retrofit's overhead is only "parsing annotations on the first call of a method"; afterwards it uses the cache. That's why it adds almost no runtime cost.
-
-### 2.2 Behavior Differences of Three Return Types
-
-| Interface Signature | Non-2xx Behavior | Access to Response Headers | Cancellation |
-| --- | --- | --- | --- |
-| `Call<User>` | No exception; `response.isSuccessful == false` | Yes | `call.cancel()` |
-| `suspend fun user(): User` | Throws `HttpException` | No | Coroutine cancellation equals `call.cancel()` |
-| `suspend fun user(): Response<User>` | No throw; check with `isSuccessful` | Yes, `headers()` | Coroutine cancellation |
-| `suspend fun user(): User?` | Returns `null` on 204/205; other non-2xx throw | No | Coroutine cancellation |
-
-The most common production incident is writing only `catch (e: IOException)`, so a 404's `HttpException` propagates straight to the global exception handler and gets reported as a crash.
-
-### 2.3 The Boundary Between Converter and OkHttp
-
-The Converter receives a `ResponseBody`. If the response body is large (file downloads, SSE, long JSON lists), the default buffering behavior reads the entire body into memory. Adding `@Streaming` lets Retrofit hand the raw `ResponseBody` directly to you; at that point **the responsibility for closing the body shifts to the caller**, which is exactly consistent with OkHttp's connection return mechanism.
-
-## 3. Execution Flow Diagram
-
-```mermaid
-flowchart TD
-    A["Call api.getUser interface method"] --> B["JDK dynamic proxy InvocationHandler"]
-    B --> C["loadServiceMethod reads annotations and caches"]
-    C --> D["Converter.Factory creates request and response converters"]
-    D --> E["RequestBuilder fills Path and Query"]
-    E --> F["Generate Request and wrap as OkHttpCall"]
-    F --> G["CallAdapter adapts the return type"]
-    G --> H{"Is the return type suspend?"}
-    H -- "Yes" --> I["enqueue and await, suspending the coroutine"]
-    H -- "No" --> J["Return Call for the caller to enqueue or execute"]
-    I --> K["OkHttp interceptor chain sends the real request"]
-    J --> K
-    K --> L{"Is the status code 2xx?"}
-    L -- "No" --> M["ResponseBodyConverter not run; suspend throws HttpException"]
-    L -- "Yes" --> N["responseBodyConverter deserializes into an object"]
-    N --> O["Return to the business code"]
-```
-
-## 4. Code: From Problematic to Correct
-
-The code below lumps network errors and HTTP errors together, and never closes `errorBody` either—it reports errors inaccurately and leaks connections.
+`RequestFactory` reads those annotations and the runtime arguments, then builds an OkHttp `Request`. `HttpServiceMethod` selects a response `Converter` and a `CallAdapter`. The converter maps `ResponseBody` to the declared type. The adapter maps Retrofit's `Call` to `Call`, `suspend`, or another return type such as a reactive wrapper.
 
 ```kotlin
-// Bad example: catching only IOException; HTTP error codes escape as HttpException
-suspend fun loadWrong(api: UserApi): User? {
-    return try {
-        api.getUser(1)
-    } catch (e: IOException) {
-        null            // 404 / 500 never reach here; they are interrupted by HttpException
-    }
-}
-```
-
-Correct approach 1: use `suspend` in the interface, and explicitly specify the client and Converter when building.
-
-```kotlin
-// Good example: suspend interface + Moshi Converter, assembled uniformly
-interface UserApi {
-    @GET("user/{id}")
-    suspend fun getUser(@Path("id") id: Long): User
-
-    @GET("user/{id}")
-    suspend fun getUserSafe(@Path("id") id: Long): Response<User>
-
-    @POST("user")
-    @Headers("X-Idempotency-Key: create-user")
-    suspend fun createUser(@Body body: UserBody): Response<User>
+interface Api {
+    @GET("notes/{id}")
+    suspend fun note(@Path("id") id: String): Note
 }
 
-val retrofit: Retrofit = Retrofit.Builder()
-    .baseUrl("https://api.example.com/")       // must end with /; otherwise relative path resolution drops a segment
-    .client(okHttpClient)                      // reuses OkHttp's connection pool, interceptors, and Dispatcher
-    .addConverterFactory(MoshiConverterFactory.create(moshi))
+val api = Retrofit.Builder()
+    .baseUrl("https://api.example.com/")
+    .client(okHttpClient)
+    .addConverterFactory(MoshiConverterFactory.create())
     .build()
-
-val api: UserApi = retrofit.create(UserApi::class.java)
+    .create(Api::class.java)
 ```
 
-Correct approach 2: use `Response<T>` to carry the status code, and handle exceptions only for real IO failures.
+## From interface method to OkHttp Call
 
-```kotlin
-// Good example: distinguish IO failures from business status codes, and close errorBody
-suspend fun load(api: UserApi, id: Long): Result<User> = try {
-    val response = api.getUserSafe(id)                  // returns Response<User>
-    if (response.isSuccessful) {
-        val body = response.body() ?: return Result.failure(IllegalStateException("Empty response body"))
-        Result.success(body)
-    } else {
-        // errorBody is also a ResponseBody and must be closed; otherwise the connection is not returned
-        val raw = response.errorBody()?.use { it.string() } ?: ""
-        Result.failure(ApiException(response.code(), raw))
-    }
-} catch (e: IOException) {
-    Result.failure(e)                                   // DNS, timeout, disconnect
-}
-```
+On each invocation, Retrofit asks the `Call.Factory` — by default the `OkHttpClient` — for `newCall(request)`. A method that returns `Call<T>` gives that call back to the caller, who then `execute`s or `enqueue`s it. A method with another adapted return type lets the `CallAdapter` start or wrap the call.
 
-Correct approach 3 (optional): use `@Streaming` for large file downloads, keeping ownership of closing the body in your own hands.
+The OkHttp client still owns timeouts, interceptors, TLS, and the connection pool. Retrofit adds URL resolution against `baseUrl`, argument encoding, and body conversion.
 
-```kotlin
-// Good example: @Streaming does not buffer the whole body; writes to disk chunk by chunk and guarantees closing
-interface FileApi {
-    @Streaming
-    @GET("file/{name}")
-    suspend fun download(@Path("name", encoded = true) name: String): ResponseBody
-}
+## Exception semantics of suspend interfaces
 
-suspend fun saveTo(api: FileApi, name: String, target: File) {
-    val body = api.download(name)                      // body is non-null and must be closed by you
-    body.use { source ->
-        target.outputStream().use { output ->
-            source.byteStream().copyTo(output)
-        }
-    }
-}
-```
+A `suspend` function is compiled with a hidden `Continuation` parameter. Retrofit detects that shape, treats the declared return type as the body type, and runs the call asynchronously. For a body return type, success resumes with the converted value. A non-2xx response resumes with `HttpException`. Transport failures resume with the `IOException` from OkHttp. A null body for a non-null Kotlin return type resumes with `KotlinNullPointerException`.
 
-## 5. Common Pitfalls
-
-| Misconception | Fact |
-| --- | --- |
-| Only catching `IOException` | Non-2xx responses from a `suspend` interface throw `retrofit2.HttpException`, which is not a subclass of `IOException` |
-| `baseUrl` does not end with `/` | Relative paths are treated as replacing the last segment, sending requests to the wrong address |
-| Not closing `errorBody()` after obtaining it | It holds a connection and must use `use { }`; otherwise it leaks just like not closing the body when using OkHttp directly |
-| Using `@Path` while manually writing an already-encoded string | The default `encoded = false` URL-encodes it again, causing double encoding |
-| Creating a new `Retrofit` for each interface method | Each `create` rebuilds the proxy and ServiceMethod cache, wasting memory and losing OkHttp connection reuse |
-
-## 6. Self-Check List
-
-- [ ] Can explain that `retrofit.create()` returns a dynamic proxy, and list what `ServiceMethod` parses.
-- [ ] Can distinguish the non-2xx behavior of `Call<T>`, `suspend fun(): T`, and `suspend fun(): Response<T>`.
-- [ ] Knows which direction `Converter.Factory` and `CallAdapter.Factory` each handle.
-- [ ] Can write `errorBody()?.use { }` and explain why closing is mandatory.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+A `suspend` function that returns `Response<T>` uses `awaitResponse` semantics: HTTP error codes stay on the `Response`, and only transport failures throw. Coroutine cancellation cancels the underlying OkHttp `Call`. Declare `suspend` return types as the decoded body or `Response<T>`, and handle `HttpException` separately from network `IOException`.

@@ -5,161 +5,36 @@ sidebar_label: "OkHttp 4 → 5 Migration"
 description: "Outlines the legacy static methods removed in OkHttp 5, MockWebServer package and Builder changes, as well as Java interop and minimum platform requirements."
 ---
 
-# OkHttp 4 → 5 Migration
+OkHttp 5 keeps the `okhttp3` client model and raises the Kotlin-first surface that OkHttp 4 introduced. Migration work is concentrated on hidden legacy static factories, the new MockWebServer artifact, Java call sites, and platform requirements that stay at Android 5.0 and Java 8 while packaging splits by platform.
 
-> Home entry: **OkHttp 4 → 5 Migration — Kotlin-first API, package structure changes, and compatibility notes**
+## Legacy static methods removed or hidden
 
-## 1. Core Conclusions
+OkHttp 4 kept Java-era static methods such as `MediaType.get`, `MediaType.parse`, `HttpUrl.get`, and `HttpUrl.parse` by giving the Kotlin extension functions `@JvmName("get")` or `@JvmName("parse")`. OkHttp 5 hides those deprecated members with JVM names such as `-deprecated_get`. Kotlin callers already use `"application/json".toMediaType()`, `toMediaTypeOrNull()`, `toHttpUrl()`, and `toHttpUrlOrNull()`. Java callers should switch to the remaining supported factories.
 
-1. OkHttp 5 is a thoroughly Kotlin-first release: `body`, `dispatcher`, `connection`, and more have changed from "methods" to "properties", and the static factories marked `-deprecated` in 4.x (`MediaType.parse`, `HttpUrl.parse`, the old `RequestBody.create` overloads) are removed, producing compile-time errors.
-2. The biggest change is the testing stack: MockWebServer moves to the `mockwebserver3` package, `MockResponse` changes from a mutable object to `MockResponse.Builder()`, and JUnit integration is split into `mockwebserver3-junit4` / `mockwebserver3-junit5`.
-3. Evaluate upgrade boundaries together: OkHttp 5 requires Android API 21+ / Java 8+, and the OkHttp integration modules of Retrofit, Coil, and Glide must be upgraded in sync to versions that support 5.x; otherwise you get `NoSuchMethodError` rather than compile errors.
-
-## 2. How It Works
-
-### 2.1 Concrete Manifestations of Kotlin-First
-
-OkHttp 4 was already rewritten in Kotlin, but kept static methods such as `MediaType.parse()`, `HttpUrl.parse()`, and `RequestBody.create(MediaType, String)` for Java compatibility. 5.0 removes these compatibility layers in favor of extension functions and properties:
-
-| 4.x Usage | 5.x Usage | Notes |
-| --- | --- | --- |
-| `MediaType.parse("application/json")` | `"application/json".toMediaType()` | 4.x returns null on parse failure; use `toMediaTypeOrNull()` in 5.x |
-| `HttpUrl.parse(url)` | `url.toHttpUrl()` | Same as above; the tolerant version is `toHttpUrlOrNull()` |
-| `RequestBody.create(mediaType, json)` | `json.toRequestBody(mediaType)` | Parameter order is error-prone; extension functions are more intuitive |
-| `response.body()` | `response.body` | Property access, and non-null since 4.x |
-| `chain.connection()` | `chain.connection` | Common in interceptors |
-| `client.dispatcher().setMaxRequests(8)` | `client.dispatcher.maxRequests = 8` | Still getters/setters on the Java side |
-| `request.body().isOneShot()` | `request.body?.isOneShot()` | The request body can be null, so null checks are needed |
-
-### 2.2 Two Incompatibilities in MockWebServer
-
-| Dimension | OkHttp 4.x | OkHttp 5.x |
-| --- | --- | --- |
-| Dependency | `com.squareup.okhttp3:mockwebserver:4.12.0` | `com.squareup.okhttp3:mockwebserver3:5.x` |
-| Package name | `okhttp3.mockwebserver` | `mockwebserver3` |
-| Response construction | `MockResponse().setBody("{}")` | `MockResponse.Builder().body("{}").build()` |
-| Status code | `setResponseCode(200)` | `.code(200)` |
-| Delay | `setBodyDelay(1, SECONDS)` | `.bodyDelay(1, SECONDS)` |
-| JUnit integration | Use `@Rule` directly | `mockwebserver3-junit4` or `mockwebserver3-junit5` |
-
-The amount of change at this layer depends on the number of tests, but it is all mechanical replacement with low risk; the real risk lies in assertion logic implicitly relying on the old "mutable MockResponse reuse" pattern.
-
-### 2.3 Three-Part Compatibility Check
-
-Confirm in order before upgrading:
-
-1. **Runtime environment**: `minSdk >= 21`, JDK 8+ target bytecode; OkHttp 5 no longer supports lower versions.
-2. **Downstream integrations**: Whether Retrofit 2.11+, Coil 2.5+ / 3.x, and Glide's `okhttp3-integration` declare support for OkHttp 5; these libraries use `okhttp3.internal` extensively, and crossing major versions easily causes `NoSuchMethodError`.
-3. **In-house code**: All references to `okhttp3.internal.*` (`Util`, `Platform`, `StreamResetException`) are non-public APIs and may have been renamed or removed in 5.x; replace them with official public alternatives (for example, use `EventListener` instead of internal timing, and `IOException` checks instead of internal exception types).
-
-## 3. Execution Flow Diagram
-
-```mermaid
-flowchart TD
-    A["Pin the OkHttp 5 version"] --> B["Check minSdk and JDK target"]
-    B --> C{"API 21 and Java 8 satisfied?"}
-    C -- "No" --> D["Upgrade build configuration or postpone migration"]
-    C -- "Yes" --> E["Upgrade Retrofit and image library integration modules"]
-    E --> F{"Does the dependency tree reference okhttp3.internal?"}
-    F -- "Yes" --> G["Replace with public APIs"]
-    F -- "No" --> H["Globally replace parse and create static methods"]
-    G --> H
-    H --> I["Migrate MockWebServer to mockwebserver3"]
-    I --> J["Compile and run all network unit tests"]
-    J --> K{"Any NoSuchMethodError or NoClassDefFoundError?"}
-    K -- "Yes" --> L["Identify downstream library versions and upgrade"]
-    L --> J
-    K -- "No" --> M["Roll out gradually and monitor connection reuse and error rates"]
-```
-
-## 4. Code: From Problematic to Correct
-
-This 4.x-era code cannot compile under 5.x, and it relies entirely on static factories that have been removed.
+`RequestBody.create` and `ResponseBody.create` remain as deprecated overloads. The supported factories are `String.toRequestBody()`, `File.asRequestBody()`, and the matching `ResponseBody` extensions. On the JVM those extensions are also visible to Java as `create` with the content argument first.
 
 ```kotlin
-// Bad example: 4.x-era static factories and setter style
-val mediaType = MediaType.parse("application/json; charset=utf-8")!!
-val url = HttpUrl.parse("https://api.example.com/user")!!
-val body = RequestBody.create(mediaType, "{\"id\":1}")
-
-val client = OkHttpClient()
-client.dispatcher().setMaxRequestsPerHost(4)     // setters became properties in 5.x
-
-// Use a mutable MockResponse in tests
-val server = MockWebServer()
-server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
-```
-
-Correct approach 1: switch to extension functions and property access.
-
-```kotlin
-// Good example: Kotlin extensions + properties, compiles under 5.x
 val mediaType = "application/json; charset=utf-8".toMediaType()
-val url = "https://api.example.com/user".toHttpUrl()
-val body = """{"id":1}""".toRequestBody(mediaType)
-
-val client = OkHttpClient.Builder()
-    .connectTimeout(5, TimeUnit.SECONDS)
-    .build()
-client.dispatcher.maxRequestsPerHost = 4          // property assignment
-
-// Reading connection info in interceptors also becomes property access
-class LogInterceptor : Interceptor {
-    override fun intercept(chain: Interceptor.Chain): Response {
-        val connection = chain.connection            // no longer connection()
-        Log.d("HTTP", "protocol=${connection?.protocol}")
-        return chain.proceed(chain.request())
-    }
-}
+val body = """{"id":"1"}""".toRequestBody(mediaType)
+val url = "https://api.example.com/notes".toHttpUrl()
 ```
 
-Correct approach 2: migrate tests to the `mockwebserver3` Builder API.
+Replace IntelliJ deprecation cleanups before compiling against OkHttp 5, especially in Java modules that still call `MediaType.get`.
+
+## MockWebServer package and Builder changes
+
+OkHttp 5 publishes MockWebServer as `com.squareup.okhttp3:mockwebserver3` in package `mockwebserver3`. The old `com.squareup.okhttp3:mockwebserver` / `okhttp3.mockwebserver` artifact remains available and still depends on JUnit 4. The new core module has no JUnit dependency; JUnit 4 and JUnit 5 helpers live in `mockwebserver3-junit4` and `mockwebserver3-junit5`.
+
+`mockwebserver3.MockResponse` is immutable and built with `MockResponse.Builder`. Socket control moves from the 4.x `SocketPolicy` enum toward trigger-and-effect APIs such as `SocketEffect` on the builder. `RecordedRequest` uses `target` for the request target. Start the server explicitly before reading `url` or `port`.
 
 ```kotlin
-// Good example: mockwebserver3 dependency + Builder-constructed response
-// testImplementation("com.squareup.okhttp3:mockwebserver3:5.0.0")
-// Note the package name changed from okhttp3.mockwebserver to mockwebserver3
-class UserApiTest {
-    private val server = MockWebServer()          // mockwebserver3.MockWebServer
-
-    @Before fun setUp() = server.start()
-    @After fun tearDown() = server.shutdown()
-
-    @Test
-    fun parsesUser() = runBlocking {
-        server.enqueue(
-            MockResponse.Builder()
-                .code(200)
-                .addHeader("Content-Type", "application/json")
-                .body("""{"id":1,"name":"tom"}""")     // chainable Builder, no set prefix
-                .build()
-        )
-
-        val user = api.getUser(1)
-        assertEquals("tom", user.name)
-        // takeRequest returns RecordedRequest; usage is basically the same as 4.x
-        assertEquals("/user/1", server.takeRequest().path)
-    }
-}
+val server = MockWebServer()
+server.enqueue(MockResponse.Builder().body("hello").code(200).build())
+server.start()
 ```
 
-## 5. Common Pitfalls
+## Java interop and minimum platform requirements
 
-| Misconception | Fact |
-| --- | --- |
-| Thinking the migration is done after only changing the Gradle version number | Compatibility layers such as `MediaType.parse` and the old `RequestBody.create` have been removed; call sites must be changed |
-| Thinking properties are just syntax sugar and Java code needs no changes | The Java side can still use `getBody()`, but removed static factory methods fail compilation directly |
-| Forgetting to upgrade Retrofit / Coil / Glide integrations in sync | They depend on `okhttp3.internal`, and crossing major versions easily throws `NoSuchMethodError` at runtime |
-| Continuing to use `okhttp3.mockwebserver.MockWebServer` | 5.x has moved to the `mockwebserver3` package, and `MockResponse` is now a Builder |
-| Ignoring the `minSdk` requirement after migration | OkHttp 5 requires API 21 / Java 8 minimum, and lower-version devices get `NoClassDefFoundError` directly |
+OkHttp 5 remains usable from Java. Companion factories and `@JvmStatic` / `@JvmName` keep a Java surface, but several 4.x Java static names no longer resolve. Prefer the argument order documented on the Kotlin extensions when calling from Java. Maven builds must depend on `okhttp-jvm` or `okhttp-android`; the plain `okhttp` coordinate is empty for Maven. Gradle module metadata selects the platform artifact automatically.
 
-## 6. Self-Check List
-
-- [ ] Can list four typical static methods removed in 4.x that must be replaced with extension functions in 5.x.
-- [ ] Can write the `mockwebserver3` dependency coordinates and common `MockResponse.Builder()` chained calls.
-- [ ] Knows to check `minSdk`, JDK target, and downstream integration library versions before upgrading.
-- [ ] Can explain why referencing `okhttp3.internal` becomes a runtime time bomb across major versions.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+OkHttp 5 still requires Android 5.0+ (API 21) and Java 8+. On Android it uses AndroidX Startup; if that initializer is removed, call `OkHttp.initialize(applicationContext)` from `Application.onCreate`. Keep Okio and the OkHttp BOM on the same release train as the client.

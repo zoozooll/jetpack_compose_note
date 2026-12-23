@@ -5,182 +5,36 @@ sidebar_label: "ViewModel + Compose"
 description: "Explains how viewModel() retrieves an instance from the ViewModelStoreOwner, what hiltViewModel() adds, and why state collection must use collectAsStateWithLifecycle."
 ---
 
-# ViewModel + Compose
+A Compose screen obtains a `ViewModel` through `viewModel()` from `lifecycle-viewmodel-compose`. The call looks up or creates the instance in a `ViewModelStoreOwner`. The default owner is the nearest `LocalViewModelStoreOwner`, usually the activity, a navigation back stack entry, or a fragment. The ViewModel survives recomposition and configuration change. The composable only holds a reference for the current composition.
 
-> Overview entry: **ViewModel + Compose — `viewModel()`, `hiltViewModel()`, `collectAsStateWithLifecycle`**
+## viewModel() and ViewModelStoreOwner
 
-## 1. Core Conclusions
-
-1. `viewModel()` is not a state container itself; it simply **retrieves an instance from the nearest `ViewModelStoreOwner`**. `LocalViewModelStoreOwner` is provided by the host: `ComponentActivity` provides one, and each `NavBackStackEntry` provides its own, so the same `viewModel()` call "lives as long as the destination" inside a navigation destination, and "lives as long as the Activity" inside an Activity.
-2. `hiltViewModel()` is the Hilt version of the same capability: it first obtains the `ViewModelStoreOwner`, then passes that owner as `SAVED_STATE_REGISTRY_OWNER_KEY` and `VIEW_MODEL_STORE_OWNER_KEY` in `CreationExtras`, enabling constructor injection and `SavedStateHandle` injection.
-3. The difference between `collectAsState()` and `collectAsStateWithLifecycle()` is **when collection starts and stops**: the former keeps collecting for the entire time it's in composition, even when the screen goes to the background; the latter accepts `minActiveState = Lifecycle.State.STARTED`, automatically cancels collection when the screen isn't visible, and resubscribes when it becomes visible again.
-
-## 2. How It Works
-
-### 2.1 Roles of the trio
-
-| API | Library | Purpose | Requirement |
-| --- | --- | --- | --- |
-| `viewModel()` | `androidx.lifecycle:lifecycle-viewmodel-compose` | Retrieve by type from the `ViewModelStore` or create an instance | A `ViewModelStoreOwner` exists |
-| `hiltViewModel()` | `androidx.hilt:hilt-navigation-compose` | Retrieve an instance and support `@HiltViewModel` constructor injection and `SavedStateHandle` | Uses Hilt, and the host is a `NavBackStackEntry` or Activity |
-| `collectAsStateWithLifecycle()` | `androidx.lifecycle:lifecycle-runtime-compose` | Convert a `Flow` to `State` with lifecycle-aware collection | `lifecycle-runtime-compose` 2.6.0 or later |
-
-These three are easy to trip over on versions: `lifecycle-*` **is not managed by the Compose BOM**, so you must declare its version yourself (for example `2.8.x`, `2.9.x`); the Compose BOM only covers `androidx.compose.*` UI and runtime versions, so the two need to be aligned separately.
-
-### 2.2 Resolution order of viewModel()
-
-```text
-viewModel<T>(viewModelStoreOwner = checkNotNull(LocalViewModelStoreOwner.current))
-    → owner.viewModelStore
-    → hit in cache: return directly
-    → miss: construct with factory + creationExtras, and store it in the store
-```
-
-Two common phenomena follow from this: two `viewModel()` calls in the same destination return **the same instance**; different `NavBackStackEntry` instances get **different instances** (unless you explicitly swap the owner for an upper layer).
-
-### 2.3 collectAsState vs collectAsStateWithLifecycle
-
-| Aspect | `collectAsState()` | `collectAsStateWithLifecycle()` |
-| --- | --- | --- |
-| Start of collection | Starts as soon as it enters composition, until it leaves | Starts when it enters composition and the lifecycle meets the threshold |
-| Going to background | Keeps collecting and triggering recomposition | Automatically cancels collection, no more recomposition |
-| Returning to foreground | No resubscription needed | Resubscribes and gets the latest value |
-| Initial value | Uses the passed `initial` when the `Flow` has no initial value | Same as above; for `StateFlow` it takes its current value directly |
-| Use case | Pure UI-layer local Flows with no side effects | ViewModel state, database/network data sources |
-
-> Note that since `lifecycle` 2.8.0, `LocalLifecycleOwner` has been moved into the `androidx.lifecycle.compose` package, coexisting with the old location in `androidx.compose.ui.platform` for a while; if upgrading reports that it can't be found, check your imports first.
-
-## 3. Execution Flow
-
-```mermaid
-sequenceDiagram
-    participant N as NavBackStackEntry
-    participant V as ViewModelStore
-    participant C as Composable
-    participant L as Lifecycle
-    participant F as StateFlow
-    C->>N: viewModel requests an instance
-    N->>V: Look up the store; on a miss, construct with the factory
-    V-->>C: Return the single instance
-    C->>L: collectAsStateWithLifecycle registers an observer
-    L-->>C: Lifecycle reaches STARTED, collection begins
-    F-->>C: Emits new state, triggering recomposition
-    L-->>C: Lifecycle drops to STOPPED, collection is cancelled
-    L-->>C: Back to STARTED, re-collects and gets the latest value
-```
-
-## 4. Code: From Problematic to Correct
-
-The counter-example demonstrates three typical mistakes: manually creating a ViewModel, caching the ViewModel with `remember`, and collecting without lifecycle awareness.
+`viewModel()` is a composable function. On first call for a given owner and key, it creates the ViewModel with the default factory or with a factory you pass. Later calls with the same owner and key return the same instance. When the owner is cleared, `onCleared` runs and the store drops the instance.
 
 ```kotlin
-// Counter-example 1: creating a ViewModel in a composable loses all state on configuration change
 @Composable
-fun BadScreen() {
-    // A new instance is created on every Activity recreation, and the ViewModelStore is bypassed
-    val viewModel = remember { NoteViewModel(InMemoryRepository()) }
-    val state by viewModel.uiState.collectAsState()   // Still collecting in the background
-    Text(text = "Total: ${state.notes.size} notes")
-}
-
-// Counter-example 2: treating the ViewModel as a plain object ties its scope to the composition location
-@Composable
-fun BadScreen2() {
-    // Destroyed as soon as it leaves this composition location; data is re-fetched after navigating back
-    val viewModel = remember { NoteViewModel(InMemoryRepository()) }
-}
-```
-
-Correct example 1 uses `viewModel()` with lifecycle-aware collection, plus a factory to provide dependency injection.
-
-```kotlin
-// Correct example 1: the standard pattern, the ViewModel lives as long as its host
-@Composable
-fun NoteRoute(
-    // viewModel() resolves from LocalViewModelStoreOwner by default; the factory injects dependencies
-    viewModel: NoteViewModel = viewModel(
-        factory = NoteViewModel.provideFactory(LocalContext.current.applicationContext),
-    ),
-) {
-    // Collection is cancelled automatically when the screen isn't visible, avoiding needless background recomposition
+fun NotesRoute(viewModel: NotesViewModel = viewModel()) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-
-    NoteScreen(state = uiState, onEvent = viewModel::onEvent)
-}
-
-// Factory: moves dependency wiring out of the composable
-class NoteViewModel(private val repository: NoteRepository) : ViewModel() {
-    private val _uiState = MutableStateFlow(NoteUiState())
-    val uiState: StateFlow<NoteUiState> = _uiState.asStateFlow()
-
-    fun onEvent(event: NoteEvent) { /* Handle the event */ }
-
-    companion object {
-        fun provideFactory(appContext: Context): ViewModelProvider.Factory =
-            viewModelFactory {
-                initializer { NoteViewModel(NoteRepository.create(appContext)) }
-            }
-    }
+    NotesScreen(uiState = uiState, onRefresh = viewModel::refresh)
 }
 ```
 
-Correct example 2 shows Hilt injection, and handing lifecycle-dependent actions like "refresh only while the screen is visible" to the effect's key.
+Pass an explicit `viewModelStoreOwner` when the default owner is wrong, for example to share a ViewModel across sibling destinations that sit under one parent entry. Use a `key` when two instances of the same class must coexist on one owner. Do not construct a ViewModel with a plain `remember`; that instance dies with the composition and loses the store's lifetime.
 
-```kotlin
-// Correct example 2: Hilt injection; SavedStateHandle is provided by hiltViewModel via CreationExtras
-@HiltViewModel
-class DetailViewModel @Inject constructor(
-    private val repository: NoteRepository,
-    savedStateHandle: SavedStateHandle,      // Injected automatically from NavBackStackEntry arguments
-) : ViewModel() {
-    val noteId: Long = checkNotNull(savedStateHandle["noteId"])
+## What hiltViewModel() adds
 
-    private val _uiState = MutableStateFlow(DetailUiState())
-    val uiState: StateFlow<DetailUiState> = _uiState.asStateFlow()
-}
+`hiltViewModel()` from `hilt-navigation-compose` resolves the same `ViewModelStoreOwner`, then asks Hilt to create the ViewModel. Constructor injection supplies repositories and a `SavedStateHandle`. The function still returns a scoped ViewModel; Hilt replaces the factory, not the store.
 
-@Composable
-fun DetailRoute(
-    // hiltViewModel walks up to the nearest NavBackStackEntry as the owner
-    viewModel: DetailViewModel = hiltViewModel(),
-) {
-    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    DetailScreen(state = uiState)
-}
+Use `hiltViewModel()` in a Hilt application at the destination where injection should occur. Use `viewModel()` when you pass a factory yourself or when the project does not use Hilt. Both calls must run in composition, or in a composable default argument, so the owner can be read from `LocalViewModelStoreOwner`.
 
-// Extension: refresh only while the screen is visible, putting the lifecycle condition into the effect's key
-@Composable
-fun RefreshOnResume(viewModel: NoteViewModel = viewModel()) {
-    val lifecycleOwner = LocalLifecycleOwner.current
+## collectAsStateWithLifecycle
 
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) viewModel.onEvent(NoteEvent.Refresh)
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-}
-```
+`StateFlow.collectAsStateWithLifecycle` from `lifecycle-runtime-compose` collects while the lifecycle is at least `STARTED` by default, and stops when the lifecycle drops below that state. The last value remains in the returned `State`, so the UI still has data to draw. Collection resumes when the screen starts again.
 
-## 5. Common Pitfalls
+`collectAsState` collects for as long as the composable stays in composition, including when the activity is stopped. That keeps upstream work alive, such as a `WhileSubscribed` flow that continues sharing, and it can update UI that the user cannot see.
 
-| Misconception | Reality |
-| --- | --- |
-| "`remember { XxxViewModel() }` is how you use a ViewModel in Compose" | It bypasses the `ViewModelStore`, so it's lost on recreation and state isn't preserved after navigating back |
-| "`viewModel()` returns the same instance everywhere" | Its scope is the nearest `ViewModelStoreOwner`; different navigation destinations get two instances |
-| "`collectAsState()` and `collectAsStateWithLifecycle()` can be mixed" | The former keeps collecting and recomposing in the background; repeated state updates pile up needless overhead |
-| "`hiltViewModel()` and `viewModel()` are interchangeable" | The former depends on Hilt and the owner's `CreationExtras`, and may not get arguments in non-navigation hosts |
-| "Passing the Activity's Context into a ViewModel is fine" | A ViewModel may outlive the Activity; use `applicationContext` or extract dependencies into a repository |
-| "The Compose BOM takes care of lifecycle versions" | The BOM only covers `androidx.compose.*`; `lifecycle-*` and `hilt-*` need their versions declared explicitly |
+Always collect UI state with `collectAsStateWithLifecycle` in Android Compose screens. Keep the `StateFlow` in the ViewModel. Send events from the UI as method calls. The ViewModel remains the owner of state; composition remains a projection of the latest collected value.
 
-## 6. Self-Check Checklist
+`minActiveState` defaults to `Lifecycle.State.STARTED`. Pass `Lifecycle.State.RESUMED` only when collection must pause as soon as another window covers the screen.
 
-- [ ] Can explain which `LocalViewModelStoreOwner` `viewModel()` resolves from, and why navigation destinations get different instances.
-- [ ] Can explain what extra `CreationExtras` `hiltViewModel()` passes compared to `viewModel()`.
-- [ ] Can explain what happens to `collectAsStateWithLifecycle` when the screen goes to the background, and how it catches up on the latest value on return.
-- [ ] Can spot the "creating a new ViewModel in a composable" pattern and convert it to a factory or Hilt injection.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Pair collection with a `SharingStarted.WhileSubscribed` upstream so the ViewModel stops expensive work when no UI is collecting. The composable then becomes a lifecycle-aware subscriber, and the ViewModel remains the single owner of the loaded data.

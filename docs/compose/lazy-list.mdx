@@ -5,175 +5,58 @@ sidebar_label: "LazyColumn / LazyRow"
 description: "Starts from the lazy composition model to explain items, key, and contentType, and why scroll position can be restored automatically and when it gets lost."
 ---
 
-# LazyColumn / LazyRow
+`LazyColumn` and `LazyRow` compose, measure, and draw only the items near the viewport. `items`, `key`, and `contentType` tell the list how to identify and recycle those items. Scroll position can restore automatically because `rememberLazyListState` saves the first visible index and offset, and it is lost when that saved identity no longer matches the data.
 
-> Overview entry: **LazyColumn / LazyRow — items, key, contentType, rememberLazyListState, scroll position restoration**
+## The lazy composition model
 
-## 1. Key Takeaways
+A `Column` with `verticalScroll` composes every child up front. A lazy list keeps a window of visible items plus a small prefetch buffer. Items that leave that window leave the composition, and their `remember` state is discarded unless it was hoisted out of the item.
 
-1. `LazyColumn` only **composes, measures, and draws currently visible items**; off-screen items don't exist in the composition tree at all. So its memory use and first-frame cost depend on "the visible count", not "the total data size".
-2. `key` determines an item's **identity**: with a stable, unique key, `remember` state, animations, focus, and scroll position all follow the data; without a key, identity is inferred from the index, so inserting or deleting at the head of the list misaligns state.
-3. `contentType` tells the framework "which items can be recycled into each other". In multi-type lists, items of the same type share a recycling pool, avoiding rebuilding the composition structure on every scroll.
+`LazyListScope` offers `item` for a single entry, `items(count)` for index-driven content, `items(list)` for a collection, and `itemsIndexed` when the index is part of the UI. `contentPadding` insets the scrollable content without shrinking the list's own bounds. `verticalArrangement` or `horizontalArrangement` can add `Arrangement.spacedBy`.
 
-## 2. How It Works
+## items, key, and contentType
 
-### The fundamental difference from `Column` + `verticalScroll`
+Without a `key`, the list treats the item index as identity. Inserting or deleting at the start then shifts every later item, so checkbox state, focus, and animations attach to the wrong data. Pass a stable, unique key such as `key = { it.id }`.
 
-| Dimension | `Column` + `verticalScroll` | `LazyColumn` |
-| --- | --- | --- |
-| Composition behavior | All children composed at once | Only the visible range (plus a little prefetch) is composed |
-| Measurement behavior | All children measured to compute scrollable height | Only visible items measured, incrementally on scroll |
-| State management | `remember` is never discarded during scrolling | State of items scrolled off screen is destroyed |
-| Scale | A dozen to a few dozen fixed children | Hundreds or thousands, data-driven |
-| Dividers | Write your own `Divider` | Use `item { Divider() }` or `horizontalArrangement = Arrangement.spacedBy()` |
-
-Composing all children at once is the fatal flaw: 500 items in a `Column` means 500 composition nodes, all involved in measurement. `LazyColumn` turns this into "batching by viewport + prefetch buffer".
-
-### DSL structure
+`contentType` groups items that share the same composition structure. The list can reuse a disposed node for a new item of the same type. In a mixed list, give headers, rows, and footers distinct content types so the recycle pool does not rebuild the wrong structure.
 
 ```kotlin
-LazyColumn(
-    state: LazyListState = rememberLazyListState(),
-    contentPadding: PaddingValues = PaddingValues(0.dp),
-    reverseLayout: Boolean = false,
-    verticalArrangement: Arrangement.Vertical = Arrangement.Top,
-    horizontalAlignment: Alignment.Horizontal = Alignment.Start,
-    flingBehavior: FlingBehavior = ScrollableDefaults.flingBehavior(),
-    content: LazyListScope.() -> Unit
-)
-```
-
-`LazyListScope` provides four entry points:
-
-| Entry point | Purpose | Automatic key? |
-| --- | --- | --- |
-| `item(key, contentType, content)` | A single special item (header, empty state, load more) | Key must be supplied manually |
-| `items(count) { index -> }` | Purely count-driven | Index is the identity |
-| `items(list, key, contentType) { item -> }` | The most common list | Explicit `key` recommended |
-| `itemsIndexed(list) { index, item -> }` | When the index participates in rendering | Explicit `key` recommended |
-
-### Why scroll position "restores automatically"
-
-`rememberLazyListState()` internally uses `rememberSaveable` to save `firstVisibleItemIndex` and `firstVisibleItemScrollOffset`, so:
-
-| Scenario | Position preserved? | Reason |
-| --- | --- | --- |
-| Screen rotation / in-process configuration change | Preserved | `rememberSaveable` goes through `SavedStateRegistry` |
-| Switching tabs and back within the same composition (using `rememberSaveableStateHolder`) | Preserved | State kept by the holder |
-| Navigating away and back, with `NavHost` recreating the destination | Usually preserved | Navigation saves the back stack entry state |
-| List data cleared and reloaded | Lost | The index is out of range for the new data and gets clamped to 0 |
-| Hand-written with `remember { LazyListState() }` | Lost after rotation | Doesn't go through `rememberSaveable` |
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["LazyColumn gets data and LazyListState"] --> B["Compute the visible range<br/>firstVisibleItemIndex to the bottom of the viewport"]
-    B --> C["Evaluate content for each index in the range"]
-    C --> D["Look up a reusable composition slot by key"]
-    D --> E{"Does the key hit an existing slot"}
-    E -- "Hit" --> F["Reuse the old slot's remember state<br/>only update parameters"]
-    E -- "Miss" --> G["Take a node from the pool by contentType<br/>create a new composition if none"]
-    F --> H["Measure and place visible items"]
-    G --> H
-    H --> I["Index changes while scrolling"]
-    I --> J["Items scrolled out of the buffer are removed from the tree<br/>their remember state is destroyed"]
-    J --> K["Newly entered items compose and measure"]
-    K --> B
-```
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-First the counterexample: no key, using `index` as identity, and creating objects directly inside the item. After deleting the first entry, all `remember` state shifts with the index.
-
-```kotlin
-// Counterexample: no key, checkbox state shifts after inserting or deleting at the head of the list
 @Composable
-fun BadList(items: List<Message>) {
-    LazyColumn {
-        items(items.size) { index ->          // Index is the identity
-            val message = items[index]
-            var checked by remember { mutableStateOf(false) }
-            Row {
-                Checkbox(checked = checked, onCheckedChange = { checked = it })
-                Text(message.title)
-            }
-        }
-    }
-}
-```
-
-Correct example 1 gives each item a stable key and declares `contentType` explicitly, so multi-type lists aren't rebuilt repeatedly while scrolling.
-
-```kotlin
-// Correct example 1: stable key + contentType, state follows data instead of position
-@Composable
-fun GoodList(items: List<Message>) {
+fun MessageList(messages: List<Message>) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         item(key = "header", contentType = "header") {
-            Text("${items.size} messages", style = MaterialTheme.typography.titleMedium)
+            Text("${messages.size} messages")
         }
         items(
-            items = items,
-            key = { it.id },            // Unique and stable
-            contentType = { it.type }   // Same type shares a pool
+            items = messages,
+            key = { it.id },
+            contentType = { it.type },
         ) { message ->
-            ItemRow(message)
+            Text(message.title, modifier = Modifier.padding(horizontal = 16.dp))
         }
     }
 }
 ```
 
-Correct example 2 handles "returning from a detail page keeps the original position": save the index and offset with `rememberSaveable`, then pass them to `rememberLazyListState` for initialization.
+## Why scroll position restores, and when it is lost
+
+`rememberLazyListState()` uses saveable state for `firstVisibleItemIndex` and `firstVisibleItemScrollOffset`. After a configuration change, or after returning to a destination whose saved state is still on the back stack, the list can reopen at the same item and offset.
+
+Position is lost when the list is created with `remember { LazyListState() }`, because that path skips saveable restoration. It is also lost when the saved index no longer exists, for example after the data set is cleared and reloaded with fewer items. Keys keep item identity stable, but the saved scroll position is still an index into the current list. If the data order changes, restore by a stable key at a higher layer, or accept that the old index now points at a different item.
 
 ```kotlin
-// Correct example 2: store scroll position in SavedStateHandle and restore it on return
 @Composable
-fun RestoredList(
-    items: List<Message>,
-    savedIndex: Int,
-    savedOffset: Int,
-    onScroll: (Int, Int) -> Unit
-) {
-    val listState = rememberLazyListState(
-        initialFirstVisibleItemIndex = savedIndex,
-        initialFirstVisibleItemScrollOffset = savedOffset
-    )
-
-    // snapshotFlow only emits when the index or offset actually changes, avoiding high-frequency state writes
-    LaunchedEffect(listState) {
-        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
-            .collect { (index, offset) -> onScroll(index, offset) }
-    }
-
+fun RestoredList(messages: List<Message>) {
+    val listState = rememberLazyListState()
     LazyColumn(state = listState) {
-        items(items, key = { it.id }) { message -> ItemRow(message) }
+        items(messages, key = { it.id }) { message ->
+            Text(message.title)
+        }
     }
 }
 ```
 
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Item state in `LazyColumn` is kept forever | It is destroyed once scrolled out of the buffer; state that must persist should be hoisted out of the list or use `rememberSaveable` |
-| Using `index` as the key is good enough | Only holds for append-only lists with no deletions or reordering; inserting or deleting at the head misaligns state |
-| `LazyColumn` can be nested directly in a `Column` | Nested scrolling needs a definite height (`height` or `weight`) in the nested direction, otherwise an infinite-constraint exception is thrown |
-| `contentType` is an optional decoration | In multi-type lists it is key to the framework picking the right recycling pool |
-| `animateItem()` can be added inside the item | It must be added to the `LazyItemScope` modifier and relies on stable keys to detect moves |
-| `scrollToItem` and `animateScrollToItem` are equivalent | The former jumps instantly; the latter is a suspend function and can be interrupted by user gestures |
-
-## 6. Self-Check Checklist
-
-- [ ] Can compare `Column + verticalScroll` and `LazyColumn` in composition and measurement.
-- [ ] Can explain why inserting at the head of a list without `key`s misaligns checkbox state.
-- [ ] Can explain the recycling-pool meaning of `contentType` and use it correctly in multi-type lists.
-- [ ] Can explain why `rememberLazyListState` survives rotation, and common reasons position is lost when navigating back.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Use lazy lists for long data, give every item a stable `key`, declare `contentType` in mixed lists, and keep `rememberLazyListState` when scroll position should survive recreation.

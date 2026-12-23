@@ -5,158 +5,58 @@ sidebar_label: "Inheritance & Interfaces"
 description: "This guide explains the design motivation behind Kotlin classes being non-inheritable by default, the conflict resolution rules for interface default implementations in multiple inheritance, and how to disambiguate explicitly with super."
 ---
 
-# Inheritance and Interfaces
+Kotlin classes and their members are **final** by default: they cannot be subclassed or overridden unless the author marks them `open`. An **interface** declares a capability. It may include default method bodies. A class may implement several interfaces, so the language needs explicit rules when two defaults collide.
 
-> Home entry: **Inheritance and Interfaces — open / final / abstract / override, interface default implementations, multiple-implementation conflicts**
+## Why classes are closed by default
 
-## 1. Core Conclusions
+A class that is open for inheritance becomes a published contract. Subclasses depend on which methods call which other methods, and on which members may be replaced. If every class is open, a later override can silently change behavior that callers of the base type already rely on. That fragile-base-class problem is a common source of defects.
 
-1. Kotlin classes and members are **`final` by default**. Both inheritance and overriding must be explicitly enabled by the parent class with `open` or `abstract`, turning "allowing extension" into a design decision that requires deliberate action.
-2. Interfaces can carry **default implementations** (method bodies, property getters), so a class can inherit the same method from multiple interfaces at once. In that case you must explicitly `override` and disambiguate with `super<A>.foo()`, or compilation fails.
-3. The difference between `abstract` and `open` is "whether there is an implementation": `abstract` must be overridden and cannot have an implementation, while `open` has an implementation and may be overridden. An `override` is still `final` by default; add `open` if it should remain inheritable.
-
-## 2. How It Works
-
-### Applicable Scope of the Modifiers
-
-| Modifier | Inheritable? | Must have an implementation? | When applied to `override` |
-| --- | --- | --- | --- |
-| `final` | No (default) | Yes | `final` by default after overriding |
-| `open` | Yes | Yes | Add `open override` to keep it overridable |
-| `abstract` | Yes | No | Cannot combine with `abstract`/`override` to produce an unimplemented method (except interface methods) |
-| `override` | Depends on whether `open` is also added | Yes | Override marker; does not itself open inheritance |
-
-### Division of Labor: Interfaces vs. Abstract Classes
-
-| Dimension | Interface `interface` | Abstract class `abstract class` |
-| --- | --- | --- |
-| State (fields) | Cannot have instance fields (may have `val` abstract properties) | Can have initialized properties |
-| Constructor | None | Yes, can take parameters |
-| Multiple inheritance | Can implement multiple | Single inheritance only |
-| Default implementations | Supports method bodies and property getters | Supports |
-| Use case | Capability contracts, cross-hierarchy reuse | Shared state and template methods |
-
-`abstract class` fits the "template method pattern" better: write the fixed flow as a `final` `fun run()` and leave the variable steps to `abstract fun step()`.
-
-### Resolution Rules for Multiple-Implementation Conflicts
-
-When `C : A, B` and both `A` and `B` provide a default implementation of `fun hello()`, the compiler **will not** choose for you and reports an error directly: `Class 'C' must override 'hello' because it inherits multiple implementations`. There is only one solution:
+Kotlin therefore requires an explicit `open` on a class and on each member that subclasses may override. `abstract` classes and members are open by definition, because they exist to be completed by a subclass. The default `final` rule makes inheritance a design choice. Authors who intend a hierarchy document that intent in the source.
 
 ```kotlin
-override fun hello() {
-    super<A>.hello()  // explicitly specify which parent interface implementation to call
-    super<B>.hello()
+open class Repository {
+    open fun load(): String = "base"
+}
+
+class CachedRepository : Repository() {
+    override fun load(): String = "cached"
 }
 ```
 
-The essence of this rule: Kotlin refuses the implicit "most specific wins", avoiding the obscure behavior of Java's diamond inheritance where the choice depends on declaration order.
+Use inheritance when a subtype truly is a specialized form of the base type. Use an interface when callers need a capability and should not inherit the base class's state.
 
-### Requirements for Overriding Properties
+## Conflict rules for interface default implementations
 
-Property overriding follows "relaxing variance": a `val` can be overridden by a `var` (adding a setter), but not the other way around; a `val` declared in an interface can be implemented by a subclass with a backing field property or a custom getter.
-
-## 3. Execution Flow Diagram
-
-```mermaid
-flowchart TD
-    A["Class C implements interfaces A and B"] --> B{"Do both A and B provide a default implementation of hello?"}
-    B -- "No, only one has an implementation" --> C["Inherit that implementation directly; no override needed"]
-    B -- "Yes" --> D["Compile error: must override hello"]
-    D --> E["Write override fun hello in C"]
-    E --> F{"Need to reuse the parent implementation?"}
-    F -- "Yes" --> G["Use super plus the interface name to pick which implementation to reuse"]
-    F -- "No" --> H["Fully custom implementation replaces the parent implementations"]
-    G --> I["Compiles; behavior is explicit and readable"]
-    H --> I
-```
-
-## 4. Code: From Problematic to Correct
-
-Bad example: wanting to extend a third-party class that was not marked `open`, so you can only copy and paste the entire implementation.
+An interface method may have a body. That body is a **default implementation**. If a class implements two interfaces that both provide a default for the same signature, the defaults conflict. The compiler does not pick one. The class must override the method.
 
 ```kotlin
-// Bad: final by default and not inheritable from outside, so reuse requires copy-paste
-class Logger {
-    fun log(msg: String) = println("[LOG] $msg")
+interface Named {
+    fun label() = "named"
 }
 
-// Compile error: Class 'FileLogger' is final and cannot be inherited
-// class FileLogger : Logger()
+interface Tagged {
+    fun label() = "tagged"
+}
 
-// So you are forced to copy the implementation, and the logic diverges from then on
-class FileLogger {
-    fun log(msg: String) = println("[LOG] $msg")
+class Item : Named, Tagged {
+    override fun label() = "item"
 }
 ```
 
-Good example 1: explicitly open the extension points while fixing the flow with a template method.
+If only one interface provides a default and the other declares the method without a body, the class still inherits the single default and need not override it. If a superclass already implements the method, the superclass implementation takes precedence over interface defaults. The class may still override and call `super`.
+
+## Explicit disambiguation with `super`
+
+Inside an override, `super.label()` is ambiguous when more than one supertype provides `label`. Qualify the call with the supertype name:
 
 ```kotlin
-// Good: clearly mark which methods may be overridden and keep the rest final to prevent breakage
-abstract class BaseUploader {
-    // Template method: fixed flow; subclasses may not change the order
-    fun upload(bytes: ByteArray): Boolean {
-        if (!validate(bytes)) return false
-        val compressed = compress(bytes)
-        return send(compressed)
-    }
-
-    // Hook: subclasses may override, with a default implementation
-    open fun validate(bytes: ByteArray): Boolean = bytes.isNotEmpty()
-
-    // Abstract step: subclasses must implement
-    abstract fun compress(bytes: ByteArray): ByteArray
-
-    protected open fun send(bytes: ByteArray): Boolean = true
-}
-
-class AvatarUploader : BaseUploader() {
-    override fun compress(bytes: ByteArray): ByteArray = bytes  // avatars are not compressed
-    override fun validate(bytes: ByteArray): Boolean = bytes.size < 5 * 1024 * 1024
-}
-```
-
-Good example 2: when multiple interface default implementations conflict, combine them explicitly with `super<InterfaceName>`.
-
-```kotlin
-interface Clickable {
-    fun onClick() = println("clickable default implementation")
-}
-
-interface Focusable {
-    fun onClick() = println("focusable default implementation")
-}
-
-// Both interfaces have default implementations, so override is mandatory or compilation fails
-class Button : Clickable, Focusable {
-    override fun onClick() {
-        super<Clickable>.onClick()   // combine both implementations as needed
-        super<Focusable>.onClick()
-        println("button's own logic")
+class Combined : Named, Tagged {
+    override fun label(): String {
+        val first = super<Named>.label()
+        val second = super<Tagged>.label()
+        return "$first+$second"
     }
 }
-
-fun main() = Button().onClick()
 ```
 
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Classes are inheritable by default | Classes and members are `final` by default; the parent class must be `open` or `abstract`, and methods must also be `open` |
-| After overriding, subclasses can keep inheriting | `override` members are still `final` by default; write `open override` to keep them open |
-| Interface methods can only be declared, not implemented | Kotlin interfaces can have method bodies and property getters, implemented on the JVM via default methods or `DefaultImpls` bridging |
-| When multiple interfaces conflict, the compiler picks the "more specific" one | It does not; it errors and you must `override` and explicitly call `super<A>.foo()` |
-| `abstract` methods can have default implementations | They cannot; use `open fun` for "has a default implementation and is overridable" |
-| Interfaces can have `var` properties with a backing field | Interface properties cannot have backing fields; `var` can only be declared abstract and storage is provided by the implementing class |
-
-## 6. Self-Check Checklist
-
-- [ ] Can explain the design motivation for Kotlin's default `final` compared with Java's inheritable-by-default, and give an incident it prevents.
-- [ ] Can write an example of conflicting interface default implementations and disambiguate correctly with `super<A>.`.
-- [ ] Can distinguish the applicable cases of `open`, `abstract`, `override`, and `open override`.
-- [ ] Can explain why interface properties cannot have backing fields, and the relationship between `val` and `var` overriding.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+`super<Named>.label()` selects the `Named` implementation. `super<Tagged>.label()` selects the `Tagged` implementation. The override may call one of them, call both, or ignore both and supply new behavior. Choose the option that matches the intended contract, and keep the override small enough that a reader can see which parent behavior remains.

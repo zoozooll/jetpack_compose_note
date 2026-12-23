@@ -5,157 +5,40 @@ sidebar_label: "remember & rememberSaveable"
 description: "remember binds a value to its call site so it survives recomposition, while rememberSaveable goes further and writes the value into a Bundle, surviving configuration changes and process recreation."
 ---
 
-# remember & rememberSaveable
+Composition can run a composable many times. A local `val` created in the function body is a new object on every run. `remember` stores a value in the slot table at that call site so later recompositions reuse it. `rememberSaveable` uses the same call-site binding and also writes a saveable form of the value into a `Bundle`, so the value can return after a configuration change or after the process is recreated.
 
-> Home entry: **remember & rememberSaveable — remember state across recompositions; Saveable supports configuration changes and process restoration**
+## `remember` binds a value to its call site
 
-## 1. Core Conclusions
+`remember` runs its calculation the first time the call site enters composition and stores the result in the slot table. On later recompositions of the same call site, `remember` returns the stored value and does not run the calculation again.
 
-1. `remember` stores the value in the current group's slot table, keyed by the **call site** (plus `key` when necessary). As long as the group is not removed from the composition tree, the value persists; once that branch leaves composition, the value is discarded and re-initialized the next time it enters.
-2. `rememberSaveable` does one extra thing on top of `remember`: it encodes the value into the host's `Bundle` through `SaveableStateRegistry`. It can restore state when the UI is destroyed and recreated (screen rotation, switching dark mode, recovering after the process is killed by the system), which `remember` cannot do.
-3. Whether a value can be saved depends on its type: types that fit in a `Bundle` such as `Int`, `String`, `Boolean`, `Parcelable`, and `Serializable` work out of the box; any other type must provide a `Saver` (`mapSaver` / `listSaver` / a custom `Saver`), otherwise it throws an exception at runtime.
-
-## 2. How It Works
-
-### 2.1 Lifecycle Boundaries of the Three
-
-| Mechanism | Across Recompositions | Across Configuration Changes | Restored After Process Death | Storage Location | Typical Use |
-| --- | --- | --- | --- | --- | --- |
-| `remember` | Yes | No | No | Slot table | Temporary state, derived cache, `LazyListState` |
-| `rememberSaveable` | Yes | Yes | Yes | Slot table + `Bundle` | Input field content, scroll position, selected Tab |
-| `ViewModel` | Yes | Yes | No (unless paired with `SavedStateHandle`) | `ViewModelStore` | Business state, request results |
-| `SavedStateHandle` | Yes | Yes | Yes | `Bundle` | Business parameters that must be restored after recreation |
-
-Capacity is the dividing line for choosing: `Bundle` goes through Binder transport, and the whole process shares roughly a 1MB transaction buffer; stuffing large objects into it directly causes `TransactionTooLargeException`.
-
-### 2.2 The Signature and inputs of rememberSaveable
-
-```text
-rememberSaveable(
-    vararg inputs: Any?,
-    saver: Saver<T, out Any> = autoSaver(),
-    key: String? = null,
-    init: () -> T,
-): T
-```
-
-- `inputs`: has the same semantics as `remember`'s key—whenever any input changes, the **old value is discarded and re-initialized**—note that it does not "automatically write the input back to the saved value", which is the most easily misunderstood part.
-- `saver`: defaults to `autoSaver()`, which requires `T` itself to be packable into a `Bundle`.
-- `key`: used to distinguish multiple saveable values at the same composition position and avoid conflicts.
-
-### 2.3 The Three Ways to Write a Saver
-
-| Approach | Signature | Use Case |
-| --- | --- | --- |
-| Custom `Saver` | `Saver(save = { value -> Any }, restore = { Any -> T? })` | Need precise control over serialization, or to save only some fields |
-| `listSaver` | `listSaver(save = { it.toList() }, restore = { it.toX() })` | The object can be split into several packable scalars |
-| `mapSaver` | `mapSaver(save = { mapOf("k" to it.v) }, restore = { it["k"] as T })` | Many fields that need to be accessed by name |
-
-## 3. Execution Flow
-
-```mermaid
-sequenceDiagram
-    participant U as User rotates screen
-    participant A as Activity
-    participant R as SaveableStateRegistry
-    participant C as Composable
-    U->>A: Triggers a configuration change, Activity recreates
-    A->>R: performSave writes all rememberSaveable values into the Bundle
-    A->>C: Old composition leaves, onDispose runs, coroutines cancel
-    A->>A: New Activity instance is created
-    A->>R: performRestore reads the snapshot back from the Bundle
-    R->>C: New composition consumes the restored values at the same positions
-    C-->>U: Input content and selected item remain unchanged
-```
-
-## 4. Code: From Bad to Good
-
-The bad examples demonstrate two failures: using `remember` where saveable is needed, and handing a non-packable object directly to `rememberSaveable`.
+Keys can be passed to `remember`. When a key changes, the calculation runs again and the new result replaces the stored one. Without keys, the stored value lasts as long as the call site remains in the composition.
 
 ```kotlin
-// Bad example 1: input content only lives in the slot table, lost after screen rotation
 @Composable
-fun BadSearchField() {
-    var keyword by remember { mutableStateOf("") }   // resets to an empty string after configuration change
-    TextField(value = keyword, onValueChange = { keyword = it })
-}
-
-// Bad example 2: the custom type is not packable, rememberSaveable throws at runtime
-data class Filter(val keyword: String, val minStars: Int)
-
-@Composable
-fun BadFilter() {
-    // Crash: Filter cannot be saved using the current SaveableStateRegistry
-    val filter = rememberSaveable { mutableStateOf(Filter("", 0)) }
-    Text(text = filter.value.keyword)
+fun ExpensiveHeader(query: String) {
+    val formatted = remember(query) { query.trim().uppercase() }
+    Text(text = formatted)
 }
 ```
 
-Good example 1 adds a `Saver` for the custom type, serializing only the scalars that are truly needed.
+`remember` does not survive leaving composition, a configuration change that recreates the activity, or process death. Those events dispose the composition and its slot table.
+
+## `rememberSaveable` writes the value into a `Bundle`
+
+`rememberSaveable` remembers the value for recomposition and also registers it with the saveable state registry. Values that a `Bundle` can hold, such as primitives, `String`, and `Parcelable` types, are saved automatically. Other types need a `Saver` that converts them to a saveable form and restores them later.
+
+The saved entry is keyed by the call site and by any explicit key you pass. Duplicate keys in the same registry scope collide, so list items should include a stable item key.
 
 ```kotlin
-// Good example 1: use listSaver to split the data class into packable scalars
-val FilterSaver = listSaver<Filter, Any>(
-    save = { listOf(it.keyword, it.minStars) },      // save only the necessary fields
-    restore = { Filter(it[0] as String, it[1] as Int) },
-)
-
 @Composable
-fun GoodFilter() {
-    var filter by rememberSaveable(stateSaver = FilterSaver) {
-        mutableStateOf(Filter("", 0))
-    }
-    // Restored after screen rotation, theme changes, and process recreation
-    Text(text = "${filter.keyword} / ${filter.minStars}")
+fun SearchField() {
+    var query by rememberSaveable { mutableStateOf("") }
+    OutlinedTextField(value = query, onValueChange = { query = it })
 }
 ```
 
-Good example 2 demonstrates two things at once: `inputs` is for "reset when the parameter changes", while "framework state that must be restored after recreation" should be handed to an implementation that comes with its own `Saver`.
+## Surviving configuration changes and process recreation
 
-```kotlin
-// Good example 2: reset the internal draft when the Tab changes; use inputs to express "reset when the param changes"
-@Composable
-fun NoteEditor(tabId: String) {
-    // tabId changes → discard the old draft and re-initialize for the new tab; still gets save/restore capability
-    var draft by rememberSaveable(tabId) { mutableStateOf("") }
+A configuration change, such as rotation, typically destroys and recreates the activity. The composition is disposed, so `remember` alone loses the value. The system delivers the saved `Bundle` to the new activity, and `rememberSaveable` restores the value into the new composition.
 
-    TextField(
-        value = draft,
-        onValueChange = { draft = it },
-        label = { Text("Editing $tabId") },
-    )
-}
-
-// Extension: distinguish "small state worth saving" from "heavy state not worth saving"
-@Composable
-fun NoteListScreen(items: List<Note>) {
-    // LazyListState comes with its own Saver, so rememberSaveable can save the scroll position directly
-    val listState = rememberLazyListState()          // internally implemented with rememberSaveable
-    // Large lists come from the ViewModel and do not go into the Bundle; only scalars like indices are worth saving
-    LazyColumn(state = listState) {
-        items(items) { note -> Text(note.title) }
-    }
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| "`rememberSaveable` automatically writes new values back to the saved slot" | It only writes once at save time; a change in `inputs` triggers **re-initialization**, not write-back |
-| "All state should use `rememberSaveable`" | Writing into a `Bundle` has Binder cost; large objects, temporary caches, and values recomputable from a data source should use `remember` or a ViewModel |
-| "`rememberSaveable` can replace a ViewModel" | It only covers "small state still needed after UI recreation"; in-flight requests, business logic, and coroutine scopes still need a ViewModel |
-| "The key of `remember` can be omitted freely" | When called multiple times at the same position, the key distinguishes identity; list items must rely on `key` or `items(key = ...)` to keep state aligned |
-| "With a `Saver` you can save any object" | The value returned by `save` must still fit into a `Bundle`; returning a `Bitmap` will still crash |
-| "`rememberSaveable` always restores after process death" | It depends on the host having saved the state; it will not restore if the `Activity` was `finish`ed or the host did not implement state saving |
-
-## 6. Self-Check List
-
-- [ ] Can draw the coverage matrix of `remember`, `rememberSaveable`, and `ViewModel` across "recomposition / configuration change / process death".
-- [ ] Can write a `listSaver` or `mapSaver` to turn a custom `data class` into saveable state.
-- [ ] Can explain what actually happens when `inputs` changes, and how it differs from "automatic write-back".
-- [ ] Know the capacity risk of `Bundle`, and can decide whether a piece of state belongs in `remember`, `rememberSaveable`, or a `ViewModel`.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Process recreation is the same restore path after the system kills the process in the background and later relaunches the task. `rememberSaveable` can restore UI state that was written to the `Bundle`. It is not a database. Large objects, bitmaps, and server data belong in a `ViewModel` plus persistent storage, with `rememberSaveable` reserved for small UI state such as a query string, a selected tab, or a scroll position key.

@@ -5,189 +5,46 @@ sidebar_label: "Annotations & Reflection"
 description: "Explains Kotlin annotations' default retention policy and use-site targets, the differences between KClass and java.lang.Class, and the real binary-size and performance costs of adding kotlin-reflect."
 ---
 
-# Annotations & Reflection
+An **annotation** is metadata attached to a declaration. The compiler, build tools, or a runtime framework can read that metadata. **Reflection** is the ability to inspect types and members while the program is running. Kotlin and the JVM each expose class objects, and Kotlin's richer reflection library has a measurable size and speed cost.
 
-> Home entry: **Annotations & Reflection — @Target / @Retention, KClass, kotlin-reflect costs**
+## Default retention and use-site targets
 
-## 1. Key Takeaways
-
-1. Kotlin annotations' default retention policy is **`AnnotationRetention.RUNTIME`** (unlike Java's default of `CLASS`), so an annotation without `@Retention` can be read via reflection by default — and therefore also increases the method count by default.
-2. `@Target` determines where an annotation can be placed; Kotlin additionally provides **use-site targets** (`@field:`, `@get:`, `@param:`, `@file:`), which precisely control which bytecode element the annotation lands on.
-3. There are two reflection APIs: `java.lang.Class` (built into the JDK, zero dependencies) and `KClass` (requires `kotlin-reflect`, about 2.5 MB and thousands of methods); **only add it when you genuinely need Kotlin-specific information (nullability, KProperty, primary constructor parameters)**.
-
-## 2. Under the Hood
-
-### 1. Retention Policies and Visibility
-
-| `AnnotationRetention` | Location in bytecode | Readable via reflection | Typical use |
-| --- | --- | --- | --- |
-| `SOURCE` | Not written to the class file | No | Compile-time checks, such as `@Suppress` and some uses of `@Deprecated` |
-| `BINARY` | Written to the class file, but not readable via reflection | No | Used by compiler plugins and bytecode tools |
-| `RUNTIME` | Written to the class file and included in `RuntimeVisibleAnnotations` | Yes | Runtime scanning for serialization, DI, routing tables, etc. |
-
-On Android, pay special attention: **`RUNTIME` combined with R8 stripping** is the number-one cause of lost annotations. Keep the annotation class and target classes in `proguard-rules.pro`:
-
-```
--keepattributes *Annotation*
--keep @interface com.example.MyAnnotation
-```
-
-### 2. @Target and Use-Site Targets
-
-| Use-site target | Where the annotation lands | Example |
-| --- | --- | --- |
-| `@field:` | The backing field | `@field:JvmField`, serialization frameworks reading fields |
-| `@get:` / `@set:` | The getter / setter method | `@get:JsonName("n")` |
-| `@param:` | The constructor parameter | Needed by most DI frameworks |
-| `@property:` | The Kotlin property itself (visible only to Kotlin) | Requires `kotlin-reflect` to read |
-| `@file:` | File level, generating an annotation on the `FileKt` class | `@file:JvmName("Utils")` |
-| `@receiver:` | The receiver of an extension function / property | `@receiver:ColorInt` |
-
-When no use-site target is specified, Kotlin picks a default location according to the priority allowed by `@Target` (usually the first among `param`, `property`, `field`). That "default" often differs from what a framework expects, so **annotations meant for Java frameworks must always specify a use-site target explicitly**.
-
-### 3. How KClass Relates to Class
-
-`KClass<T>` is Kotlin's reflection facade: `obj::class` yields a `KClass`, and `KClass.java` yields a `java.lang.Class`. The capability differences:
-
-| Capability | `java.lang.Class` | `KClass` (requires kotlin-reflect) |
-| --- | --- | --- |
-| Get class name, methods, fields | Supported | Supported (plus Kotlin views) |
-| Read primary constructor parameters | Requires parsing `@Metadata` or extra annotations | `primaryConstructor` is directly available |
-| Iterate properties (`KProperty`) | Only fields/getters | `memberProperties`, `declaredMemberProperties` |
-| Determine nullability | No | `returnType.isMarkedNullable` |
-| Call `invoke` / read and write properties | Requires `Method.invoke` | `callBy`, `get` / `set` |
-| Dependency size | 0 (built into the JDK) | About 2.5 MB, thousands of methods |
-
-### 4. Compile-Time Alternatives
-
-Three alternative routes to reflection, in ascending order of cost:
-
-1. **Annotation processors / KSP**: generate code at compile time, with zero reflection at runtime (Room, Moshi, and Hilt take this route).
-2. **A hand-written registry**: an explicit `Map<String, Factory>`; the fastest and dumbest, but the most controllable.
-3. **`kotlin-reflect`**: the most flexible, but the highest in size and first-call latency (the first reflective call has to parse `@Metadata`, commonly causing 10–50 ms jitter during cold start).
-
-## 3. Flowchart
-
-```mermaid
-flowchart TD
-    A["Need to read annotation info at runtime"] --> B{"Does the project include kotlin-reflect?"}
-    B -- "No" --> C["Can only use java.lang.Class reflection"]
-    C --> D{"Need Kotlin-specific info?"}
-    D -- "No" --> E["Read directly with getAnnotation; lowest cost"]
-    D -- "Need primary constructor params or nullability" --> F["Must add the kotlin-reflect dependency"]
-    B -- "Yes" --> G["obj::class gives you a KClass"]
-    G --> H["findAnnotation reads annotations, scanning only the Kotlin view"]
-    F --> H
-    H --> I["The first call parses the Metadata annotation, causing cold-start latency"]
-    I --> J["Results can be cached in a Map for reuse"]
-    E --> J
-    J --> K["Watch out for annotations lost to R8 stripping; keep rules are required"]
-```
-
-## 4. Code: From Problematic to Correct
-
-### Bad Example 1: No retention policy declared, assuming the annotation won't be visible to reflection
+**Retention** decides how long an annotation remains available. Kotlin annotations use `AnnotationRetention.RUNTIME` by default, so they can be inspected through reflection unless you specify another policy. `SOURCE` is discarded after compilation. `BINARY` is stored in the class file but is not available through runtime reflection. `RUNTIME` is stored and can be read at runtime.
 
 ```kotlin
-// Bad example: Kotlin defaults to RUNTIME, so the annotation enters the class file and increases the method count
-// It may also be stripped by R8 and unreadable at runtime, making behavior unpredictable
-@Target(AnnotationTarget.CLASS)
-annotation class Route(val path: String)
-```
-
-### Bad Example 2: An annotation meant for a Java framework without a use-site target
-
-```kotlin
-// Bad example: without @field:, the annotation may land on the constructor parameter, so field-based frameworks like Gson can't see it
-class User(
-    @SerializedName("user_name") val name: String
-)
-```
-
-### Good Example 1: Explicit retention policy and use-site targets
-
-```kotlin
-// For compile-time validation, no need to enter bytecode
-@Target(AnnotationTarget.CLASS)
-@Retention(AnnotationRetention.SOURCE)
-annotation class InternalApi
-
-// For runtime scanning, must be RUNTIME, and kept in proguard
-@Target(AnnotationTarget.CLASS)
 @Retention(AnnotationRetention.RUNTIME)
-@MustBeDocumented
-annotation class Route(val path: String)
+@Target(AnnotationTarget.PROPERTY)
+annotation class Column(val name: String)
+```
 
+**Use-site targets** decide which compiled element receives the annotation. A Kotlin property often compiles to a field, a getter, a setter, and a constructor parameter. A framework that inspects fields will not see an annotation that landed only on the getter. Prefix the annotation when you need a specific site, for example `@field:Column`, `@get:Column`, `@set:Column`, or `@param:Column`.
+
+```kotlin
 data class User(
-    // Explicitly place the annotation on the field so Java-side reflection can read it
-    @field:SerializedName("user_name") val name: String
+    @field:Column("user_id") val id: Int,
+    @get:Column("display_name") val name: String
 )
 ```
 
-### Good Example 2: Using only java.lang.Class, without adding kotlin-reflect
+Without a use-site target, Kotlin applies a default that depends on the annotation's allowed targets. If a Java framework reads a particular JVM element, name that element explicitly.
+
+## `KClass` versus `java.lang.Class`
+
+`KClass<T>` is Kotlin's class-reference type. You obtain it with `Type::class`. It describes Kotlin concepts such as nullability of the referenced type at the type-argument level and, with `kotlin-reflect`, Kotlin properties and functions.
+
+`java.lang.Class<T>` is the JVM class object. You obtain it with `Type::class.java` or from a `KClass` through the `.java` property. Java APIs, including many serializers and dependency-injection libraries, expect `Class`.
 
 ```kotlin
-// Only need annotations on the class; no need for kotlin-reflect's 2.5 MB at all
-object RouteRegistry {
-
-    private val cache = mutableMapOf<Class<*>, String>()
-
-    fun pathOf(clazz: Class<*>): String = cache.getOrPut(clazz) {
-        clazz.getAnnotation(Route::class.java)?.path
-            ?: error("Class ${clazz.name} is missing the @Route annotation")
-    }
-}
-
-// Usage
-val path = RouteRegistry.pathOf(ProfileActivity::class.java)
+val kotlinClass: KClass<String> = String::class
+val javaClass: Class<String> = kotlinClass.java
 ```
 
-### Good Example 3: Use KClass only when Kotlin-specific information is truly needed
+`KClass` and `Class` refer to the same runtime type, but they are not interchangeable. Convert with `.java` when calling Java. Convert a `Class` back with `.kotlin` only when `kotlin-reflect` is on the classpath, because `.kotlin` is provided by that library.
 
-```kotlin
-// Need to read primary constructor parameters and nullability; kotlin-reflect is essential here
-fun <T : Any> create(clazz: KClass<T>, args: Map<String, Any?>): T {
-    val ctor = clazz.primaryConstructor
-        ?: error("${clazz.simpleName} has no primary constructor")
+## Binary-size and performance cost of `kotlin-reflect`
 
-    // Only pass non-null arguments; nulls are left to default values
-    val callArgs = ctor.parameters
-        .filter { p -> args[p.name] != null || !p.type.isMarkedNullable }
-        .associateWith { p -> args[p.name] }
+The `kotlin-reflect` artifact enables Kotlin reflection APIs such as `KClass.memberProperties` and `KFunction`. It is a separate dependency. Adding it increases application or APK size, often by a substantial amount relative to a small app, because the library carries Kotlin metadata readers and reflective descriptors.
 
-    return ctor.callBy(callArgs)   // callBy supports omitting parameters with default values
-}
-```
+Reflective discovery is also slower than a direct call. Looking up members, reading annotations, and invoking through reflection allocate objects and bypass ordinary inlining and inlining-friendly call sites. Cache discovered metadata if you must reflect, and keep reflection off hot paths.
 
-### Good Example 4: Cache reflection results to avoid repeated parsing
-
-```kotlin
-// The first reflective call is the most expensive; store the result and subsequent calls are nearly a Map lookup
-private val cache = ConcurrentHashMap<Class<*>, List<Field>>()
-
-fun fieldsOf(clazz: Class<*>): List<Field> = cache.getOrPut(clazz) {
-    clazz.declaredFields.onEach { it.isAccessible = true }
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Kotlin annotations default to `SOURCE` | They default to `RUNTIME` and enter bytecode; pure compile-time checks should explicitly use `SOURCE` |
-| Declaring `@Target` is enough | Java frameworks read bytecode elements, so you must pair it with use-site targets such as `@field:` or `@get:` |
-| Once reflection reads an annotation, it is guaranteed to stay stable | R8 / ProGuard can remove annotations; `-keepattributes *Annotation*` and keep rules are required |
-| `KClass` is just a wrapper around `Class`, with no extra dependency | `primaryConstructor`, `memberProperties`, and `isMarkedNullable` all require `kotlin-reflect` |
-| Reflection performance can be ignored | The first call parses `@Metadata`, causing millisecond-level cold-start jitter; hot paths should cache or move to KSP |
-| `isAccessible = true` is not needed on `KClass` | Accessing private members still requires `kotlin.reflect.jvm.isAccessible`, and is subject to the JDK module system |
-
-## 6. Self-Check Checklist
-
-- [ ] I can describe how the three retention policies `SOURCE` / `BINARY` / `RUNTIME` differ in bytecode.
-- [ ] I can explain why annotations meant for Java frameworks need `@field:` or `@get:`, and list four use-site targets.
-- [ ] I can compare the capability boundaries and dependency costs of `java.lang.Class` and `KClass`.
-- [ ] I understand why annotations get lost under R8, and can write the corresponding keep rules.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Add `kotlin-reflect` only when you need Kotlin-specific reflection. Java reflection on `Class` may be enough for simpler runtime inspection. Compile-time annotation processing can replace runtime lookup when the metadata is known at build time.

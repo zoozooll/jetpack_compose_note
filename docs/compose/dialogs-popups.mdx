@@ -5,216 +5,40 @@ sidebar_label: "Dialogs & Popups"
 description: "The five overlay types differ in window model, focus, and dismissal semantics; choosing the wrong one causes a broken back button, lost state, and skipped animations."
 ---
 
-# Overlay Components
+Compose overlays are not interchangeable decorations. Each type chooses a window model, a focus policy, and a dismissal contract. A menu hosted in a `Dialog` traps focus like a modal. A confirmation hosted in a `Popup` can ignore the back button. Pick the overlay from those three properties, then wire `onDismissRequest` so state and animation stay in the caller's control.
 
-> Homepage entry: **Overlay Components — Window and state semantics of Dialog, AlertDialog, Popup, DropdownMenu, and ModalBottomSheet**
+## Five overlay types
 
-## 1. Key Takeaways
+The five types used in Material 3 screens are:
 
-1. An overlay's **visibility must be state-driven**: `if (showDialog) Dialog(...)`, and set the state back to `false` on dismissal. Never `remember` a boolean inside `Dialog` to control itself; otherwise the back button, outside clicks, and configuration changes will all behave unpredictably.
-2. Both `Dialog` and `Popup` create **an independent subcomposition and window**. Only `Dialog` intercepts focus and blocks background interaction; `Popup` does not intercept by default, and requires an explicit `PopupProperties(focusable = true)` when keyboard or back-key handling is needed.
-3. `ModalBottomSheet` dismissal is **an animated process**: inside `onDismissRequest`, call `sheetState.hide()` first and then clear the state. Clearing the state directly cuts off the collapse animation instantly.
+- `Dialog` opens a new window. It is modal, takes focus, and calls `onDismissRequest` for back and outside tap according to `DialogProperties`.
+- `AlertDialog` is a Material 3 `Dialog` with slots for `icon`, `title`, `text`, `confirmButton`, and `dismissButton`.
+- `Popup` opens an overlay, often in the same window, positioned with an alignment or offset. `PopupProperties` control focusability and dismiss-on-back.
+- `DropdownMenu` is a `Popup` specialized for a vertical list of `DropdownMenuItem` entries, anchored to its parent layout.
+- `ModalBottomSheet` is a modal sheet with `SheetState`, drag handling, and `onDismissRequest`.
 
-## 2. How It Works
+`BottomSheetScaffold` is a persistent sheet in the page layout. It is not one of these five modal overlays.
 
-### 2.1 Positioning differences among the five overlay types
+## Window model, focus, and dismissal
 
-| Component | Window model | Blocks background interaction | Dismissal paths | Typical scenarios |
-| --- | --- | --- | --- | --- |
-| `Dialog` | Independent subcomposition + independent window | Yes | Back button, outside click, code clears state | Custom dialogs, full-screen pickers |
-| `AlertDialog` | Wrapper built on `Dialog` | Yes | Buttons, back button, outside click | Double confirmation, permission explanations |
-| `Popup` | Independent subcomposition + independent window | No by default | Code, `onDismissRequest` | Bubble hints, context menus, Tooltip alternative |
-| `DropdownMenu` | Wrapper built on `Popup` | Yes (`focusable`) | Selected item, outside click, back button | Dropdown menus, more actions |
-| `ModalBottomSheet` | Overlay within the same window + drag handle | Yes (scrim) | Swipe down, scrim tap, back button, `hide()` | Share sheets, filters, detail half-sheets |
+`Dialog` and `AlertDialog` create a window that sits above the activity. Focus moves into that window. The activity content is inert until the dialog leaves composition. Back always has a defined path through `onDismissRequest`.
 
-### 2.2 Key parameters
+`Popup` and `DropdownMenu` typically attach to the current window. A non-focusable popup leaves keyboard focus where it was. A focusable popup can receive keys and should dismiss on back when `dismissOnBackPress` is true. Outside taps dismiss when `dismissOnClickOutside` is true. The caller still owns visibility: set the flag to false inside `onDismissRequest`.
 
-| Component | Parameter | Purpose |
-| --- | --- | --- |
-| `Dialog` | `properties: DialogProperties` | `dismissOnBackPress`, `dismissOnClickOutside`, `usePlatformDefaultWidth` |
-| `Dialog` | `usePlatformDefaultWidth = false` | Allows content to span the full width; essential for full-screen dialogs |
-| `Popup` | `PopupProperties(focusable, dismissOnClickOutside, dismissOnBackPress, clippingEnabled)` | Focus and dismissal strategy |
-| `ModalBottomSheet` | `sheetState.hide()` / `show()` | Suspending functions, require a coroutine context |
-
-### 2.3 Independent windows and the back button
-
-The content of `Dialog` is composed and drawn in **another window**; it shares snapshot state with the main UI but has its own layout root. This has two consequences: first, `Modifier.fillMaxSize()` inside `Dialog` refers to the dialog window's size rather than the screen size; second, `remember` inside the dialog is destroyed along with the dialog, so if the dialog is repeatedly created conditionally, the form content inside is lost — data that must survive opening and closing should be hoisted to the caller.
-
-`Dialog` defaults to `dismissOnBackPress = true`, so the back button goes through `onDismissRequest`. `Popup` only captures the back button when `focusable = true`; otherwise the back button is handled by the Activity and the user exits the page instead of closing the bubble. `DropdownMenu` sets `focusable = true` internally, which is exactly why it can respond to the back button.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["User taps the trigger button"] --> B["Caller sets state to true"]
-    B --> C{"Which overlay to choose"}
-    C -- "Confirmation" --> D["AlertDialog composes into its own window"]
-    C -- "Custom content" --> E["Dialog composes into its own window"]
-    C -- "Lightweight overlay" --> F["Popup or DropdownMenu composes"]
-    C -- "Half-screen panel" --> G["ModalBottomSheet enters the expanded state"]
-    D --> H["onDismissRequest or button callback"]
-    E --> H
-    F --> I["onDismissRequest callback"]
-    H --> J["Caller sets state back to false"]
-    I --> J
-    G --> K["First call sheetState.hide and wait for the animation"]
-    K --> J
-    J --> L["Overlay is removed from composition and releases resources"]
-```
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-The counter-example hides visibility inside the dialog itself, so once it is closed with the back button it can never be opened again, and clearing the state on dismissal loses the form content.
+`ModalBottomSheet` uses a modal sheet window or layer, moves focus into the sheet, and reports dismiss when the user swipes away, taps the scrim, or presses back. Drive hide animations through `sheetState.hide()` inside a coroutine, then clear the visibility flag.
 
 ```kotlin
-// Counter-example: internal remember controls its own visibility; the outside cannot observe it or reopen it
-@Composable
-fun BadConfirmButton(onDelete: () -> Unit) {
-    var visible by remember { mutableStateOf(false) }     // State is trapped inside
-    var input by remember { mutableStateOf("") }
-
-    Button(onClick = { visible = true }) { Text("Delete project") }
-
-    if (visible) {
-        AlertDialog(
-            onDismissRequest = { visible = false },
-            title = { Text("Confirm deletion") },
-            text = { TextField(value = input, onValueChange = { input = it }) }, // Lost as soon as it closes
-            confirmButton = {
-                TextButton(onClick = { onDelete(); visible = false }) { Text("Delete") }
-            },
-            dismissButton = { TextButton(onClick = { visible = false }) { Text("Cancel") } },
-        )
+var menuOpen by remember { mutableStateOf(false) }
+Box {
+    IconButton(onClick = { menuOpen = true }) {
+        Icon(Icons.Filled.MoreVert, contentDescription = "More")
+    }
+    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+        DropdownMenuItem(text = { Text("Rename") }, onClick = { menuOpen = false; onRename() })
     }
 }
 ```
 
-Correct example 1: both visibility and form data are hoisted to the caller, and the dialog only renders.
+## Failure modes of the wrong choice
 
-```kotlin
-// Correct example 1: state is external; the dialog is stateless, reusable, and testable
-@Composable
-fun DeleteProjectDialog(
-    projectName: String,
-    input: String,
-    onInputChange: (String) -> Unit,
-    onConfirm: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,          // Back press and outside clicks both go here
-        icon = { Icon(Icons.Default.Warning, contentDescription = null) },
-        title = { Text("Confirm deletion of $projectName") },
-        text = {
-            Column {
-                Text("Type the project name to confirm. This action cannot be undone.")
-                OutlinedTextField(
-                    value = input,
-                    onValueChange = onInputChange,
-                    singleLine = true,
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onConfirm, enabled = input == projectName) { Text("Delete") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        },
-    )
-}
-
-// Caller holds the state: both visibility and draft live in the caller, so even a screen rotation does not lose them
-@Composable
-fun ProjectScreen() {
-    var showDialog by rememberSaveable { mutableStateOf(false) }
-    var input by rememberSaveable { mutableStateOf("") }
-
-    Button(onClick = { input = ""; showDialog = true }) { Text("Delete project") }
-    if (showDialog) {
-        DeleteProjectDialog(
-            projectName = "notes-app",
-            input = input,
-            onInputChange = { input = it },
-            onConfirm = { showDialog = false },
-            onDismiss = { showDialog = false },
-        )
-    }
-}
-```
-
-Correct example 2: `ModalBottomSheet` waits for the collapse animation before clearing state, avoiding the panel disappearing with a snap.
-
-```kotlin
-// Correct example 2: the bottom sheet closes in animation order
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun FilterSheet(
-    visible: Boolean,
-    onDismiss: () -> Unit,
-    onApply: (FilterState) -> Unit,
-) {
-    if (!visible) return
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val scope = rememberCoroutineScope()
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,   // Scrim tap or back press
-        sheetState = sheetState,
-        dragHandle = { BottomSheetDefaults.DragHandle() },
-    ) {
-        // ...filter options...
-        Button(
-            onClick = {
-                scope.launch {
-                    sheetState.hide()   // Play the collapse animation to completion first
-                    onDismiss()         // Then remove it from composition
-                }
-            },
-            modifier = Modifier.fillMaxWidth().padding(24.dp),
-        ) { Text("Apply") }
-    }
-}
-```
-
-Correct example 3: use `DropdownMenu` for "more actions"; note that the anchor position is determined by the outer `Box`.
-
-```kotlin
-// Correct example 3: dropdown menu — anchor and expanded state are both controlled by the outer layer
-@Composable
-fun MoreActionsMenu(onEdit: () -> Unit, onDelete: () -> Unit) {
-    var expanded by remember { mutableStateOf(false) }
-
-    Box {
-        IconButton(onClick = { expanded = true }) {
-            Icon(Icons.Default.MoreVert, contentDescription = "More actions")
-        }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            DropdownMenuItem(text = { Text("Edit") }, onClick = { expanded = false; onEdit() })
-            DropdownMenuItem(text = { Text("Delete") }, onClick = { expanded = false; onDelete() })
-        }
-    }
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| "Having the dialog `remember` its own `visible` is simpler" | The outside cannot control it or observe dismissal, it cannot be reopened after the back button, and configuration changes break it |
-| "`Popup` and `Dialog` only differ in appearance" | `Popup` does not intercept focus or respond to the back button by default; it needs `focusable = true` |
-| "Just clear the state for `ModalBottomSheet`" | The collapse animation gets cut off; call `sheetState.hide()` before clearing the state |
-| "`usePlatformDefaultWidth` does not matter" | The default width is constrained; full-screen picker dialogs must set it to `false`, otherwise margins are left on both sides |
-| "`remember` inside a dialog can serve as form scratch storage" | State is destroyed when the dialog is destroyed; drafts should be hoisted to the caller or the ViewModel |
-| "Putting `Dialog` inside a `LazyColumn` item is fine" | Reuse and recycling cause dialogs to close unexpectedly or pop up repeatedly; hoist the dialog outside the list |
-
-## 6. Self-Check Checklist
-
-- [ ] You can explain the differences among `Dialog`, `Popup`, and `DropdownMenu` in focus and back-key handling.
-- [ ] You can write an `AlertDialog` with fully externalized state and explain why the form draft needs to be hoisted.
-- [ ] You know the correct dismissal order for `ModalBottomSheet` and can explain what happens when state is cleared directly.
-- [ ] You can describe the scenario and effect of `usePlatformDefaultWidth = false`.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+A back button that does nothing usually means a `Popup` with `dismissOnBackPress = false`, or a custom overlay that never registered a dismiss callback. Lost state usually means the overlay was hosted in a destination that left the back stack while the overlay still held remembered input. Skipped animations usually mean the composable was removed from composition in the same frame as the dismiss event, before `ModalBottomSheet` or `AnimatedVisibility` could run the exit transition. Keep the overlay in composition until its hide animation completes, and hoist overlay visibility to a owner that outlives configuration changes when the input must survive.

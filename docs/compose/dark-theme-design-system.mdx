@@ -5,193 +5,43 @@ sidebar_label: "Dark Mode & Custom Design Systems"
 description: "Build a light/dark switchable custom design system with semantic tokens and CompositionLocalProvider, and clarify the trade-offs between the two CompositionLocal variants."
 ---
 
-# Dark Mode & Custom Design Systems
+A custom design system should expose semantic tokens, then inject the active light or dark set with `CompositionLocalProvider`. Screens read roles such as `surface` and `onSurface`. They do not branch on a global `isDark` flag at every call site. Material 3 already does this with `MaterialTheme`; a product system can sit beside it or wrap it.
 
-> Homepage entry: **Dark Mode & Custom Design Systems — Injecting Custom Tokens with CompositionLocalProvider**
+## Semantic tokens and light/dark sets
 
-## 1. Key Takeaways
-
-1. `MaterialTheme` only manages the three token sets that Material components need. A business-specific custom design system (brand color scale, spacing, corner radius, elevation semantics) should **define its own token types** and inject them with `CompositionLocalProvider`, instead of piecing values together by referencing `MaterialTheme.colorScheme` everywhere.
-2. Use `staticCompositionLocalOf` for theme-like tokens: their values almost never change, so it is acceptable to recompose the whole subtree when they do change, and in return reads have **no extra subscription overhead**. Values that change frequently (such as the current tab or scroll progress) must never use it.
-3. The right shape for light/dark switching is "**one set of semantic names, two sets of values**": `AppColors.surfaceRaised` is `#FFFFFF` in light mode and `#1C1B1F` in dark mode, and components only write `AppTheme.colors.surfaceRaised`, never an `if (isDark)`.
-
-## 2. How It Works
-
-### The difference between the two CompositionLocals
-
-| Dimension | `staticCompositionLocalOf` | `compositionLocalOf` |
-| --- | --- | --- |
-| Invalidation scope when the value changes | Every composition that reads this Local **recomposes entirely** | Only the positions that actually read it recompose |
-| Read overhead | No extra tracking, fastest | Must record readers, slightly slower |
-| Suitable values | Theme, Locale, font scaling, custom tokens | A small amount of dynamically changing state |
-| Typical misuse | Putting scroll progress or the current selection in it | Putting the theme in it, causing broad read-tracking overhead |
-
-The rule of thumb is simple: **for values that change a few times a year use static; for values that change several times a second use ordinary dynamic state, not CompositionLocal**.
-
-### The minimal makeup of a custom token set
-
-| Token category | Example fields | Light values | Dark values |
-| --- | --- | --- | --- |
-| Semantic backgrounds | `surface` / `surfaceRaised` / `surfaceSunken` | `#FFFFFF` / `#F7F5FA` / `#EFEDF3` | `#121016` / `#1C1A21` / `#0B0A0E` |
-| Semantic text | `textPrimary` / `textSecondary` / `textDisabled` | `#1B1B1F` / `#5A5A66` / `#9A9AA5` | `#E6E1E9` / `#B4B0BC` / `#6E6A76` |
-| Dividers and outlines | `divider` / `outline` | `#E3E1E9` / `#C8C5D0` | `#2C2A32` / `#48454F` |
-| Status colors | `success` / `warning` / `danger` | `#1F7A4D` / `#A66A00` / `#B3261E` | `#6FD39B` / `#F0B357` / `#F2B8B5` |
-| Brand color scale | `brand` / `brandContainer` / `onBrand` | Custom | Custom (usually needs lower saturation and higher lightness) |
-
-Note that dark mode is not "inverting the light colors": brand colors in dark mode should **increase in lightness and decrease in saturation**, otherwise they glare against a dark background; the same goes for status colors.
-
-### Injection structure
-
-`CompositionLocalProvider(LocalAppColors provides colors) { ... }` only provides the values; reading is exposed through an `object` accessor, so usage inside components looks exactly like `MaterialTheme`:
+Define a token holder whose properties name purpose: background, surface, onSurface, accent, danger. Provide one light instance and one dark instance. A theme composable chooses the instance from a `darkTheme` flag, often defaulting to `isSystemInDarkTheme()`, then publishes it.
 
 ```kotlin
-object AppTheme {
-    val colors: AppColors
-        @Composable @ReadOnlyComposable get() = LocalAppColors.current
-}
-```
-
-`@ReadOnlyComposable` keeps the accessor from creating an extra recomposition scope; it only performs a table lookup.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["AppTheme is called with a darkTheme boolean"] --> B{"darkTheme"}
-    B -- "true" --> C["Take the DarkAppColors instance"]
-    B -- "false" --> D["Take the LightAppColors instance"]
-    C --> E["Compute the Material ColorScheme and Typography"]
-    D --> E
-    E --> F["MaterialTheme wraps the subtree"]
-    F --> G["CompositionLocalProvider injects LocalAppColors and other tokens"]
-    G --> H["Feature components read through AppTheme.colors"]
-    H --> I{"Did the tokens change?"}
-    I -- "Changed" --> J["staticCompositionLocalOf recomposes the whole subtree"]
-    I -- "Unchanged" --> K["No extra invalidation is produced"]
-    J --> L["Components redraw with the new values"]
-    K --> L
-```
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-The counter-example scatters light/dark checks across every component and also uses `compositionLocalOf` to carry the theme, forcing read tracking on every configuration change.
-
-```kotlin
-// Counter-example: each component checks if (isDark) on its own; color values are scattered and it is very easy to miss one when switching themes
-@Composable
-fun BadHeader(title: String) {
-    val isDark = isSystemInDarkTheme()
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(if (isDark) Color(0xFF1C1A21) else Color(0xFFF7F5FA))
-            .padding(16.dp)
-    ) {
-        Text(
-            text = title,
-            color = if (isDark) Color(0xFFE6E1E9) else Color(0xFF1B1B1F)
-        )
-    }
-}
-```
-
-Correct example 1 defines the token type, the two instances, `staticCompositionLocalOf`, and the accessor.
-
-```kotlin
-// Correct example 1: semantic tokens, one set of names with two sets of values
-@Immutable
 data class AppColors(
     val surface: Color,
-    val surfaceRaised: Color,
-    val textPrimary: Color,
-    val textSecondary: Color,
-    val divider: Color,
-    val brand: Color,
-    val onBrand: Color,
-    val danger: Color
+    val onSurface: Color,
+    val accent: Color
 )
 
-val LightAppColors = AppColors(
-    surface = Color(0xFFFFFFFF),
-    surfaceRaised = Color(0xFFF7F5FA),
-    textPrimary = Color(0xFF1B1B1F),
-    textSecondary = Color(0xFF5A5A66),
-    divider = Color(0xFFE3E1E9),
-    brand = Color(0xFF6750A4),
-    onBrand = Color(0xFFFFFFFF),
-    danger = Color(0xFFB3261E)
-)
-
-val DarkAppColors = AppColors(
-    surface = Color(0xFF121016),
-    surfaceRaised = Color(0xFF1C1A21),
-    textPrimary = Color(0xFFE6E1E9),
-    textSecondary = Color(0xFFB4B0BC),
-    divider = Color(0xFF2C2A32),
-    brand = Color(0xFFD0BCFF),      // brightened in dark mode to avoid looking dull on a dark background
-    onBrand = Color(0xFF381E72),
-    danger = Color(0xFFF2B8B5)
-)
-
-// Theme tokens almost never change, so the static variant buys zero read overhead
 val LocalAppColors = staticCompositionLocalOf { LightAppColors }
 
-object AppTheme {
-    val colors: AppColors
-        @Composable @ReadOnlyComposable get() = LocalAppColors.current
-}
-```
-
-Correct example 2 injects the tokens alongside `MaterialTheme`, and feature components only read semantic names.
-
-```kotlin
-// Correct example 2: injection + usage; no raw color values or light/dark checks remain in components
 @Composable
 fun AppTheme(darkTheme: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {
-    val appColors = if (darkTheme) DarkAppColors else LightAppColors
-
-    CompositionLocalProvider(LocalAppColors provides appColors) {
+    val colors = if (darkTheme) DarkAppColors else LightAppColors
+    CompositionLocalProvider(LocalAppColors provides colors) {
         MaterialTheme(
             colorScheme = if (darkTheme) darkColorScheme() else lightColorScheme(),
             content = content
         )
     }
 }
-
-@Composable
-fun Header(title: String) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(AppTheme.colors.surfaceRaised)
-            .padding(16.dp)
-    ) {
-        Text(text = title, color = AppTheme.colors.textPrimary)
-        HorizontalDivider(color = AppTheme.colors.divider)
-    }
-}
 ```
 
-If you really need to change the theme at runtime (for example from a settings page toggle), just lift `darkTheme` into a `State<Boolean>` and pass it to `AppTheme` — `staticCompositionLocalOf` recomposes the whole subtree when the value changes, which is exactly the behavior expected from theme switching.
+Read tokens through a convenience property, for example `val appColors: AppColors @Composable get() = LocalAppColors.current`. Keep Material roles in `MaterialTheme` and product-only roles in the custom local.
 
-## 5. Common Pitfalls
+## CompositionLocalProvider as the injection point
 
-| Misconception | Reality |
-| --- | --- |
-| Dark mode is just inverting the light colors | Brand and status colors need higher lightness and lower saturation, otherwise contrast against a dark background is too strong and glaring |
-| Theme tokens should use `compositionLocalOf` | The theme rarely changes; only `staticCompositionLocalOf` gives zero read overhead, and the regular version suits high-frequency small state |
-| `CompositionLocalProvider` can carry business data and callbacks | It is for an "implicit environment"; business data should be passed explicitly, otherwise component dependencies are invisible and hard to test |
-| Writing `if (isSystemInDarkTheme())` in components is more flexible | Scattered checks lead to missed updates and cannot cover the case where the user manually selected light mode |
-| It does not matter if the accessor lacks `@ReadOnlyComposable` | Adding it avoids an extra recomposition scope; reading the theme is the most typical read-only case |
-| Tokens can simply reuse `MaterialTheme.colorScheme` fields | Brand and business semantics need their own names so they can be extended without changing Material |
+`CompositionLocalProvider` binds a `CompositionLocal` to a value for its content subtree. Nested providers override the same local for a smaller region, which is how a branded header or an inverse surface can swap tokens without a second theme API. Provide complete token objects. Partial mutation of a shared object will not notify readers unless that object is itself snapshot state.
 
-## 6. Self-Check Checklist
+## compositionLocalOf and staticCompositionLocalOf
 
-- [ ] You can write an `AppColors` data class with light and dark instances and list at least 6 semantic fields.
-- [ ] You can explain how `staticCompositionLocalOf` and `compositionLocalOf` differ in invalidation scope and read overhead.
-- [ ] You can write an `AppTheme.colors` accessor with `@Composable @ReadOnlyComposable` and inject it correctly.
-- [ ] You know `CompositionLocal` is not suitable for business data and callbacks, and can explain why.
+`compositionLocalOf { default }` tracks reads. When the provided value changes, only composables that read `.current` recompose. Use it for values that change during a session, such as a user-selected theme or a content-driven accent.
 
-## Further Reading
+`staticCompositionLocalOf { default }` does not track individual reads. A change to the provided value invalidates the whole content subtree of that provider. Use it for values that rarely change after first composition, such as a fixed token table chosen once at the theme root. The default lambda runs when no provider is present; keep that default a valid light or debug palette so previews still render.
 
-- Back to [Knowledge Base overview](/docs/)
+Choose `compositionLocalOf` when theme switches should recompose only token readers. Choose `staticCompositionLocalOf` when the token table is stable and you want cheaper reads. In both cases, switch light and dark by providing a new token instance at the theme root.

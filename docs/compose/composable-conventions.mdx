@@ -5,168 +5,48 @@ sidebar_label: "@Composable Conventions"
 description: "Explains what @Composable actually changes, why it cannot appear in ordinary functions, and how the two hard constraints of idempotence and no side effects apply to everyday code."
 ---
 
-# @Composable Function Conventions
+`@Composable` marks a function as part of Compose’s UI description language. The annotation is not a runtime wrapper around an ordinary function. It changes how the compiler treats the function, where the function may be called, and which kinds of work the function body is allowed to perform. Two hard constraints follow from that model: the function must be idempotent, and it must not perform side effects.
 
-> Home entry: **@Composable Conventions — idempotent, side-effect-free, nestable; cannot be called from ordinary functions**
+## What `@Composable` actually changes
 
-## 1. Core Conclusions
+The Compose compiler plugin transforms every `@Composable` function. It threads a `Composer` through the call, inserts group bookkeeping, and records reads of snapshot state. The function may call other composable functions and may use composition APIs such as `remember`.
 
-1. `@Composable` is a **calling convention**, not an ordinary marker annotation. The compiler rewrites the function signature, appends a `Composer` parameter and an `Int` `$changed` bitmask parameter, and inserts `startRestartGroup` / `endRestartGroup` at the beginning and end of the function body, thereby splitting the body into independently invalidatable "recomposition scopes".
-2. Precisely because it depends on `Composer`, a composable **can only be called within a composition context**: either from another composable, or as a lambda of type `@Composable () -> Unit` passed to an entry point such as `setContent` or `CompositionLocalProvider`. An ordinary function body has no `Composer` available, so compilation fails immediately.
-3. The correct semantics of a composable is "**given the same inputs, produce the same description**". It may execute 0, 1, or multiple times, so the function body must not contain logic that "must happen exactly once" — such logic must be expressed explicitly through effect APIs such as `LaunchedEffect` and `DisposableEffect`.
-
-## 2. How It Works
-
-### 2.1 What the compiler actually rewrites
-
-The source declares `fun Greeting(name: String)`, which after compilation is roughly equivalent to:
-
-```text
-fun Greeting(name: String, composer: Composer, changed: Int)
-```
-
-`changed` is a bitmask where each bit records "whether a parameter has changed relative to the previous composition"; the runtime uses it to decide whether the function can be skipped. The function body is wrapped in a group, and the group's key together with the call site determines where state lives in the slot table — this is the physical basis for `remember` preserving values across recompositions.
-
-| Dimension | Ordinary function | `@Composable` function |
-| --- | --- | --- |
-| Compiled signature | Parameter list unchanged | Appends `Composer` and a `$changed` bitmask |
-| Callable from | Anywhere | Composition context only |
-| Return value semantics | Returns a computed result | Writes a UI description to `Composer`; usually returns `Unit` |
-| Execution count | Runs once per call | May be skipped or executed repeatedly |
-| Side effects allowed | Yes | No, unless wrapped in an effect |
-| Can be "wrapped" by ordinary functions | Yes | No, unless the call site is lifted into a lambda parameter |
-
-### 2.2 Three typical parameter shapes
-
-When writing composables, the easiest pitfall is choosing parameter types. There are only three idiomatic shapes in Compose:
-
-| Parameter shape | Declaration | Purpose | Common mistake |
-| --- | --- | --- | --- |
-| Plain value | `title: String` | Pure data input, participates in `$changed` comparison | Passing unstable types (`List`, `Lambda`) prevents skipping |
-| Content slot | `content: @Composable () -> Unit` | Hands control of child UI to the caller | Declaring a plain function type, forcing children to execute immediately inside the parent |
-| Modifier | `modifier: Modifier = Modifier` | Lets the outside control size, spacing, and click behavior | Forgetting the default value `Modifier`, breaking composability |
-
-The content slot (slot API) is the direct embodiment of "nestable calls": the parent only handles placement and does not care what the child is, while the call site stays inside the composition.
-
-### 2.3 The real meaning of idempotence
-
-Idempotence does not mean "the result is always the same", but "**given unchanged inputs, repeated execution produces no additional observable effect**". To decide whether a piece of code can live in a composable body, ask a simple question:
-
-- If this code runs twice (because the parent recomposed), would it fire two requests, write two logs, or register two listeners?
-- Yes → it does not belong in the function body; it needs an effect.
-- No → it is only computation or description and can stay in the function body.
-
-### 2.4 Boundaries you cannot cross
-
-There are only two legal call paths; everything else is rejected by the compiler:
-
-```text
-Path A: @Composable fun Screen  ->  calls another composable        (legal; Composer propagates down the call chain)
-Path B: @Composable fun Screen  ->  calls an ordinary function       (legal; ordinary functions do not touch Composer)
-Crossing: ordinary fun loadData ->  calls a composable               (illegal; compilation fails)
-```
-
-If you really need "an ordinary function to decide what to render", the right approach is not to let an ordinary function call a composable, but to split the decision into two parts: the ordinary function computes the data, and the composable describes the UI from that data; or pass the rendering fragment in as a `@Composable () -> Unit` parameter.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    S["Source: @Composable fun Greeting"] --> P["Compose compiler plugin rewrites the signature"]
-    P --> Q["Appends Composer and changed bitmask"]
-    Q --> R["Function body wrapped in RestartGroup"]
-    R --> T["First composition: execute body and write to slot table"]
-    T --> U{"A read State changes"}
-    U -- "Yes" --> V["Recomposer marks the group invalid"]
-    V --> W["Re-execute only this group's function body"]
-    W --> X["Compare with previous description and update the node tree"]
-    U -- "No" --> Y["Skip the group; function body does not execute"]
-```
-
-Key point: **the group is the smallest unit of invalidation and skipping**, so "who reads the state" determines "who gets executed", which is also why state reads should be pushed down as far as possible.
-
-## 4. Code: From Problematic to Correct
-
-The following snippet demonstrates the most common mistake — treating `@Composable` like an ordinary function and assembling UI inside an ordinary function.
+The transformed function describes UI for the current inputs. It does not return a widget object that the caller then mutates. Re-running the function is a normal part of the model, so the body must remain valid when it executes many times.
 
 ```kotlin
-// Counterexample: calling composables from an ordinary function fails to compile
-// Error message: @Composable invocations can only happen from the context of a @Composable function
-fun buildHeader(title: String): Unit {
-    Text(text = title)          // Compilation fails
-    Divider()                   // Compilation fails
-}
-
-// Counterexample: passing a composable as an element to map like an ordinary function
 @Composable
-fun BadList(names: List<String>) {
-    // names.map { Text(it) } cannot be written this way either; Text is not an ordinary function
-    Column { /* Cannot collect Text as values */ }
+fun Greeting(name: String) {
+    Text(text = "Hello, $name")
 }
 ```
 
-Correct approach 1 is to lift the call site: let the caller decide "who calls", and have the parent accept a `@Composable` lambda.
+## Why `@Composable` cannot appear in ordinary functions
+
+A composable call needs an active `Composer` from a composition. Ordinary functions do not receive that composer, so the compiler rejects a composable call from a non-composable function. The restriction is a compile-time rule, not a runtime check.
+
+Click handlers, `ViewModel` methods, and mapping helpers therefore stay non-composable. They update state. Composable functions read that state and describe the UI again. Calling a composable from a coroutine or from `onClick` is not a supported way to “show” UI.
+
+## Idempotence in everyday code
+
+Idempotence means that running the composable again with the same inputs produces the same UI description. The body may run on the first frame, after a state write, or after a parent recomposes. The result must not depend on how many times the function has already run.
+
+Do not increment a counter, append to a list, or assign a field as a consequence of composition. Those writes make the next run observe a different world from the previous run. Derive display values from parameters and from snapshot state, and keep local calculations free of hidden mutation.
+
+## No side effects in everyday code
+
+A side effect is work that affects the world outside the composition: starting a network request, writing a file, registering a listener, or showing a one-shot message. Because composition can run, skip, or restart, a side effect in the composable body can run too often, too rarely, or in the wrong order.
+
+Put one-shot and paired work in effect APIs such as `LaunchedEffect` and `DisposableEffect`. Put user-driven work in callbacks. The composable body should read state, compute what to show, and emit UI.
 
 ```kotlin
-// Correct example 1: use a @Composable lambda as a content slot, leaving the call inside composition
 @Composable
-fun SectionHeader(
-    title: String,
-    modifier: Modifier = Modifier,
-    action: @Composable () -> Unit = {},
-) {
-    Row(
-        modifier = modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(text = title, style = MaterialTheme.typography.titleMedium)
-        Spacer(modifier = Modifier.weight(1f))
-        action()   // Called inside composition; Composer propagates normally
+fun UserRoute(userId: String, viewModel: UserViewModel) {
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    LaunchedEffect(userId) {
+        viewModel.load(userId)
     }
-}
-
-// Usage: the Text inside the lambda still executes in a composition context
-@Composable
-fun HeaderPreview() {
-    SectionHeader(title = "Recent notes") {
-        TextButton(onClick = { /* Propagate event upward */ }) { Text("All") }
-    }
+    UserScreen(state = uiState, onRetry = viewModel::load)
 }
 ```
 
-Correct approach 2 is to extract "non-UI logic" into ordinary functions, leaving composables with only the description responsibility. This makes the logic unit-testable and prevents side effects from repeated execution during recomposition.
-
-```kotlin
-// Correct example 2: keep pure computation in ordinary functions; composables only describe
-// Pure function: same input always yields the same output; safe under repeated recomposition
-fun formatNoteCount(total: Int, unread: Int): String =
-    if (unread > 0) "$total notes, $unread unread" else "$total notes"
-
-@Composable
-fun NoteSummary(total: Int, unread: Int, modifier: Modifier = Modifier) {
-    // Executes on every recomposition, but it is idempotent with no observable side effects
-    Text(text = formatNoteCount(total, unread), modifier = modifier)
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| "Adding `@Composable` to a function turns it into a component" | It changes the calling convention and compiler-generated code; whether it is a "component" depends on whether it writes UI descriptions to `Composer` |
-| "Composables can fire network requests freely because they are remembered" | The function body re-runs on every recomposition; requests must go inside `LaunchedEffect` with the correct key |
-| "Composables can return a value to return UI nodes" | The return value is usually `Unit`; to "return" UI use lambda parameters, or cache data with `remember`, rather than returning nodes |
-| "Any ordinary function can call `Text` once `@Composable` is added" | Adding the annotation does allow the call, but the function can then only be used in a composition context; it cannot be called directly from callbacks, coroutines, or `map` |
-| "It does not matter if the `Modifier` parameter is last" | The official convention is that `modifier` immediately follows required parameters and defaults to `Modifier`; otherwise callers cannot append styling |
-| "Composable parameter order is arbitrary" | The convention is: required data → `modifier` → optional parameters → trailing `content` lambda, so trailing lambda syntax feels natural |
-
-## 6. Self-Check List
-
-- [ ] You can name the two parameters the compiler appends to a composable and explain the role of the `$changed` bitmask.
-- [ ] You can explain why "calling `Text` from an ordinary function" fails to compile, while "putting `Text` in a `@Composable` lambda parameter" works.
-- [ ] Given a composable body, you can identify which statements violate idempotence and rewrite them using the appropriate effect.
-- [ ] You know content slot parameters should be declared as `@Composable () -> Unit`, and can write a parameter order with a default `modifier` value.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+`LaunchedEffect` ties the load to entering composition and to `userId` changing. The composable body itself only reads state and describes the screen.

@@ -5,186 +5,44 @@ sidebar_label: "SSE Streaming"
 description: "Receive server pushes with okhttp-sse's EventSources and EventSourceListener, and handle read timeouts, Last-Event-ID, and manual reconnection."
 ---
 
-# SSE Streaming
+Server-Sent Events are a long-lived HTTP response with `Content-Type: text/event-stream`. The `okhttp-sse` artifact parses that stream. `EventSources.createFactory` opens an `EventSource`, and `EventSourceListener` receives each event. Timeouts, `Last-Event-ID`, and reconnection stay under application control.
 
-> Home entry: **SSE Streaming — okhttp-sse EventSource, server push, and recovery after disconnects**
+## EventSources and EventSourceListener
 
-## 1. Key Takeaways
+Add `com.squareup.okhttp3:okhttp-sse` at the same version as OkHttp. `EventSources.createFactory(client)` returns an `EventSource.Factory`. `newEventSource(request, listener)` starts the call. If the request has no `Accept` header, the factory adds `Accept: text/event-stream`.
 
-1. SSE is "an HTTP response that never ends". OkHttp implements it in a separate module `com.squareup.okhttp3:okhttp-sse`: `EventSources.createFactory(client).newEventSource(request, listener)` parses a `Content-Type: text/event-stream` response body by `data:` / `id:` / `event:` / `retry:` fields and delivers callbacks.
-2. `EventSourceListener` has only four callbacks: `onOpen`, `onEvent`, `onClosed`, `onFailure`. After `onFailure` fires, that `EventSource` is unusable; **OkHttp does not reconnect automatically**, so reconnection logic (including `Last-Event-ID`) must be written by you.
-3. Long-lived connections must relax `readTimeout` (set to `0` for unlimited, or 2-3 times the heartbeat interval); otherwise, if the server stays silent longer than the default `10s`, OkHttp throws `SocketTimeoutException`, which looks like "disconnecting every dozen seconds or so".
-
-## 2. How It Works
-
-### 2.1 EventSource is just a line-by-line state machine over the Response body
-
-After receiving a successful `Response`, `RealEventSource.onResponse` does not read the full body; instead it hands `response.body.source()` to `ServerSentEventReader`, which loops on `BufferedSource.readUtf8LineStrict()`:
-
-- Normal lines are split as `field name: value` and accumulated into the current `data` / `type` / `id` buffers;
-- An empty line means "one event has ended", and only then is `onEvent(eventSource, id, type, data)` called back;
-- Lines starting with `:` are comments (usually the heartbeat `: keep-alive`); they only refresh the read timeout and produce no event.
-
-So the "real-time" nature of SSE is: call back once whenever data arrives, instead of waiting for the connection to end.
-
-### 2.2 Protocol Fields and Callback Parameters
-
-| Protocol line | Meaning | Where it lands in OkHttp |
-| --- | --- | --- |
-| `data: content` | Event payload; multiple lines are joined with `\n` | The `data: String` parameter of `onEvent` |
-| `id: 42` | Event sequence number, sent back by the client on reconnect | The `id: String?` parameter of `onEvent` |
-| `event: update` | Event type; defaults to `message` | The `type: String?` parameter of `onEvent` |
-| `retry: 3000` | Suggested reconnect interval in milliseconds | **OkHttp neither parses it nor reconnects automatically**; read it yourself |
-| Empty line | Separates one event | Triggers one `onEvent` |
-| `: keep-alive` | Comment line, heartbeat | Ignored, but refreshes `readTimeout` |
-
-### 2.3 Why It Must Use Long-Connection Timeout Settings
-
-The semantics of `readTimeout(10, TimeUnit.SECONDS)` are "wait at most 10 seconds between two reads". SSE may stay silent for dozens of seconds between events, so OkHttp treats it as a read timeout, throws `SocketTimeoutException`, and then invokes `onFailure`. Similarly, `callTimeout` must stay at the default `0` (no total duration limit), otherwise the whole stream is killed once the total duration is reached.
-
-### 2.4 Disconnect Recovery Relies on Application-Layer Semantics, Not the Library
-
-The server attaches an incrementing `id` to every pushed event. On reconnect, the client should send the last received `id` in the `Last-Event-ID` request header, and the server replays missed events accordingly. The library does not provide this wiring; you need to record `lastEventId` in `onEvent` and rebuild the `EventSource` with a backoff strategy in `onFailure` / `onClosed`. The package structure of `okhttp-sse` in OkHttp 5 is unchanged and is still `okhttp3.sse.*`, so the code above can be used as-is.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Build GET Request with Accept text/event-stream"] --> B["EventSources.createFactory creates Factory"]
-    B --> C["newEventSource opens long-lived connection"]
-    C --> D{"Response code 200 and Content-Type correct"}
-    D -- "No" --> E["onFailure callback with response"]
-    D -- "Yes" --> F["onOpen callback receives response"]
-    F --> G["ServerSentEventReader reads body line by line"]
-    G --> H{"Empty line read"}
-    H -- "No" --> I["Accumulate data id event fields"]
-    I --> G
-    H -- "Yes" --> J["onEvent callback with id type data"]
-    J --> K["Record lastEventId"]
-    K --> G
-    G -- "Stream ended" --> L["onClosed callback"]
-    G -- "IOException or timeout" --> M["onFailure callback"]
-    M --> N{"Still within page lifetime"}
-    N -- "Yes" --> O["Reconnect with Last-Event-ID and backoff"]
-    O --> B
-    N -- "No" --> P["Stop, no more reconnects"]
-```
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-The code below is a common mistake: reading the stream to completion with a regular `Call`, so the first packet isn't processed until the connection ends, real-time behavior is completely lost, and `readTimeout` cuts the long connection off.
+`onOpen` runs when the response is accepted. `onEvent(eventSource, id, type, data)` delivers one parsed event: `id` and `type` may be null, and `data` is the joined `data:` payload. `onClosed` means the stream ended cleanly. `onFailure` means a read or write error; events may have been lost. After `onClosed` or `onFailure`, that listener receives nothing further. `EventSource.cancel()` stops the stream.
 
 ```kotlin
-// Counter-example: treating the event stream as a normal JSON response
-fun listenWrong(url: String) {
-    val request = Request.Builder().url(url).build()
-    val response = client.newCall(request).execute()
-    // Blocks until the server closes the connection; not a single event is processed in the meantime
-    val all = response.body.string()
-    all.split("\n\n").forEach { println(it) }
+val factory = EventSources.createFactory(client)
+val source = factory.newEventSource(request, object : EventSourceListener() {
+    override fun onEvent(
+        eventSource: EventSource,
+        id: String?,
+        type: String?,
+        data: String
+    ) {
+        handle(type, data)
+    }
+})
+```
+
+## Read timeouts
+
+OkHttp's default `readTimeout` is 10 seconds. An SSE stream that stays idle longer than that fails with `SocketTimeoutException`. Raise `readTimeout` on the client used for SSE, or set it to `0` to disable the read timeout, and rely on application heartbeats or server comments to detect a dead peer. Keep a finite `connectTimeout` and `callTimeout` policy that matches the product: a disabled call timeout lets the stream live until cancel or failure.
+
+Use a dedicated client derived with `newBuilder()` so ordinary API calls keep shorter timeouts while sharing the pool.
+
+## Last-Event-ID and manual reconnection
+
+The SSE specification lets a client resume by sending `Last-Event-ID` with the last received event id. OkHttp's `EventSource` does not reconnect by itself. Store the latest non-null `id` from `onEvent`. On `onFailure` or an unexpected `onClosed`, wait with backoff, build a new request that includes `Last-Event-ID`, and call `newEventSource` again.
+
+```kotlin
+fun reopen(lastId: String?) {
+    val builder = Request.Builder().url(streamUrl)
+    if (lastId != null) builder.header("Last-Event-ID", lastId)
+    factory.newEventSource(builder.build(), listener)
 }
 ```
 
-Correct approach 1: hand it to `EventSource` and only care about callbacks.
-
-```kotlin
-// Good example: receive pushes with EventSource
-private val sseClient = OkHttpClient.Builder()
-    .readTimeout(0, TimeUnit.MILLISECONDS)   // No read timeout for the long-lived connection
-    .retryOnConnectionFailure(true)
-    .build()
-
-fun startSse(url: String, onMessage: (String) -> Unit): EventSource {
-    val request = Request.Builder()
-        .url(url)
-        .header("Accept", "text/event-stream")
-        .header("Cache-Control", "no-cache")
-        .build()
-
-    val listener = object : EventSourceListener() {
-        override fun onOpen(eventSource: EventSource, response: Response) {
-            // Handshake succeeded; reset the reconnect backoff counter here
-            Log.d("SSE", "open, protocol=${response.protocol}")
-        }
-
-        override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
-            lastEventId = id          // Remember the sequence number to send back on reconnect
-            onMessage(data)
-        }
-
-        override fun onClosed(eventSource: EventSource) {
-            Log.d("SSE", "server closed")
-        }
-
-        override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-            // Note: after this callback the EventSource is closed and must be rebuilt
-            Log.w("SSE", "failed code=${response?.code}", t)
-        }
-    }
-
-    return EventSources.createFactory(sseClient).newEventSource(request, listener)
-}
-```
-
-Correct approach 2: reconnection management with `Last-Event-ID` and exponential backoff.
-
-```kotlin
-// Good example: rebuild EventSource with backoff after failure and resend Last-Event-ID
-class SseSession(private val url: String) {
-    private var eventSource: EventSource? = null
-    private var lastEventId: String? = null
-    private var attempt = 0
-
-    fun connect() {
-        val request = Request.Builder()
-            .url(url)
-            .header("Accept", "text/event-stream")
-            .apply { lastEventId?.let { header("Last-Event-ID", it) } }
-            .build()
-
-        eventSource = EventSources.createFactory(sseClient).newEventSource(request, object : EventSourceListener() {
-            override fun onOpen(eventSource: EventSource, response: Response) {
-                attempt = 0                       // Reset backoff on success
-            }
-
-            override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
-                id?.let { lastEventId = it }
-            }
-
-            override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                val delayMs = minOf(30_000L, 500L shl attempt)   // Starts at 500ms and doubles, capped at 30s
-                attempt++
-                handler.postDelayed({ if (!destroyed) connect() }, delayMs)
-            }
-        })
-    }
-
-    fun close() {
-        destroyed = true
-        eventSource?.cancel()   // cancel closes the underlying connection and stops further callbacks
-        handler.removeCallbacksAndMessages(null)
-    }
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Thinking `EventSource` reconnects by itself when disconnected | The library only notifies you via `onFailure`; reconnection, `Last-Event-ID`, and backoff all have to be implemented by you |
-| Keeping the default `readTimeout(10s)` | As soon as the gap between events exceeds 10 seconds, `SocketTimeoutException` is thrown; long-lived connections must explicitly set it to 0 |
-| Doing long-running work in `onEvent` | The callback runs on OkHttp's reader thread; blocking slows parsing and piles up memory, so hand off to your own consumer queue |
-| Stopping listeners when `onClosed` indicates a normal server-side end | A brief network drop often shows up as stream end too, so in practice you usually still need to reconnect with backoff |
-| Assuming the client automatically uses a `retry:` field | OkHttp does not implement that field's semantics; you need to parse the reconnect interval yourself or hard-code a strategy |
-| Forgetting `eventSource.cancel()` | After the page exits, the connection stays alive, keeps consuming threads and battery, and may still update a destroyed UI |
-
-## 6. Self-Check List
-
-- [ ] Be able to write the full `EventSources.createFactory(client).newEventSource(request, listener)` call and explain its three parameters.
-- [ ] Be able to explain how OkHttp handles the `data` / `id` / `event` / `retry` fields differently.
-- [ ] Know why long-lived connections need `readTimeout` set to 0, and why `callTimeout` can't be used.
-- [ ] Be able to rebuild the `EventSource` after `onFailure` and carry `Last-Event-ID`.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Cancel the previous `EventSource` before opening the next one. Ignore duplicate events if the server may replay from the stored id.

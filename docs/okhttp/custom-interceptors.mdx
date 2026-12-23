@@ -5,161 +5,76 @@ sidebar_label: "Custom Interceptors"
 description: "Provides practical implementations for four kinds of interceptors: unified headers, token refresh, idempotent retry, and local mocking, and points out the boundaries and risks of each."
 ---
 
-# Custom Interceptors
+A custom `Interceptor` is the supported place to apply cross-cutting HTTP policy. Four common kinds are unified headers, token refresh, idempotent retry, and local mocking. Each one must call `chain.proceed()` at most as intended, close unused bodies, and stay within a clear safety boundary.
 
-> Home entry: **Custom Interceptors — unified headers, auth, logging, retry, and mock scenarios**
+## Unified headers
 
-## 1. Core Takeaways
-
-1. A custom interceptor is simply an implementation of `intercept(chain: Interceptor.Chain): Response` from the `Interceptor` interface: process the request before `chain.proceed()` and the response after it.
-2. Auth and unified headers must go in an **application interceptor**, and token refresh must be serialized with a mutex; otherwise concurrent requests that all receive `401` trigger multiple refreshes that overwrite each other's new token.
-3. Retry and mocking must respect two hard rules: retry only idempotent methods, with an upper bound on attempts, and close the old response before retrying; a mocked `Response` must be completed via `Response.Builder` with `request`, `protocol`, `code`, `message`, and `body`, or the caller will hit an NPE.
-
-## 2. How It Works
-
-Different concerns belong in different places; choosing the wrong place leads to duplicate execution or missing observability:
-
-| Scenario | Which interceptor type | Key considerations |
-| --- | --- | --- |
-| Unified headers, UA, device info | Application interceptor | Use `header()` to overwrite rather than append a single-value header |
-| Token injection and `401` refresh | Application interceptor | Refresh must be serialized, and close the old response first |
-| Logging (`HttpLoggingInterceptor`) | Application or network interceptor | Placed on the network side it can see redirects and the real wire payload |
-| Idempotent retry (GET) | Application interceptor | Restrict methods, cap attempts, back off, close the old response first |
-| Local mock / feature flag | Application interceptor, as the outermost layer | Return a Response directly without calling `proceed` |
-| Traffic and protocol statistics | Network interceptor | Read-only observation; do not modify the request body |
-
-A few implementation-level constraints:
-
-- `chain.proceed(request)` can be called **only once** per Chain instance. To retry you must restructure the loop, and calling `proceed` again on the same `chain` throws `IllegalStateException`; you need to wrap another chain layer outside or use an independent chain after `newBuilder`.
-- Interceptors run on the calling thread (or the `Dispatcher` thread pool for async requests), so long blocking operations inside them hold a thread; synchronous waits such as token refresh need a timeout.
-- When modifying a response, use `response.newBuilder()`, and make sure the response body is still readable afterward; to read the original body before replacing it, use `response.peekBody(n)` rather than `body.string()`.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Request enters the outermost interceptor"] --> B{"Does a mock rule match"}
-    B -->|Match| C["Build a Response directly and return without network"]
-    B -->|No match| D["Unified header interceptor injects UA and device id"]
-    D --> E["Auth interceptor injects Token"]
-    E --> F["Retry interceptor applies to GET only"]
-    F --> G["chain proceed enters the built-in interceptor chain"]
-    G --> H["Response received"]
-    H --> I{"Is the status code 401"}
-    I -->|Yes| J["Lock, refresh token, then resend once"]
-    I -->|No| K["Return response to the caller"]
-    J --> K
-```
-
-## 4. Code: From the Problematic Approach to the Correct Approach
-
-Counter-example: every request refreshes the token on its own, and a failed refresh never closes the old response.
+An application interceptor can stamp every request with headers the API requires, such as `Accept`, `User-Agent`, or an app version. Use `header()` to replace a value and `addHeader()` only when repeats are valid.
 
 ```kotlin
-// Counter-example: 10 concurrent requests hitting 401 at once will trigger 10 refreshes
-class BadAuthInterceptor(private val api: TokenApi) : Interceptor {
+class DefaultHeadersInterceptor(
+    private val userAgent: String,
+) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request().newBuilder()
-            .header("Authorization", "Bearer ${TokenCache.token}")
+            .header("Accept", "application/json")
+            .header("User-Agent", userAgent)
             .build()
-
-        val response = chain.proceed(request)
-        if (response.code == 401) {
-            // Refreshing synchronously right inside the interceptor: no mutex, and no check whether a refresh already happened
-            TokenCache.token = api.refreshBlocking()
-            // The old response is not closed, leaking the connection, and refresh may recurse forever
-            return chain.proceed(request)
-        }
-        return response
+        return chain.proceed(request)
     }
 }
 ```
 
-Correct example 1: an auth interceptor with unified headers and serialized refresh.
+**Boundary:** do not overwrite a header the call site set on purpose unless that is the policy. Do not put secrets in logs from this interceptor. `Content-Type` still belongs on the `RequestBody`.
+
+## Token refresh
+
+Attach the current access token in an application interceptor. On HTTP 401, refresh once and retry with the new token. Prefer OkHttp's `Authenticator` for 401 replay; if you refresh inside an interceptor, guard concurrency so parallel 401s do not start many refresh calls.
 
 ```kotlin
-// Correct example 1: refresh is serialized with a Mutex, and each request is retried at most once
-class AuthInterceptor(
-    private val tokenStore: TokenStore,
-) : Interceptor {
-    private val refreshMutex = Mutex()
-
+class AuthInterceptor(private val tokens: TokenStore) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
-        val original = chain.request()
-        // Record the token used by this request to detect whether another request already refreshed it
-        val usedToken = tokenStore.current()
-        val authed = original.newBuilder()
-            .header("Authorization", "Bearer $usedToken")
+        val token = tokens.accessToken()
+        val authed = chain.request().newBuilder()
+            .header("Authorization", "Bearer $token")
             .build()
-
-        val response = chain.proceed(authed)
-        if (response.code != 401) return response
-
-        // 401: close the old response first to avoid leaking the connection and stream
-        response.close()
-
-        val newToken = runBlocking {
-            refreshMutex.withLock {
-                // Double-check: a concurrent request may have refreshed it already, so don't refresh again
-                val latest = tokenStore.current()
-                if (latest != usedToken) latest else tokenStore.refresh()
-            }
-        }
-
-        val retried = original.newBuilder()
-            .header("Authorization", "Bearer $newToken")
-            .build()
-        return chain.proceed(retried)     // Retry only once, no recursion
+        return chain.proceed(authed)
     }
 }
 ```
 
-Correct example 2: a mock interceptor that returns a fully built response, useful for integration debugging and failure drills.
+**Risk:** retrying a 401 without a limit loops forever if refresh fails. Never retry a request that already used the newest token. Refresh itself should use a client that does not run the same interceptor, or the refresh call will recurse.
+
+## Idempotent retry
+
+Retry only methods that are safe to repeat, typically `GET` and `HEAD`, and only for transport failures or selected 5xx statuses. Close the previous response before calling `proceed()` again. Cap the attempt count.
 
 ```kotlin
-// Correct example 2: if a mock rule matches, skip the network; all fields must be filled in
-class MockInterceptor(
-    private val rules: Map<String, String>,   // Mapping from path to JSON
-) : Interceptor {
+class IdempotentRetryInterceptor(private val maxAttempts: Int = 3) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
-        val json = rules[request.url.encodedPath] ?: return chain.proceed(request)
-
-        return Response.Builder()
-            .request(request)                                     // The original request must be set back
-            .protocol(Protocol.HTTP_1_1)
-            .code(200)
-            .message("OK")
-            .body(json.toResponseBody("application/json".toMediaType()))
-            .build()
+        var lastException: IOException? = null
+        repeat(maxAttempts) { attempt ->
+            try {
+                val response = chain.proceed(request)
+                if (response.isSuccessful || request.method != "GET" || attempt == maxAttempts - 1) {
+                    return response
+                }
+                response.close()
+            } catch (e: IOException) {
+                lastException = e
+                if (request.method != "GET" || attempt == maxAttempts - 1) throw e
+            }
+        }
+        throw lastException ?: IOException("retry exhausted")
     }
 }
-
-// Registered outermost, so once a mock matches neither the remaining interceptors nor the network run
-val client = OkHttpClient.Builder()
-    .addInterceptor(MockInterceptor(mockRules))
-    .addInterceptor(AuthInterceptor(tokenStore))
-    .build()
 ```
 
-## 5. Common Pitfalls
+**Risk:** retrying `POST` can duplicate payments or writes. One-shot bodies cannot be resent. Application retry plus `retryOnConnectionFailure` can multiply attempts; keep one layer in charge.
 
-| Misconception | Reality |
-| --- | --- |
-| Concurrent `401`s each refreshing the token is fine | This triggers multiple concurrent refreshes that overwrite each other; you must serialize with a lock and double-check |
-| Simply calling `chain.proceed` again to retry | The same Chain can only `proceed` once; you must first `close()` the old response and cap the attempt count |
-| A mock response only needs `code` and `body` | It also requires `request`, `protocol`, and `message`, or the caller gets an NPE when reading fields |
-| Interceptors can do arbitrary blocking work | They run on Dispatcher threads, so long-running work holds a thread; synchronous waits need a timeout |
-| Using `body.string()` to read the original response before replacing it | Reading it once consumes and closes it; use `peekBody(n)` to get a copy |
-| A retry interceptor can handle all requests | Retrying non-idempotent POST carries the risk of duplicate submission; restrict by an allow-list of methods |
+## Local mocking
 
-## 6. Self-Check List
+In debug builds, an application interceptor can return a synthetic `Response` and skip the network. Build a `ResponseBody` with `toResponseBody()` and set `protocol`, `code`, and `request`.
 
-- [ ] Can write an auth interceptor that serializes token refresh and retries only once.
-- [ ] Know why the same `Interceptor.Chain` can only `proceed` once.
-- [ ] Can build a mock `Response` with all fields populated.
-- [ ] Can explain why a retry interceptor must restrict itself to idempotent methods and apply backoff.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+**Boundary:** enable mocks only behind a debug flag. A mock that ships in release hides real outages. Match the URL narrowly so unrelated calls still reach the server. Always set a body; a null body surprises callers that close the response.

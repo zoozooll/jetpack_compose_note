@@ -5,169 +5,44 @@ sidebar_label: "Side-Effect APIs"
 description: "Composables can execute repeatedly, so any logic that must happen exactly once or in matched pairs needs to be expressed explicitly through side-effect APIs."
 ---
 
-# Side-Effect APIs
+A composable function may run on the first frame, run again after a state write, or be skipped entirely. Work placed in the function body therefore has no reliable “once” or “enter and exit” timing. A side effect is work that reaches outside composition, such as a coroutine, a listener, or a call into a non-Compose object. Those effects must be declared with side-effect APIs so the runtime can start, restart, and dispose them on a defined schedule.
 
-> Home entry: **Side-Effect APIs — when LaunchedEffect / SideEffect / DisposableEffect fire**
+## Composables can execute repeatedly
 
-## 1. Core Conclusions
+Composition is a loop driven by state. The same call site can execute many times with the same or different inputs. A network request, an analytics ping, or a listener registration written directly in the body can run on every successful recomposition.
 
-1. Side-effect APIs solve the same tension: **a composable can execute any number of times, while some logic must execute only once or in matched pairs**. The difference among the three APIs lies only in "when it executes" and "when it cleans up".
-2. The timing can be memorized in one sentence: `LaunchedEffect` launches a coroutine when **entering composition or when a key changes**, and cancels it when leaving composition; `SideEffect` runs synchronously **after every successful recomposition**, with no cleanup; `DisposableEffect` restarts on keys just like `LaunchedEffect`, but the cleanup action is handled by the `onDispose` you write.
-3. Keys determine restarts: `LaunchedEffect(Unit)` is equivalent to "run only on the first entry into composition". **Whenever an effect reads an external variable, that variable should appear in the keys**, otherwise the coroutine keeps holding a stale closure.
+Skipping makes the opposite failure possible: code in a parent may not run even though a child still needs a subscription. Relying on “this function body will run once” is not valid in Compose.
 
-## 2. How It Works
+## Logic that must happen exactly once or in matched pairs
 
-### 2.1 Comparison Table of the Three
+Exactly-once work is tied to entering composition or to a key changing. Examples include loading a record for an `id`, starting a timer, or collecting a flow for as long as the screen is shown.
 
-| API | Execution Timing | Has Cleanup | Suspends | Typical Scenarios |
-| --- | --- | --- | --- | --- |
-| `LaunchedEffect(key1, block)` | On entering composition, and when any key changes | Automatically cancels the coroutine | Yes | Loading data, animation, `snapshotFlow` collection |
-| `SideEffect { }` | Synchronously after every **successful** recomposition | None | No | Syncing state to non-Compose objects, analytics reporting |
-| `DisposableEffect(key1)` | On entering composition, and when keys change | `onDispose` is required | No | Registering/unregistering listeners, binding lifecycle observers |
-| `rememberCoroutineScope()` | Returns a scope cancelled with the composition | Automatic | — | Launching coroutines from callbacks |
-| `rememberUpdatedState(v)` | Returns a container of the latest value | None | No | Long-lived effects reading the latest lambda |
-| `produceState(init, key)` | Starts on entering composition | Automatically cancels | Yes | Turning non-Compose data sources into `State` |
+Matched-pair work has a start and a required cleanup. Examples include registering and unregistering a listener, acquiring and releasing a resource, or adding and removing a callback on a non-Compose object. If composition starts the first half, disposal must run the second half, including when the call site leaves the tree.
 
-### 2.2 Why It Must Be an "Effect" Rather Than the Function Body
+## Expressing effects through side-effect APIs
 
-Compose splits composition into two phases: **compose** and **apply**. An effect does not run immediately while the function body executes; instead it is queued in a pending table, and once the whole subtree has finished composing and changes have actually taken effect, they run in order:
+`LaunchedEffect` starts a coroutine when it enters composition and whenever its keys change. The previous coroutine is cancelled before the new one starts. Use it for suspend work keyed to composition.
 
-```text
-Compose phase: executes composables; encountering LaunchedEffect merely "registers" it
-Apply phase: changes take effect; SideEffect runs one by one / LaunchedEffect coroutines start / onDispose runs
-```
+`SideEffect` runs after every successful composition. Use it to publish Compose state to a non-Compose object that must stay in sync, not to start long-running work.
 
-This gives a key guarantee: the state seen by code inside `LaunchedEffect` is **the state that finally takes effect for this frame**, not an intermediate state.
-
-### 2.3 Semantics of Keys
-
-| Code | Semantics | Use Case |
-| --- | --- | --- |
-| `LaunchedEffect(Unit)` | Runs only once for the entire composition lifetime | Page initialization that does not depend on any parameter |
-| `LaunchedEffect(userId)` | Cancels and reruns when `userId` changes | Loading data based on a parameter—the most common case |
-| `LaunchedEffect(true)` | Equivalent to `Unit`, but with fuzzier semantics | Not recommended |
-| `DisposableEffect(owner)` | When `owner` changes, runs `onDispose` first, then re-registers | Binding lifecycle, registering callbacks |
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Composable reaches LaunchedEffect"] --> B["Registers in the effect table; the body does not execute immediately"]
-    B --> C["Subtree finishes composing, enters the apply phase"]
-    C --> D{"Is this the first entry into composition?"}
-    D -- "Yes" --> E["Start the coroutine or run block; store onDispose in the table"]
-    D -- "No" --> F{"Is every key equal to last time?"}
-    F -- "Yes" --> G["Do not restart; the coroutine keeps running"]
-    F -- "No" --> H["Run the previous onDispose and cancel the old coroutine first"]
-    H --> E
-    E --> I["UI is stable, waiting for the next invalidation"]
-    I --> J{"Does the node leave composition?"}
-    J -- "Yes" --> K["Cancel the coroutine and run onDispose"]
-    J -- "No" --> I
-```
-
-## 4. Code: From Bad to Good
-
-The bad examples put side effects directly in the function body and leave `DisposableEffect` without paired cleanup.
+`DisposableEffect` runs when it enters composition or when its keys change, and it requires an `onDispose` block. Use it for matched pairs.
 
 ```kotlin
-// Bad example 1: sending requests and registering listeners directly in the function body — runs on every recomposition
 @Composable
-fun BadProfile(userId: String, analytics: Analytics) {
-    analytics.logScreenView("profile")            // 10 recompositions → 10 reports
-
-    // This is an ordinary function call, not a coroutine, and blocks composition
-    val user = runBlocking { repository.load(userId) }
-
-    // Bad example 2: a listener is registered but never unregistered
-    DisposableEffect(Unit) {
-        sensorManager.registerListener(listener)
-        // Missing onDispose; the callback check keeps running after leaving the screen
-    }
-
-    Text(text = user.name)
-}
-
-// Bad example 3: modifying state inside SideEffect creates infinite recomposition
-@Composable
-fun BadCounter() {
-    var count by remember { mutableStateOf(0) }
-    SideEffect { count++ }        // changes state on every recomposition, triggering another — infinite loop
-}
-```
-
-Good example 1 uses `LaunchedEffect` to host the suspending load, with the dependency parameter as the key.
-
-```kotlin
-// Good example 1: reload only when the parameter changes; automatically cancelled when leaving composition
-@Composable
-fun Profile(userId: String, viewModel: ProfileViewModel = viewModel()) {
-    // userId changes → cancel the previous request → restart with the new parameter
-    LaunchedEffect(userId) {
-        viewModel.load(userId)      // suspend function, called directly in the coroutine
-    }
-
-    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    ProfileContent(state = uiState)
-}
-```
-
-Good example 2 shows how "register—unregister" runs in pairs, and how `SideEffect` only synchronizes without writing back to state.
-
-```kotlin
-// Good example 2: register on entry; unregister first when the key changes or when leaving composition
-@Composable
-fun SensorBanner(sensorManager: SensorManager, onShake: () -> Unit) {
-    // Use rememberUpdatedState so the listener always calls the latest callback without re-registering
-    val currentOnShake by rememberUpdatedState(onShake)
-
-    DisposableEffect(sensorManager) {
-        val listener = object : SensorEventListener {
-            override fun onSensorChanged(event: SensorEvent) { currentOnShake() }
-            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
-        }
-        sensorManager.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_UI)
+fun LifecycleStartStop(owner: LifecycleOwner, observer: LifecycleObserver) {
+    DisposableEffect(owner, observer) {
+        owner.lifecycle.addObserver(observer)
         onDispose {
-            sensorManager.unregisterListener(listener)   // guaranteed to run
+            owner.lifecycle.removeObserver(observer)
         }
-    }
-
-    Text("Try shaking")
-}
-
-// Extension: SideEffect syncs to the outside after every successful recomposition, creates no new state, and cannot loop
-@Composable
-fun ScreenReporter(screenName: String, analytics: Analytics, screenVisible: Boolean) {
-    // Runs only after a successful recomposition, and does not write back to state, so it does not trigger another recomposition
-    SideEffect {
-        analytics.setCurrentScreen(screenName, visible = screenVisible)
-    }
-
-    // When you need "report once only when the parameter changes", use LaunchedEffect instead
-    LaunchedEffect(screenName) {
-        analytics.logScreenView(screenName)
     }
 }
 ```
 
-## 5. Common Pitfalls
+| API | Starts | Restarts when | Cleanup |
+| --- | --- | --- | --- |
+| `LaunchedEffect` | On enter | Keys change | Coroutine cancelled |
+| `SideEffect` | After every successful composition | Every successful composition | None |
+| `DisposableEffect` | On enter | Keys change | `onDispose` |
 
-| Misconception | Reality |
-| --- | --- |
-| "Code in the composable function body also runs only once" | The function body runs on every recomposition; one-off logic must be wrapped in an effect |
-| "`LaunchedEffect(Unit)` can read the latest parameters" | The coroutine captures the closure from the moment it starts; a parameter change will not restart it, so put parameters in the keys or use `rememberUpdatedState` |
-| "`DisposableEffect` can register without cleanup" | Missing `onDispose` fails to compile; even if it could compile, resources would leak |
-| "It is safe to change state inside `SideEffect`" | It runs after every recomposition, and changing state triggers the next recomposition, easily creating an infinite loop |
-| "Using `true` or a list as effect keys is more flexible" | Mutable objects used as keys can fail `equals` checks or cause repeated restarts; prefer stable scalars |
-| "`rememberCoroutineScope` can replace `LaunchedEffect` for initial loading" | It is only usable in callbacks; launching side effects during composition is misuse, and initial loading belongs to `LaunchedEffect` |
-
-## 6. Self-Check List
-
-- [ ] Can explain in one table the execution timing and cleanup method of `LaunchedEffect`, `SideEffect`, and `DisposableEffect`.
-- [ ] Can explain why effects run in the "apply phase" rather than the "compose phase", and what guarantee that provides.
-- [ ] Given a piece of `LaunchedEffect(Unit)` code, can tell whether it is missing a necessary key.
-- [ ] Can identify duplicate execution or infinite recomposition caused by `SideEffect` or the function body, and give the right fix.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Choose the API from the lifetime you need. Keep the composable body free of these effects so recomposition remains a description of UI.

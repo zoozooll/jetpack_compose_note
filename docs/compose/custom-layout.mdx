@@ -5,210 +5,69 @@ sidebar_label: "Custom Layout"
 description: "Custom Layout gains control over measuring children via MeasurePolicy, while SubcomposeLayout allows composing child content on demand during measurement, at the cost of losing skipping and caching."
 ---
 
-# Custom Layout
+A custom `Layout` takes control of measuring and placing children through a `MeasurePolicy`. `SubcomposeLayout` can compose child content during measurement when the child tree depends on measured size. That extra power loses the usual composition cache and skipping path.
 
-> Home entry: **Custom Layout — Layout plus MeasurePolicy to measure and place yourself; SubcomposeLayout composes on demand but costs more**
+## Layout and MeasurePolicy
 
-## 1. Core Conclusions
+`Layout(content, modifier, measurePolicy)` composes `content` first, then calls the policy with a list of `Measurable` children and the parent `Constraints`. The policy measures each child with `measurable.measure(constraints)`, which returns a `Placeable`. It then calls `layout(width, height) { ... }` and places each child with `placeRelative` or `place`.
 
-1. The trailing lambda of `Layout(content = {...}) { measurables, constraints -> ... }` is the `MeasurePolicy`, and it handles both "measuring children" and "placing children": first call `measure(constraints)` to obtain a `Placeable`, then use `placeRelative(x, y)` inside `layout(w, h) { ... }` to place it.
-2. During measurement you **cannot** read or write state that affects composition. Measurement is a single-pass layout flow; triggering recomposition inside it causes a second measurement in the same frame, and the official documentation makes no guarantees for such code (`SubcomposeLayout` is the only entry point permitted to compose during measurement).
-3. If `Modifier.layout` can solve a single-child rearrangement, do not write a whole `Layout`; if a plain `Layout` can solve it, do not use `SubcomposeLayout`. The latter's child content is only composed during measurement, so it cannot benefit from skipping or obtain a stable composition cache.
+The reported width and height must stay inside the incoming constraints. `constraints.constrainWidth` and `constraints.constrainHeight` clamp values that would otherwise overflow. Prefer `placeRelative` when the layout should mirror in right-to-left locales.
 
-## 2. How It Works
-
-### 2.1 What each of the three phases can do
-
-| Phase | Entry | Can read state | Can write layout | Typical use |
-| --- | --- | --- | --- | --- |
-| Composition | `@Composable` function body | Yes, reading subscribes | No | Decide which nodes exist |
-| Measurement | `MeasurePolicy.measure` | Read-only snapshot; triggering recomposition is incorrect | Produces `MeasureResult` | Allocate sizes, decide line breaks |
-| Draw | `drawBehind`, `Canvas` | Can read snapshot, deferred through the `draw` lambda | No | Draw decorations, shadows, dividers |
-
-Key APIs available on `MeasureScope`: `constraints` (constraints from the parent), `measurables` (children to be measured), and `layout(width, height, alignmentLines) { ... }`. The placement scope `Placeable.PlacementScope` provides `place(x, y)`, `placeRelative(x, y)` (automatic RTL mirroring), and `placeWithLayer` (with layer and `graphicsLayer` parameters).
-
-### 2.2 Choosing among four "custom arrangement" techniques
-
-| Technique | Number of children | Composes during measurement | Use case | Cost |
-| --- | --- | --- | --- | --- |
-| `Modifier.layout { measurable, constraints -> }` | Single | No | Add padding, offset, or size adjustment to a single child | Lowest |
-| `Layout` + `MeasurePolicy` | Any | No | Flow layouts, equal splits, stacking, custom spacing | Low |
-| `SubcomposeLayout` | Any | Yes | Child content depends on measurement results (e.g. how many columns fit the available width) | High; loses skipping |
-| `BoxWithConstraints` | Any | Yes | Just wants max width/height for branching | Medium; internally a `SubcomposeLayout` |
-
-### 2.3 Why composing during measurement is expensive
-
-In the normal flow, the composition phase produces a measurable node tree and caches it; measurement only traverses that cached tree. `SubcomposeLayout` defers composition into measurement, which means child content must go through composition and diffing again on every measurement, unable to reuse the previous skip result; and once child size feedback affects layout height, measurement may run multiple times in the same frame, creating "composition–measurement" jitter. `LazyColumn` is worth this cost because it must compose only visible items.
-
-### 2.4 Two hard constraints you must obey
-
-First, **sizes must fall within `constraints`**, clamped with `constraints.constrainWidth(w)` / `constrainHeight(h)`; second, **every child must be measured or explicitly given up** — do not call `measure` on a `Measurable` that does not participate in layout, to avoid unnecessary overhead.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Parent passes Constraints"] --> B["MeasurePolicy.measure is called"]
-    B --> C{"Is it SubcomposeLayout?"}
-    C -- "No" --> D["Iterate measurables and measure each one directly"]
-    C -- "Yes" --> E["Call subcompose to compose child content during measurement"]
-    E --> F["Get the Measurable list, then measure"]
-    D --> G["Compute own width and height from child sizes"]
-    F --> G
-    G --> H["Clamp sizes with constraints.constrain"]
-    H --> I["layout allocates size, then place positions children"]
-    I --> J["Draw phase renders at final coordinates"]
-```
-
-## 4. Code: From Problematic to Correct
-
-The counterexample below reads back size through `onGloballyPositioned` and adjusts in reverse, triggering a second layout in the same frame — slow and unstable.
+Use `Modifier.layout` when only one child needs a size or position change. Use a full `Layout` when several children must share one measurement pass, such as a wrapping tag row.
 
 ```kotlin
-// Counterexample: reading size back via callback during measurement, then writing state, causing double measurement and jitter
 @Composable
-fun BadTagCloud(tags: List<String>) {
-    var containerWidth by remember { mutableStateOf(0) }
-
-    FlowRow(
-        modifier = Modifier
-            .fillMaxWidth()
-            .onGloballyPositioned { containerWidth = it.size.width }, // Write state whenever size changes
-    ) {
-        tags.forEach { TagChip(text = it, maxWidth = containerWidth / 3) } // Which depends on it again
-    }
-}
-```
-
-Correct example 1 uses `Layout` + `MeasurePolicy` to implement a fixed-width wrapping tag flow in a single measurement pass.
-
-```kotlin
-// Correct example 1: measure and place yourself; wrap to a new line when horizontal space runs out
-@Composable
-fun TagFlow(
-    modifier: Modifier = Modifier,
-    horizontalGap: Dp = 8.dp,
-    verticalGap: Dp = 8.dp,
-    content: @Composable () -> Unit,
-) {
+fun TagFlow(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
     Layout(content = content, modifier = modifier) { measurables, constraints ->
-        val hGap = horizontalGap.roundToPx()
-        val vGap = verticalGap.roundToPx()
-        val maxWidth = constraints.maxWidth
-
-        // Group by row: each row records children with their x offsets, and row height is tracked separately
-        val rows = mutableListOf<MutableList<Pair<Placeable, Int>>>()
-        val rowHeights = mutableListOf<Int>()
-        var rowWidth = 0
-
-        measurables.forEach { measurable ->
-            val placeable = measurable.measure(Constraints(maxWidth = maxWidth))
-            // Close the current row and start a new one if it does not fit
-            if (rowWidth > 0 && rowWidth + hGap + placeable.width > maxWidth) rowWidth = 0
-            if (rowWidth == 0) {
-                rows += mutableListOf<Pair<Placeable, Int>>()
-                rowHeights += 0
-            }
-            rows.last() += placeable to rowWidth
-            rowHeights[rowHeights.lastIndex] = maxOf(rowHeights.last(), placeable.height)
-            rowWidth += placeable.width + hGap
-        }
-
-        val totalHeight = rowHeights.sum() + vGap * (rows.size - 1).coerceAtLeast(0)
-
-        // Own size must be clamped within the parent constraints
-        layout(
-            width = constraints.constrainWidth(maxWidth),
-            height = constraints.constrainHeight(totalHeight),
-        ) {
-            var y = 0
-            rows.forEachIndexed { index, row ->
-                row.forEach { (placeable, x) -> placeable.placeRelative(x = x, y = y) }
-                y += rowHeights[index] + vGap
-            }
-        }
-    }
-}
-```
-
-Correct example 2 shows that for size adjustment of a single child, `Modifier.layout` is enough; there is no need to introduce a whole `Layout`.
-
-```kotlin
-// Correct example 2: single-child wrap — narrow the width proportionally while reporting the real size
-fun Modifier.narrowTo(percent: Float) = layout { measurable, constraints ->
-    val target = (constraints.maxWidth * percent).toInt()
-    val placeable = measurable.measure(
-        constraints.copy(minWidth = target, maxWidth = target),
-    )
-    layout(placeable.width, placeable.height) {
-        placeable.placeRelative(0, 0)
-    }
-}
-```
-
-Correct example 3 uses `SubcomposeLayout` only when child content must depend on measurement results, and sticks to stable APIs that do not require `@OptIn(ExperimentalSubcomposeLayoutApi::class)`.
-
-```kotlin
-// Correct example 3: column count determined by available width — this kind of requirement can only use measurement-time composition
-@Composable
-fun AdaptiveGrid(
-    modifier: Modifier = Modifier,
-    minItemWidth: Dp = 96.dp,
-    content: @Composable () -> Unit,
-) {
-    SubcomposeLayout(modifier = modifier) { constraints ->
-        val minPx = minItemWidth.roundToPx().coerceAtLeast(1)
-        val columns = (constraints.maxWidth / minPx).coerceAtLeast(1)
-        val itemWidth = constraints.maxWidth / columns
-
-        // slotId determines the child content cache key; the same id reuses the same composition
-        val measurables = subcompose(slotId = "grid") {
-            content()
-        }
-        val placeables = measurables.map {
-            it.measure(Constraints.fixedWidth(itemWidth))
-        }
-
+        val gap = 8.dp.roundToPx()
+        val placeables = measurables.map { it.measure(Constraints(maxWidth = constraints.maxWidth)) }
+        var x = 0
         var y = 0
         var rowHeight = 0
-        val positions = placeables.mapIndexed { index, placeable ->
-            if (index % columns == 0 && index != 0) {
-                y += rowHeight
+        val positions = placeables.map { placeable ->
+            if (x > 0 && x + placeable.width > constraints.maxWidth) {
+                x = 0
+                y += rowHeight + gap
                 rowHeight = 0
             }
-            val x = (index % columns) * itemWidth
-            rowHeight = maxOf(rowHeight, placeable.height)
-            placeable to Offset(x.toFloat(), y.toFloat())
-        }
-        val totalHeight = y + rowHeight
-
-        layout(constraints.maxWidth, totalHeight) {
-            positions.forEach { (placeable, offset) ->
-                placeable.placeRelative(offset.x.toInt(), offset.y.toInt())
+            IntOffset(x, y).also {
+                x += placeable.width + gap
+                rowHeight = maxOf(rowHeight, placeable.height)
             }
+        }
+        layout(constraints.maxWidth, constraints.constrainHeight(y + rowHeight)) {
+            placeables.forEachIndexed { i, p -> p.placeRelative(positions[i].x, positions[i].y) }
         }
     }
 }
 ```
 
-## 5. Common Pitfalls
+## SubcomposeLayout and the cost of composing during measurement
 
-| Misconception | Reality |
-| --- | --- |
-| "Reading state in `measure` for branching is very convenient" | Reading/writing during measurement triggers same-frame recomposition and double measurement; move the decision to composition or use `SubcomposeLayout` |
-| "Any size will do; the parent will contain it" | Sizes outside `constraints` cause clipping or `IllegalStateException`; clamp with `constrainWidth/Height` |
-| "`place` and `placeRelative` are the same" | Under RTL languages `place` does not mirror; use `placeRelative` when direction adaptation is needed |
-| "`SubcomposeLayout` is only slightly slower" | Child content recomposes on every measurement; list scrolling multiplies the cost, so use `Layout` whenever possible |
-| "`onGloballyPositioned` can serve as a measurement hook" | It callbacks after layout completes; writing state starts the next frame's layout, causing jitter and flicker |
-| "`BoxWithConstraints` has no side effects" | Internally it is also a `SubcomposeLayout`; frequently changing constraints are not cheap, so it suits only a few static branches |
+`SubcomposeLayout` receives constraints, then calls `subcompose(slotId) { ... }` to compose children on demand. The returned measurables are measured and placed like a normal layout. This is the supported way to compose during measurement. `BoxWithConstraints` is built on the same idea.
 
-## 6. Self-Check List
+Ordinary composition builds a node tree that measurement can reuse. Skipping and caching depend on that tree existing before measurement. `SubcomposeLayout` defers composition until measurement, so child content is composed again when measurement reruns. Constraint changes and size feedback can therefore recompose children in the same frame.
 
-- [ ] You can write the two key actions of `MeasurePolicy`: `measurable.measure(constraints)` and `layout(w, h) { place }`.
-- [ ] You can explain why the measurement phase should not read or write state that triggers recomposition.
-- [ ] Given a "column count based on width" requirement, you can decide whether to use `SubcomposeLayout` or `BoxWithConstraints`, and state the cost difference.
-- [ ] You can write a `Modifier.layout` single-child size adjustment and explain the role of `constraints.copy`.
+Use `SubcomposeLayout` only when child content truly depends on a measured result, such as choosing how many columns fit in the available width. When a `Layout` can measure already-composed children, keep that cheaper path.
 
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+```kotlin
+@Composable
+fun AdaptiveColumns(minItemWidth: Dp = 96.dp, content: @Composable () -> Unit) {
+    SubcomposeLayout { constraints ->
+        val columns = (constraints.maxWidth / minItemWidth.roundToPx().coerceAtLeast(1)).coerceAtLeast(1)
+        val itemWidth = constraints.maxWidth / columns
+        val placeables = subcompose("grid", content).map { it.measure(Constraints.fixedWidth(itemWidth)) }
+        val rows = placeables.chunked(columns)
+        val height = rows.sumOf { row -> row.maxOf { it.height } }
+        layout(constraints.maxWidth, constraints.constrainHeight(height)) {
+            var y = 0
+            rows.forEach { row ->
+                row.forEachIndexed { column, placeable ->
+                    placeable.placeRelative(column * itemWidth, y)
+                }
+                y += row.maxOf { it.height }
+            }
+        }
+    }
+}
+```

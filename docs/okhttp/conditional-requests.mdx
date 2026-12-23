@@ -5,166 +5,47 @@ sidebar_label: "Conditional Requests"
 description: "Explains the two validator types, ETag and Last-Modified, when If-None-Match / If-Modified-Since are sent, and how a 304 response reuses the previous response body."
 ---
 
-# Conditional Requests
+A conditional request asks the server whether a cached representation is still valid. The client sends a validator from a previous response. If the resource has not changed, the server returns **304 Not Modified** with no body, and the client reuses the stored bytes. OkHttp performs this exchange inside `CacheInterceptor` when a disk `Cache` is configured.
 
-> Home entry: **Conditional Requests — ETag / If-None-Match, Last-Modified / If-Modified-Since, 304**
+## Two validator types: `ETag` and `Last-Modified`
 
-## 1. Core Takeaways
+An **`ETag`** is an opaque token the server assigns to a specific representation. A strong ETag changes whenever the bytes change. A weak ETag, written `W/"..."`, marks semantic equivalence rather than byte identity. The client stores the ETag with the cached response.
 
-1. The essence of a conditional request is "**ask whether anything changed first; if not, don't transfer the body**": the client sends `If-None-Match: "etag-value"` or `If-Modified-Since: <date>`, and if the server determines nothing changed it returns **304 Not Modified**, a response with no body and only a few headers.
-2. OkHttp **does all of this automatically when `Cache` is enabled**: `CacheStrategy` reads `ETag` / `Last-Modified` from the cached response headers to generate the conditional request headers, and after receiving a 304 it calls `cache.update()` to refresh the metadata and returns the old body, completely transparent to the business layer.
-3. Without `Cache`, you have to implement conditional requests yourself, and you must remember that **a 304 cannot have a body** and that you must merge the new `Cache-Control` / `ETag` / `Date`; otherwise the baseline for the next validation will be wrong.
-
-## 2. How It Works
-
-The difference between the two validator types:
-
-| Validator | Corresponding request header | Comparison method | Precision | Notes |
-| --- | --- | --- | --- | --- |
-| `ETag` (strong) | `If-None-Match` | Byte-for-byte exact match | Exact | Most reliable, controlled by the server |
-| `ETag` (weak, `W/"..."`) | `If-None-Match` | Semantically equivalent is enough | Exact | Allows resources whose content is equivalent but whose bytes differ |
-| `Last-Modified` | `If-Modified-Since` | Time comparison | **Second-level** | Multiple modifications within one second can be missed |
-
-Full semantics of the related headers and status codes:
-
-| Name | Direction | Meaning |
-| --- | --- | --- |
-| `ETag` | Response | The entity tag for the representation in this response; a `W/` prefix indicates a weak validator |
-| `Last-Modified` | Response | When the resource was last modified, in HTTP-date format (GMT) |
-| `If-None-Match` | Request | Multiple ETags can be comma-separated; `*` means "if it exists at all, do not return a body" |
-| `If-Modified-Since` | Request | Only a fallback when there is no `ETag`; when sent together with `If-None-Match`, the latter wins |
-| `If-Match` | Request | Used for write operations; returns **412 Precondition Failed** when the condition is not met |
-| `If-Range` | Request | Used for resumable downloads; returns the full 200 response if the validator does not match |
-| `304 Not Modified` | Response | No body; the original cached `ETag`, `Date`, and `Cache-Control` updates must be preserved |
-| `412 Precondition Failed` | Response | `If-Match` / `If-Unmodified-Since` validation failed |
-
-Where this is implemented in OkHttp:
+**`Last-Modified`** is a timestamp of the server's last change. It is coarser than an ETag: two changes in the same second can share a timestamp, and some servers omit the header. When both validators are present, ETag is the stronger check.
 
 ```kotlin
-// Generating conditional request headers in CacheStrategy.Factory (simplified)
-if (etag != null) {
-  conditionalRequestBuilder.header("If-None-Match", etag)
-} else if (lastModified != null) {
-  conditionalRequestBuilder.header("If-Modified-Since", lastModifiedString)
+client.newCall(request).execute().use { response ->
+    val etag = response.header("ETag")
+    val lastModified = response.header("Last-Modified")
+    response.body!!.string()
 }
 ```
 
-Two easy-to-overlook rules:
+Without a cache, you can still read these headers and send them yourself. With a cache, OkHttp stores them as part of the entry metadata.
 
-- When the request or response carries `Cache-Control: no-store`, OkHttp **neither writes to the cache nor sends conditional requests**; every request downloads the full response again.
-- With `onlyIfCached()` no conditional request is sent: if the cached entry is stale, OkHttp immediately returns `504 Unsatisfiable Request`.
+## When `If-None-Match` and `If-Modified-Since` are sent
 
-## 3. Execution Flow
+OkHttp sends validators when it must revalidate: the cached entry is stale, the request or response used `no-cache`, or `must-revalidate` applies after expiry. `CacheStrategy` then builds a network request from the original call.
 
-```mermaid
-sequenceDiagram
-    participant App as Business Layer
-    participant CI as CacheInterceptor
-    participant ST as Local Cache
-    participant S as Server
+If the cached response has an `ETag`, the conditional request includes **`If-None-Match`** with that value. If it has `Last-Modified` and no usable ETag, the request includes **`If-Modified-Since`**. OkHttp may send both when both validators exist.
 
-    App->>CI: GET /articles
-    CI->>ST: Read cache entry and get ETag and Date
-    CI->>CI: Entry is stale and needs validation
-    CI->>S: GET with If-None-Match
-    alt Content unchanged
-        S-->>CI: 304 Not Modified with no body
-        CI->>ST: cache.update merges the new response headers
-        CI-->>App: Return cached body with networkResponse 304
-    else Content changed
-        S-->>CI: 200 with a fresh body and new ETag
-        CI->>ST: Overwrite the cache entry
-        CI-->>App: Return the new response
-    end
-```
-
-## 4. Code: From the Problematic Approach to the Correct Approach
-
-Counter-example: not enabling caching, downloading the full data every time and hashing it yourself to compare, wasting bandwidth and data charges.
+These headers are **not** sent on a fresh cache hit; the network is skipped entirely. They are also not sent when the cache has no entry. `CacheControl.FORCE_NETWORK` bypasses the cache and therefore skips automatic validators unless you add them yourself.
 
 ```kotlin
-// Counter-example: computing a hash yourself as a "pseudo conditional request"
-fun loadArticle(id: String, oldHash: String?): String {
-    val body = client.newCall(Request.Builder().url("$BASE/articles/$id").build())
-        .execute().use { it.body!!.string() }        // Downloads the full JSON every time
-    val newHash = body.hashCode().toString()
-    return if (newHash == oldHash) "" else body      // Only saves memory, not bandwidth
-}
-```
-
-Correct example 1: enable `Cache` and let OkHttp send conditional requests automatically; the business layer only needs to care about the response.
-
-```kotlin
-// Correct example 1: the server provides ETag, and the client gets 304 with zero changes
-val client = OkHttpClient.Builder()
-    .cache(Cache(File(context.cacheDir, "http_cache"), 10L * 1024 * 1024))
+val conditional = Request.Builder()
+    .url("https://api.example.com/notes")
+    .header("If-None-Match", storedEtag)
     .build()
-
-fun loadArticle(id: String): String {
-    val response = client.newCall(
-        Request.Builder().url("$BASE/articles/$id").build()
-    ).execute()
-    response.use {
-        // On 304 OkHttp returns the cached body while networkResponse.code is 304
-        val fromCache = it.cacheResponse != null
-        val revalidated = it.networkResponse?.code == 304
-        log("fromCache=$fromCache, revalidated=$revalidated")
-        return it.body?.string().orEmpty()
-    }
-}
 ```
 
-Correct example 2: when there is no disk cache (for example, you only want the freshest data), maintain the ETag yourself and send conditional requests.
+Manual conditional requests are useful when you keep your own store instead of OkHttp's `Cache`.
 
-```kotlin
-// Correct example 2: hand-written conditional request that reuses the local copy on 304
-class EtagStore(private val prefs: SharedPreferences) {
-    fun get(url: String): String? = prefs.getString("etag:$url", null)
-    fun put(url: String, etag: String?) {
-        if (etag == null) return
-        prefs.edit().putString("etag:$url", etag).apply()
-    }
-}
+## How a 304 reuses the previous response body
 
-fun fetchWithEtag(url: String, localJson: String?): String? {
-    val etag = etagStore.get(url)
-    val request = Request.Builder()
-        .url(url)
-        .apply { if (etag != null && localJson != null) header("If-None-Match", etag) }
-        .build()
+On **304**, the server omits the representation body. OkHttp combines the 304 headers with the **cached body** and returns a normal `Response` to the caller. Application code reads the body as if it were a 200. The cache entry is updated with the new headers, such as a refreshed `Date` or `Cache-Control`.
 
-    client.newCall(request).execute().use { response ->
-        return when {
-            // A 304 has no body, so the local copy must be used or you get an empty string
-            response.code == 304 -> localJson
-            response.isSuccessful -> {
-                etagStore.put(url, response.header("ETag"))
-                response.body?.string()
-            }
-            else -> null
-        }
-    }
-}
-```
+On **200**, the resource changed. OkHttp reads the new body, replaces the cache entry, and returns the new response.
 
-## 5. Common Pitfalls
+A 304 with no matching cache body cannot be satisfied. That is why automatic revalidation requires OkHttp's cache or your own stored body. Always close the `Response` after a 304 path as well; the reused body is still a stream that holds cache resources until closed.
 
-| Misconception | Reality |
-| --- | --- |
-| Reading `response.body` on a 304 | A 304 has no body; `body` may be null or have length 0, so you must reuse the local copy |
-| Treating `Last-Modified` as an exact validator | It only has second-level precision, so multiple modifications within the same second are treated as "unchanged"; if you can get an `ETag`, don't rely on it alone |
-| Sending both headers inconsistently in a conditional request | When both are present, `If-None-Match` takes precedence; `If-Modified-Since` only applies when there is no `ETag` |
-| Not updating `Cache-Control` and `Date` after receiving a 304 | A 304 carries new cache-control headers; without merging them the entry immediately expires again and triggers repeated validation |
-| Assuming a 304 always means "bandwidth saved" | If the cache never stored a body (for example, with `no-store`), there is nothing to return after a 304, which amounts to getting no data |
-| Using `If-Match` for queries | `If-Match` is an optimistic lock for write operations that returns 412 on failure, not for GET cache validation |
-
-## 6. Self-Check List
-
-- [ ] Can describe where the values of `If-None-Match` and `If-Modified-Since` come from and when they are sent.
-- [ ] Can explain why a 304 response cannot have a body and what the client should return in that case.
-- [ ] Know that OkHttp generates conditional request headers automatically once `Cache` is enabled, and that you can observe 304 on `networkResponse.code`.
-- [ ] Can explain why `no-store` makes conditional requests completely ineffective.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Conditional requests save bandwidth because the common case transfers headers only. They still cost a round trip. Freshness caching avoids even that round trip until `max-age` expires.

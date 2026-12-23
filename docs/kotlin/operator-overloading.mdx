@@ -5,211 +5,52 @@ sidebar_label: "Operator Overloading"
 description: "Maps Kotlin operators back to their conventional method names, explains the constraints of the operator keyword and the return type requirements for each operator, and how to avoid hurting readability after overloading."
 ---
 
-# Operator Overloading
+Kotlin operators are syntax for functions with conventional names. The expression `a + b` is a call to `a.plus(b)` when that function is marked `operator`. Overloading does not add new symbols; it maps existing symbols onto types you define.
 
-> Home entry: **Operator Overloading — plus, get, invoke, contains, compareTo, componentN**
+## Operators and conventional method names
 
-## 1. Key Takeaways
-
-1. Kotlin operators are not magic: each symbol is **fixed-mapped** to a conventional method name (`+` → `plus`, `[]` → `get`, `in` → `contains`), and the function must be marked with the `operator` modifier for the compiler to recognize it.
-2. The **parameter count and return type of each conventional method are hard constraints**: `compareTo` must return `Int`, `contains` must return `Boolean`, and `componentN` must return the value at the corresponding position, otherwise compilation fails.
-3. Overloading `invoke` makes objects callable like functions, which is the basis of DSLs and `KFunction` invocation; overloading `componentN` lets any class support destructuring, not just `data class`.
-
-## 2. How It Works
-
-### 2.1 Fixed Mapping from Symbols to Methods
-
-| Operator | Syntax example | Conventional method | Return type requirement |
-| --- | --- | --- | --- |
-| `+` | `a + b` | `plus(b)` | Any (usually the self type) |
-| `-` | `a - b` | `minus(b)` | Any |
-| `*` `/` `%` | `a * b` | `times` / `div` / `rem` | Any |
-| `-a` | Unary minus | `unaryMinus()` | Any |
-| `a[i]` | Index read | `get(i)` | Any |
-| `a[i] = v` | Index write | `set(i, v)` | `Unit` |
-| `a()` | Invocation | `invoke(...)` | Any |
-| `x in a` | Membership test | `contains(x)` | `Boolean` |
-| `a < b` | Comparison | `compareTo(b)` | `Int` |
-| `a..b` | Range | `rangeTo(b)` | Usually `ClosedRange` |
-| `for (x in a)` | Iteration | `iterator()` | `Iterator<T>` |
-| `val (x, y) = a` | Destructuring | `component1()`, `component2()` | Any |
-| `a += b` | Compound assignment | `plusAssign` (preferred when there is no return value) | `Unit` or fallback to `plus` |
-
-When overloading `+`, note one choice: define `plus` to return a new object (immutable style), or define `plusAssign` to return `Unit` (in-place modification). **Defining both at the same time is a compile error** (`Assignment operators ambiguity`), an ambiguity Kotlin deliberately prevents.
-
-### 2.2 What the operator Keyword Really Does
-
-`operator` is not a "permission to overload" but a marker that **declares this is a convention implementation**. When resolving `a + b`, the compiler only looks for `plus` marked with `operator`; a function with the same name but no marker is not treated as an operator. Extension functions can also be marked `operator`, which is the only way to add operators to third-party types.
-
-```kotlin
-// Adding operators to an immutable third-party type is only possible via extension functions
-operator fun Point.plus(other: Point) = Point(x + other.x, y + other.y)
-```
-
-Operator overloading via extension functions has a precedence limit: **member functions take precedence over extension functions**, so an extension cannot override an existing member operator.
-
-### 2.3 When Not to Overload
-
-The benefit of operator overloading is that it "reads like math/collections"; the cost is that "readers have to guess the semantics". Criteria:
-
-- Semantics match the common intuition of the symbol (vector addition, matrix multiplication, collection merging) → overloading is fine;
-- Semantics are domain-specific (`order + product` — does it add a product or merge orders?) → named functions are safer;
-- Involves side effects or IO → never hide them behind an operator.
-
-## 3. Execution Flowchart
-
-```mermaid
-flowchart TD
-    A["Source contains a + b"] --> B{"Does a's type have an operator plus?"}
-    B -- "Member function exists" --> C["Compiles to an a.plus call"]
-    B -- "Only an extension function exists" --> D["Compiles to a static method call passing a and b"]
-    B -- "Neither" --> E["Compile error: Unresolved reference plus"]
-    C --> F{"Is plusAssign also defined?"}
-    D --> F
-    F -- "Both exist and used for compound assignment" --> G["Compile error: assignment operator ambiguity"]
-    F -- "Only plus is defined" --> H["a = a.plus creates a new object"]
-    F -- "Only plusAssign is defined" --> I["In-place modification, no new object"]
-    H --> J["Caller gets the result"]
-    I --> J
-```
-
-## 4. Code: From Problematic to Correct
-
-### Anti-pattern 1: A pile of addXxx methods hurts readability at call sites
-
-```kotlin
-// Anti-pattern: semantics are actually clear, but call sites are full of long method names
-class Money(val cents: Long, val currency: String) {
-    fun addMoney(other: Money) = Money(cents + other.cents, currency)
-    fun multiplyMoney(factor: Int) = Money(cents * factor, currency)
-    fun isGreaterThan(other: Money) = cents > other.cents
-}
-
-val total = a.addMoney(b).multiplyMoney(3)
-```
-
-### Anti-pattern 2: Overloading an operator with counterintuitive semantics
-
-```kotlin
-// Anti-pattern: + sends a request; readers cannot infer the side effect from the symbol at all
-class ApiClient {
-    operator fun plus(path: String): Response {
-        return request(path) // hiding IO behind an operator violates the principle of least surprise
-    }
-}
-```
-
-### Pattern 1: Value objects overload arithmetic and comparison
-
-```kotlin
-data class Money(val cents: Long, val currency: String) {
-
-    // Addition: add and subtract within the same currency, return a new object, stay immutable
-    operator fun plus(other: Money): Money {
-        require(currency == other.currency) { "Currency mismatch: $currency vs ${other.currency}" }
-        return copy(cents = cents + other.cents)
-    }
-
-    operator fun times(factor: Int) = copy(cents = cents * factor)
-
-    // compareTo returns Int; once implemented, < > <= >= all work
-    operator fun compareTo(other: Money): Int {
-        require(currency == other.currency)
-        return cents.compareTo(other.cents)
-    }
-}
-
-val total = (a + b) * 3        // reads like an arithmetic expression
-val isBigger = a > b
-```
-
-### Pattern 2: Container class overloading get / set / contains / iterator
-
-```kotlin
-class Matrix(private val rows: Int, private val cols: Int) {
-    private val data = DoubleArray(rows * cols)
-
-    // a[1, 2] read
-    operator fun get(r: Int, c: Int): Double = data[r * cols + c]
-
-    // a[1, 2] = 3.0 write; must return Unit
-    operator fun set(r: Int, c: Int, v: Double) {
-        data[r * cols + c] = v
-    }
-
-    // Enables in: if (5.0 in matrix)
-    operator fun contains(value: Double): Boolean = data.any { it == value }
-
-    // Enables for loops
-    operator fun iterator(): Iterator<Double> = data.iterator()
-}
-
-val m = Matrix(2, 2)
-m[0, 1] = 1.5
-println(m[0, 1])
-for (v in m) println(v)
-```
-
-### Pattern 3: invoke makes objects callable and forms the basis of DSLs
-
-```kotlin
-class Router {
-    private val routes = mutableMapOf<String, () -> Unit>()
-
-    // Makes router("home") { } possible
-    operator fun invoke(path: String, block: () -> Unit) {
-        routes[path] = block
-    }
-
-    fun dispatch(path: String) = routes[path]?.invoke()
-}
-
-val router = Router()
-router("/home") { println("Home") }   // call the instance directly
-router.dispatch("/home")
-```
-
-### Pattern 4: Custom componentN supports destructuring
-
-```kotlin
-class Version(val raw: String) {
-    private val parts = raw.split(".")
-
-    // Hand-written componentN allows destructuring; no data class required
-    operator fun component1(): Int = parts.getOrNull(0)?.toIntOrNull() ?: 0
-    operator fun component2(): Int = parts.getOrNull(1)?.toIntOrNull() ?: 0
-}
-
-val (major, minor) = Version("2.6.1")   // major = 2, minor = 6
-```
-
-### Pattern 5: Extension functions add operators to third-party types
-
-```kotlin
-// java.time.Duration cannot be modified; use extension functions to add * and +
-operator fun Duration.times(n: Int): Duration = multipliedBy(n.toLong())
-
-val timeout = Duration.ofSeconds(1) * 3   // 3 seconds
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Fact |
+| Expression | Conventional function |
 | --- | --- |
-| Naming a function `plus` is enough to use `+` | Must add the `operator` modifier; otherwise it is an ordinary function and `a + b` still fails to compile |
-| `compareTo` can return any type | Must return `Int`; returning `Boolean` is a compile error |
-| `plus` and `plusAssign` can coexist | Compound assignment `+=` becomes ambiguous; choose only one |
-| Extension functions can override a member operator | Member functions have higher priority; extensions only apply when there is no member implementation |
-| `get` can be defined with multiple return values | `get` takes any parameter list but must return a value; `set` must return `Unit` and its last parameter is the assigned value |
-| `in` membership can return `Boolean?` | Must return `Boolean`; nullability causes a compile error |
+| `a + b`, `a - b`, `a * b`, `a / b`, `a % b` | `plus`, `minus`, `times`, `div`, `rem` |
+| `+a`, `-a`, `!a` | `unaryPlus`, `unaryMinus`, `not` |
+| `++a`, `a++`, `--a`, `a--` | `inc`, `dec` |
+| `a += b` and other augmented forms | `plusAssign`, or `plus` if no assign function exists |
+| `a..b`, `a..<b` | `rangeTo`, `rangeUntil` |
+| `a in b`, `a !in b` | `b.contains(a)` |
+| `a[i]`, `a[i] = v` | `get`, `set` |
+| `a(...)` | `invoke` |
+| `a > b`, `a < b`, `a >= b`, `a <= b` | `compareTo` |
+| `a == b` | `equals` (an override, not an `operator` function) |
+| `val (x, y) = a` | `component1`, `component2`, and further `componentN` |
 
-## 6. Self-Check Checklist
+```kotlin
+data class Vec(val x: Int, val y: Int) {
+    operator fun plus(other: Vec) = Vec(x + other.x, y + other.y)
+    operator fun get(index: Int) = if (index == 0) x else y
+}
 
-- [ ] Can write from memory the conventional method names for `+`, `[]`, `()`, `in`, `<`, and destructuring.
-- [ ] Can explain what the `operator` keyword actually does and why extension function overloads cannot override member implementations.
-- [ ] Can state the semantic difference between `plus` and `plusAssign` and the compile error when both exist.
-- [ ] Can judge whether a domain scenario suits operator overloading and give an example where overloading is inappropriate.
+val sum = Vec(1, 2) + Vec(3, 4)
+val first = sum[0]
+```
 
-## Further Reading
+`in` is reversed: the right-hand side provides `contains`. Comparisons other than equality all go through `compareTo`. Destructuring requires one `componentN` per requested position.
 
-- Back to [Knowledge Base overview](/docs/)
+## Constraints of `operator` and return-type rules
+
+The function must be a member or an extension, must use the conventional name, and must be marked `operator`. The compiler then checks arity: `plus` takes one argument, `get` takes the index arguments, `set` takes indices plus the new value, and `invoke` may take any number of arguments. You cannot invent a new operator token.
+
+Return types are part of the contract:
+
+- `compareTo` must return `Int`. Negative, zero, and positive results mean less than, equal, and greater than.
+- `contains` must return `Boolean`.
+- `equals` must return `Boolean`.
+- `set` returns `Unit`.
+- `inc` and `dec` must return a value assignable to the operand, because prefix and postfix forms replace that operand.
+- `plusAssign` and the other `*Assign` functions should return `Unit` and usually mutate the receiver. If no assign function exists, `a += b` becomes `a = a + b`, so `plus` must return a type that can be stored back in `a`.
+- `plus`, `get`, `invoke`, `rangeTo`, and `componentN` may return the type that matches the meaning of the expression. `invoke` is unrestricted.
+
+## Keeping overloaded operators readable
+
+Overload an operator only when the type has a conventional meaning for that symbol. `plus` on a vector, `get` on a table, `contains` on a range, and `invoke` on a function-like object match reader expectations. A `plus` that writes a file, or a `times` that starts a network call, hides control flow behind punctuation.
+
+Keep the usual algebraic habits: `plus` should combine, `compareTo` should order, and `equals` should stay consistent with `hashCode`. Prefer a named function when the operation is domain-specific or has side effects. Use operators for small value types and collection-like APIs; use names everywhere the symbol would need a comment to explain it.

@@ -5,216 +5,36 @@ sidebar_label: "Pull to Refresh"
 description: "Material3's PullToRefreshBox is driven by nested scrolling, and isRefreshing must be driven by the data layer, otherwise duplicate requests and a stuck indicator occur."
 ---
 
-# Pull to Refresh
+`PullToRefreshBox` is the Material 3 container for pull-to-refresh. It listens to nested-scroll and pointer deltas from its content, moves an indicator, and calls `onRefresh` when the pull passes the threshold. The indicator's spinning state is not owned by the gesture. It is owned by `isRefreshing`, which must come from the same data layer that performs the load. A local flag flipped only in the UI drifts from the request and leaves the indicator stuck or starts a second load.
 
-> Home entry: **Pull to Refresh — PullToRefreshBox and M3 pull-to-refresh components; state must be driven by the data layer**
+## Nested-scroll drive
 
-## 1. Core Conclusions
-
-1. The current Material3 API is `PullToRefreshBox(isRefreshing, onRefresh, state, indicator, content)` and `rememberPullToRefreshState()`, both annotated `@ExperimentalMaterial3Api`. The old `Modifier.pullToRefresh(...)` plus a standalone indicator has been superseded since 1.3.
-2. The gesture does not "listen to finger movement"; it uses **nested scrolling**: it only triggers after the content has actually scrolled to the top and is pulled further. Therefore the content must be scrollable; static layouts need `verticalScroll` for the gesture to work.
-3. `isRefreshing` must be **the real state from the data layer** (from the ViewModel's `isLoading`); you cannot fake it with a local `remember` boolean. Otherwise you get "the indicator spins but data never comes back" or "pulling again during a refresh emits a second request".
-
-## 2. How It Works
-
-### 2.1 Four Implementation Routes
-
-| Approach | Dependency | Controllability | Status |
-| --- | --- | --- | --- |
-| `PullToRefreshBox` | `material3` 1.3+ | High; indicator is replaceable | Recommended |
-| `Modifier.pullToRefresh` + `PullToRefreshIndicator` | `material3` 1.2 | Medium; you layer it yourself | Superseded by `PullToRefreshBox` |
-| `Modifier.pullRefresh` + `rememberPullRefreshState` | `material` (M2) | Medium | Only for M2 projects |
-| Implement it yourself on `nestedScroll` | None | Highest | You must handle rebound and thresholds yourself; high cost |
-
-### 2.2 Key Parameters and State Fields
-
-| Name | Type | Description |
-| --- | --- | --- |
-| `isRefreshing` | `Boolean` | Whether to show refreshing; should bind to the data layer |
-| `onRefresh` | `() -> Unit` | Fires once after crossing the threshold; deduplication is already handled internally |
-| `state` | `PullToRefreshState` | Created by `rememberPullToRefreshState()`; exposes `distanceFraction` |
-| `indicator` | `@Composable BoxScope.() -> Unit` | Custom indicator; defaults to `PullToRefreshDefaults.Indicator` |
-| `state.progress` | `Float` | Pull progress from 0 to 1, usable for custom rotation and scaling |
-| `state.distanceFraction` | `Float` | Distance fraction relative to the threshold |
-
-### 2.3 Why Nested Scrolling Matters
-
-`PullToRefreshBox` attaches a `NestedScrollConnection` internally: it lets the child consume scrolling first (`onPreScroll`), and when the child cannot scroll further it hands the remaining delta back (`onPostScroll`); once the accumulated distance reaches the threshold it invokes `onRefresh`. This explains three phenomena:
-
-- When the list is not at the top, pulling only scrolls the list and does not trigger refresh;
-- When the content is not scrollable, no scroll events are received, so the gesture does nothing;
-- Horizontal scrolling components (`HorizontalPager`) do not trigger it accidentally, because the axis is different.
-
-### 2.4 Why State Must Live in the Data Layer
-
-`onRefresh` is only responsible for "notifying", not for "waiting". The framework cannot know when your refresh finishes; you report `isRefreshing` back. If you use `remember { mutableStateOf(false) }` in the UI and reset it after a delay with `LaunchedEffect`, you get: request slower than the delay → the indicator disappears early; request faster than the delay → the indicator spins for a few extra seconds; user pulls again in the meantime → two requests run concurrently.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Finger pulls down while the list is at the top"] --> B["Nested scrolling hands the remaining delta to PullToRefreshBox"]
-    B --> C["state.distanceFraction accumulates"]
-    C --> D{"Has the trigger threshold been crossed"}
-    D -- "No" --> E["Release springs back to place; no refresh triggered"]
-    D -- "Yes" --> F["Invoke onRefresh once"]
-    F --> G["ViewModel sets isRefreshing to true and starts the request"]
-    G --> H["The indicator enters the spinning state"]
-    H --> I{"Has the request finished"}
-    I -- "No" --> H
-    I -- "Yes" --> J["The data layer sets isRefreshing to false"]
-    J --> K["The indicator retracts and the list shows new data"]
-```
-
-## 4. Code: From Problematic to Correct
-
-The bad example manages the boolean and its delayed reset inside the UI, lets the user pull again during a refresh, and decouples the indicator from the actual network state.
+Place the scrollable content inside `PullToRefreshBox`. The box participates in nested scroll: when the list is already at the top and the user continues to pull down, the box consumes the leftover delta and drags the indicator. When the list can still scroll, the list consumes the delta and the box stays idle.
 
 ```kotlin
-// Bad: local boolean + fixed delay; state is unrelated to the real request
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun BadFeedScreen(items: List<String>, onReload: () -> Unit) {
-    var refreshing by remember { mutableStateOf(false) }   // Local state, nothing syncs it
-    PullToRefreshBox(
-        isRefreshing = refreshing,
-        onRefresh = {
-            refreshing = true
-            onReload()                                     // Can be triggered again after starting
-            // Pretends the request finished with a fixed delay; wrong whether fast or slow
-        },
-        modifier = Modifier.fillMaxSize(),
-    ) {
-        LazyColumn { items(items) { Text(it) } }
-    }
-}
-```
+val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
 
-Good example 1: `isRefreshing` comes from the ViewModel, and the UI only renders.
-
-```kotlin
-// Good 1: refresh state is owned by the ViewModel; the UI is stateless
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun FeedScreen(
-    items: List<FeedItem>,
-    isRefreshing: Boolean,
-    onRefresh: () -> Unit,
-    modifier: Modifier = Modifier,
+PullToRefreshBox(
+    isRefreshing = isRefreshing,
+    onRefresh = viewModel::refresh,
+    modifier = Modifier.fillMaxSize()
 ) {
-    PullToRefreshBox(
-        isRefreshing = isRefreshing,   // Real data-layer state; retracts automatically when the request ends
-        onRefresh = onRefresh,         // Only reports intent; doesn't change state itself
-        modifier = modifier.fillMaxSize(),
-    ) {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            items(items, key = { it.id }) { item ->
-                FeedRow(item)
-            }
-        }
-    }
-}
-
-// ViewModel side: guard against duplicate triggers so only one refresh runs at a time
-class FeedViewModel(private val repo: FeedRepository) : ViewModel() {
-    private val _isRefreshing = MutableStateFlow(false)
-    val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
-
-    fun refresh() {
-        if (_isRefreshing.value) return      // Ignore a second pull
-        viewModelScope.launch {
-            _isRefreshing.value = true
-            runCatching { repo.load() }
-            _isRefreshing.value = false      // Must reset whether it succeeds or fails
-        }
+    LazyColumn(Modifier.fillMaxSize()) {
+        items(notes, key = { it.id }) { note -> NoteRow(note) }
     }
 }
 ```
 
-Good example 2: a custom indicator that uses `state.progress` for scaling and rotation, for visuals that better fit the brand.
+Give the box and the list a bounded height, usually `fillMaxSize`. An unbounded list cannot report a stable top edge, and the pull gesture becomes unreliable. `rememberPullToRefreshState` is optional; the box creates a state if you omit `state`. Pass a remembered state when you need to read `distanceFraction` for a custom indicator.
 
-```kotlin
-// Good 2: custom indicator that reads progress for continuous feedback
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun BrandPullToRefresh(
-    isRefreshing: Boolean,
-    onRefresh: () -> Unit,
-    content: @Composable BoxScope.() -> Unit,
-) {
-    val state = rememberPullToRefreshState()
-    PullToRefreshBox(
-        isRefreshing = isRefreshing,
-        onRefresh = onRefresh,
-        state = state,
-        modifier = Modifier.fillMaxSize(),
-        indicator = {
-            // progress ranges from 0 to 1; the closer to the threshold, the larger it gets
-            val scale = 0.6f + 0.4f * state.progress
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 12.dp)
-                    .size(40.dp)
-                    .graphicsLayer {
-                        scaleX = scale
-                        scaleY = scale
-                        alpha = state.progress.coerceIn(0f, 1f)
-                    },
-                shape = CircleShape,
-                tonalElevation = 3.dp,
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    if (isRefreshing) {
-                        CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
-                    } else {
-                        Icon(Icons.Default.ArrowDownward, contentDescription = null)
-                    }
-                }
-            }
-        },
-        content = content,
-    )
-}
-```
+## isRefreshing from the data layer
 
-Good example 3: when the content itself is not scrollable, add `verticalScroll`, otherwise the gesture is never received.
+`onRefresh` should start work in the ViewModel, for example by setting a `MutableStateFlow<Boolean>` to `true` and launching the load. When the load finishes, success or failure, the ViewModel sets the flow back to `false`. The composable collects that flow into `isRefreshing`.
 
-```kotlin
-// Good 3: static content must also be scrollable so nested scrolling has a delta to hand over
-PullToRefreshBox(isRefreshing = isRefreshing, onRefresh = onRefresh) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState()),  // Key: make the content scrollable
-    ) {
-        ProfileHeader()
-        SettingsSection()
-    }
-}
-```
+The box shows the settling indicator while `isRefreshing` is true, even if the user's finger has lifted. When the flag becomes false, the indicator retracts. If the UI sets a local `isRefreshing = true` in `onRefresh` and never hears from the repository, a failed or cancelled load leaves the spinner on screen.
 
-## 5. Common Pitfalls
+## Duplicate requests and a stuck indicator
 
-| Myth | Fact |
-| --- | --- |
-| "Just `remember` a `refreshing` in the UI" | The indicator decouples from the real request, retracting early or spinning forever |
-| "It's safe to tap repeatedly in `onRefresh`" | If `isRefreshing` is not actually set, multiple requests can start concurrently; deduplicate in the data layer |
-| "Static pages can be pulled too" | Nested scrolling requires scrollable content; static layouts need `verticalScroll` |
-| "Refresh triggers even when the list isn't at the top" | Only the delta the child cannot consume is handed over; before reaching the top, the list scrolls first |
-| "A custom indicator doesn't need to care about state" | Without reading `state.progress` there is no following feedback, only a fixed animation |
+Duplicate requests happen when `onRefresh` launches a new load without checking whether a refresh is already running, or when the composable also starts a load from `LaunchedEffect(isRefreshing)`. Keep a single refresh entry point in the ViewModel. Ignore `refresh()` while a job is active, or cancel the previous job according to product rules.
 
-## 6. Self-Check Checklist
-
-- [ ] You can list the four main parameters of `PullToRefreshBox` and explain where `isRefreshing` should come from.
-- [ ] You can explain how nested scrolling decides "only trigger at the top", and give a scenario where the gesture fails.
-- [ ] You can write a refresh ViewModel snippet with duplicate protection, including state reset on exceptions.
-- [ ] You can use `state.progress` to customize an indicator's scale or alpha.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+A stuck indicator happens when `isRefreshing` stays true after the work ends, or when the UI never sets it true and the box cannot match the gesture to a completed cycle. Tie the flag to `try` / `finally` around the load so both success and error clear it. Collect with lifecycle awareness so a stopped screen does not keep writing UI state, and so returning to the screen still sees the current flag.

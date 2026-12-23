@@ -5,152 +5,38 @@ sidebar_label: "Image Loading Pipeline"
 description: "Explains how Coil and Glide hand network requests to OkHttp, and how memory, disk, and connection-pool caches avoid duplicate downloads and double storage."
 ---
 
-# Image Loading Pipeline
+Coil and Glide decode images for the UI. On Android they can fetch `https://` bytes through OkHttp, which then reuses connections from its pool. Memory and disk caches sit above the network so a second bind of the same URL does not download again. Configure one HTTP stack and one encoded-disk policy to avoid storing the same file twice.
 
-> Home entry: **Image Loading Pipeline — Coil / Glide reuse the OkHttp client and cache under the hood**
+## How Coil and Glide hand requests to OkHttp
 
-## 1. Key Takeaways
+Coil's Android image loader uses OkHttp as its default network engine. `ImageLoader.Builder` accepts a `Call.Factory`, so a shared `OkHttpClient` carries interceptors, timeouts, and the connection pool into image fetches. Coil maps the image URL to an OkHttp `Request`, executes the `Call`, and decodes `ResponseBody` bytes.
 
-1. Coil and Glide both ship with a default OkHttpClient; without explicitly injecting a shared instance, an app ends up with 3–4 sets of connection pools, thread pools, and DNS caches, with images and API calls each re-handshaking, which noticeably increases first-screen time.
-2. Image memory caching is handled by Coil's `MemoryCache` / Glide's `LruResourceCache`, but the disk layer is often **duplicated**: OkHttp's `Cache` and the image library's own disk cache store the same JPEG twice; the right approach is to keep only one layer.
-3. When reusing a shared client, note that image requests are high-volume and highly concurrent; you must either give images a separate, more strictly throttled Dispatcher, or lower `maxRequestsPerHost` on the shared client, otherwise API requests get squeezed into the queue.
-
-## 2. How It Works
-
-### 2.1 Integration Points of the Two Libraries
-
-| Library | Dependency | Injection |
-| --- | --- | --- |
-| Coil 2.x | `io.coil-kt:coil` | `ImageLoader.Builder(context).okHttpClient(sharedClient)` |
-| Coil 3.x | `io.coil-kt.coil3:coil` + `coil-network-okhttp` | `components { add(OkHttpNetworkFetcherFactory(callFactory = { sharedClient })) }` |
-| Glide 4.x | `com.github.bumptech.glide:okhttp3-integration` | In `AppGlideModule.registerComponents`, `registry.replace(GlideUrl, InputStream, OkHttpUrlLoader.Factory(client))` |
-
-Internally, Coil writes the result of `OkHttpNetworkFetcher` into a `SourceResult` and then hands it to a `Decoder`; Glide's `OkHttpUrlLoader` wraps `ResponseBody.byteStream()` into an `InputStream` and returns it to the engine. Both ultimately depend on OkHttp's `Response`, so **the responsibility for closing the body lies inside the image library**, which is also why custom interceptors must not arbitrarily replace the body.
-
-### 2.2 The Three Cache Layers and "Which One Should Be Turned Off"
-
-| Layer | Owner | Hit cost | Typical default |
-| --- | --- | --- | --- |
-| Memory bitmap cache | Coil `MemoryCache` / Glide `LruResourceCache` | Microseconds | Computed as a percentage of available memory |
-| Disk original-image cache | Coil `DiskCache` / Glide `DiskCache` | Milliseconds | 100–250 MB |
-| HTTP cache | OkHttp `Cache` | Milliseconds | You must set its size explicitly |
-
-Coil 2 defaults to `respectCacheHeaders = true`, meaning it honors `Cache-Control`. If you also enable OkHttp `Cache`, the same image hits the image library's disk cache first, the OkHttp cache almost never hits, and it wastes disk space for nothing. Conversely, if you keep only the OkHttp cache, the image library's disk decode cache is disabled and re-decoding costs more — the recommendation is to keep the image library's disk cache and **not** configure OkHttp `Cache` for the image client, or explicitly use `diskCache(null)`; pick one of the two.
-
-### 2.3 Concurrency and Queues
-
-An image list page may fire 30 requests at once, all to the same host (even a CDN may only have 1–2 hosts). The default `maxRequestsPerHost = 5` means the vast majority of images queue up in `readyAsyncCalls`. Coil itself has a `CoroutineDispatcher` and request deduplication (concurrent requests for the same URL are merged), and Glide also has `RequestManager`-level deduplication, but **there is no deduplication across libraries**, so "avatars loaded with Coil, detail pages loaded with Glide" is a classic source of duplicate downloads.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["App starts an image request"] --> B{"Memory cache hit"}
-    B -- "Yes" --> C["Return Bitmap directly"]
-    B -- "No" --> D{"Image library disk cache hit"}
-    D -- "Yes" --> E["Read file and decode"]
-    D -- "No" --> F["OkHttpNetworkFetcher or OkHttpUrlLoader issues the request"]
-    F --> G{"OkHttp Cache hit"}
-    G -- "Yes" --> H["Return cached response without hitting the network"]
-    G -- "No" --> I["Reuse pooled connection or create a new RealConnection"]
-    I --> J["Download image byte stream"]
-    H --> K["Decode to Bitmap"]
-    J --> K
-    K --> L["Write to image library disk cache"]
-    L --> M["Put into memory cache and notify UI"]
-    E --> M
-    C --> M
-```
-
-## 4. Code: From Problematic to Correct
-
-The style below makes the image library use a default client and the API use a different client, so the two connection pools are not shared and the disk cache stores two copies.
+Glide uses its own `HttpUrlFetcher` and `HttpURLConnection` by default. The `okhttp3-integration` library replaces that path: register `OkHttpUrlLoader.Factory` for `GlideUrl` to `InputStream`, passing the shared client. After registration, Glide network loads become OkHttp calls.
 
 ```kotlin
-// Anti-pattern: image library uses the default OkHttpClient, API uses a custom client
-val apiClient = OkHttpClient.Builder()
-    .cache(Cache(File(context.cacheDir, "http"), 50L * 1024 * 1024))
-    .build()
-
 val imageLoader = ImageLoader.Builder(context)
-    .build()          // Internally creates its own OkHttpClient with independent connection pool and cache
-
-val glide = Glide.with(context).load(url)   // Yet another, third client
+    .callFactory { okHttpClient }
+    .build()
 ```
-
-Correct approach 1: inject the shared client into Coil and explicitly disable the duplicate disk layer.
 
 ```kotlin
-// Good: share the connection pool, let the image library own the disk cache, and give OkHttp no Cache
-val sharedClient = OkHttpClient.Builder()
-    .dispatcher(
-        Dispatcher().apply {
-            maxRequests = 16          // Image concurrency can be more aggressive, but must be bounded
-            maxRequestsPerHost = 6
-        }
-    )
-    // Do not set .cache(), to avoid double-writing the same image alongside Coil's DiskCache
-    .build()
-
-val imageLoader = ImageLoader.Builder(context)
-    .okHttpClient(sharedClient)                            // Coil 2.x style
-    .respectCacheHeaders(true)                              // Honor server Cache-Control
-    .diskCache {
-        DiskCache.Builder()
-            .directory(context.cacheDir.resolve("image_cache"))
-            .maxSizeBytes(200L * 1024 * 1024)
-            .build()
-    }
-    .build()
-
-// With Coil 3.x, register the fetcher in components instead:
-// ImageLoader.Builder(context)
-//     .components { add(OkHttpNetworkFetcherFactory(callFactory = { sharedClient })) }
-//     .build()
+registry.replace(
+    GlideUrl::class.java,
+    InputStream::class.java,
+    OkHttpUrlLoader.Factory(okHttpClient)
+)
 ```
 
-Correct approach 2: replace the network stack in Glide via `AppGlideModule`, and turn off the duplicate OkHttp cache.
+Share one `OkHttpClient` across API calls and image loads unless image traffic needs different timeouts.
 
-```kotlin
-// Good: Glide reuses the same OkHttpClient globally
-@GlideModule
-class OkHttpGlideModule : AppGlideModule() {
-    override fun registerComponents(context: Context, glide: Glide, registry: Registry) {
-        // Replace the default HttpUrlConnection loader
-        registry.replace(
-            GlideUrl::class.java,
-            InputStream::class.java,
-            OkHttpUrlLoader.Factory(sharedClient)      // Share the connection pool with API calls
-        )
-    }
+## Memory, disk, and connection-pool caches
 
-    override fun isManifestParsingEnabled(): Boolean = false
-}
+The memory cache holds decoded bitmaps keyed by URL and size. A hit skips decode and network. The disk cache holds encoded bytes. A memory miss can still decode from disk without a download. OkHttp's optional `Cache` stores HTTP responses when the server sends cacheable `Cache-Control` headers. The connection pool stores live TCP or HTTP/2 connections, so a download still pays for the body but skips a new handshake.
 
-// Disable Glide's own disk cache at load time as needed, leaving the sole disk layer to the OkHttp cache
-Glide.with(context)
-    .load(url)
-    .diskCacheStrategy(DiskCacheStrategy.NONE)   // Use only OkHttp's HTTP cache
-    .into(imageView)
-```
+These layers answer different questions: memory avoids decode work, disk avoids the network for encoded bytes, HTTP cache honors origin freshness, and the pool avoids reconnects.
 
-## 5. Common Pitfalls
+## Avoiding duplicate downloads and double storage
 
-| Misconception | Reality |
-| --- | --- |
-| Giving the image library and the API one OkHttpClient each | Two sets of connection pools and thread pools, with TLS handshakes and DNS all redone; first-screen time and memory both get worse |
-| Enabling OkHttp `Cache` and the image library disk cache at the same time | The same JPEG is stored twice, doubling cache size and diluting each other's hit rate |
-| Sharing the client without separate throttling for images | 30 images will fill `maxRequests`, forcing API requests to queue in `readyAsyncCalls` |
-| Installing body-replacing interceptors on the shared client | The image library depends on the raw byte stream; replacing the body causes decode failures or OOM |
-| Assuming Coil and Glide deduplicate requests across each other | Deduplication only works within each library; loading the same URL across libraries really does download it twice |
+Give Coil or Glide a stable cache key and let that library own the encoded disk cache. If OkHttp HTTP caching is also enabled for the same image URLs, the same bytes can land in both the loader disk cache and OkHttp's cache. Prefer one encoded store: either the image library disk cache, or OkHttp's HTTP cache with the loader disk cache limited or disabled for network sources.
 
-## 6. Self-Check List
-
-- [ ] Can write the code to inject a shared `OkHttpClient` into Coil 2.x / 3.x and Glide.
-- [ ] Can explain the relationship and trade-offs among the memory cache, the image library disk cache, and the OkHttp HTTP cache.
-- [ ] Knows why enabling OkHttp `Cache` alongside the image library disk cache is not recommended.
-- [ ] Can explain why image concurrency limits need separate consideration after sharing the client.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+In-flight coalescing inside Coil or Glide prevents two simultaneous views of the same URL from starting two downloads. Reuse the shared client so those downloads also share connections. Size the memory cache for the screen, and let disk hold encoded originals for later sizes.

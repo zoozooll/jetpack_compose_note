@@ -5,173 +5,50 @@ sidebar_label: "inline / noinline / crossinline"
 description: "This guide explains what overhead inline eliminates, how non-local returns work, which compile errors noinline and crossinline each solve, and the boundaries of reified type parameters."
 ---
 
-# inline / noinline / crossinline
+The `inline` modifier asks the compiler to copy a function body, including its lambda arguments, into each call site. Inlining is a compile-time substitution. It changes both performance and control flow, and it is the only context in which a type parameter may be `reified`.
 
-> Home entry: **inline / noinline / crossinline — eliminating lambda overhead, controlling non-local returns, reified generic type parameters**
+## Overhead that `inline` eliminates
 
-## 1. Core Conclusions
+A higher-order function that is not inline must treat a lambda as a function object. Creating that object, capturing local variables, and invoking `invoke` add allocation and call overhead. For a small lambda in a tight loop, that cost can dominate the work inside the lambda.
 
-1. `inline` **copies the function body together with the lambda body to the call site**, so no `Function` object is created and there is no `invoke` call. The standard library functions `let/run/apply/also/with/repeat/forEach/map/filter` are all `inline`.
-2. `noinline` excludes the specified parameter **from inlining**, so it can be saved as a field, returned as a value, or passed to Java APIs. `crossinline` keeps the parameter inlined but **forbids bare `return`**, used when the parameter is executed inside another lambda (callbacks, `Runnable`, coroutines).
-3. `reified` can only appear on `inline` functions; it materializes the type parameter as a real type in bytecode so that `is T`, `T::class.java`, `as T`, and `enumValues<T>()` all work — something ordinary generics (type erasure) cannot do.
+When the function is `inline`, the compiler pastes the lambda body into the caller. The extra object and the extra call can disappear. The trade-off is code size: each call site receives a copy of the body. Use `inline` for small helpers whose lambdas benefit from substitution, or when inlining is required for `reified` types or non-local returns.
 
-## 2. How It Works
+## How non-local returns work
 
-### 2.1 What Actually Changes with Inlining
-
-| Dimension | Ordinary higher-order function | `inline` function |
-| --- | --- | --- |
-| Call-site output | Creates a lambda object + calls `invoke` | Function body is expanded directly; no object |
-| Cost of capturing variables | New closure per call | None |
-| Non-local return | Not allowed | Allowed; `return` returns directly from the outer function |
-| `reified` type parameters | Not supported | Supported |
-| Code size | One copy | One copy per call site |
-| Can be `open` / `override` | Yes | No |
-| Visibility restrictions | None | Public `inline` functions cannot access `private` members |
-
-The last row is often overlooked: if a `public inline fun` reads a `private` member in the same file, compilation fails with `Public-API inline function cannot access non-public-API`; you need `@PublishedApi internal` to raise visibility.
-
-### 2.2 Combinations of the Three Modifiers
-
-| Modifier | Parameter inlined? | Allows bare `return`? | Can be saved as an object? | Typical use |
-| --- | --- | --- | --- | --- |
-| None | Yes | Yes | No | `forEach`, `let`, `apply` |
-| `noinline` | No | Not applicable | Yes | Storing callbacks in fields, passing to Java methods |
-| `crossinline` | Yes | No | No | Putting into another lambda, `Handler.post` |
-| `reified` (type parameter) | — | — | — | `filterIsInstance`, `Gson.fromJson` |
-
-`noinline` and `crossinline` are not "safer" options: each corresponds to a specific compile error and should only be added when you actually hit it.
-
-### 2.3 Why Non-Local Return Works
-
-After `inline` expansion, the `return` statement inside the lambda physically lands in the caller's function body, so it returns from the **caller**. That is why `forEach { if (x) return }` can exit the outer function directly. The costs:
-
-- `break` / `continue` from `for` loops do not exist inside lambdas; you can only use `return`;
-- once the lambda is placed in another execution context (deferred execution), `return` semantics become mixed up, which is exactly what `crossinline` forbids.
-
-### 2.4 When Not to Use inline
-
-| Situation | Reason |
-| --- | --- |
-| Large function body (dozens of instructions or more) | Copied at every call site, increasing bytecode size and method count |
-| Very many call sites | Same as above; may hit the dex method-count bottleneck |
-| Needs to be overridden or used as a virtual method | `inline` functions cannot be `open` / `abstract` members |
-| Needs reflection or passing the function as an object | The parameter still ends up as an object, so the benefit is zero |
-| Contains many `try` / `finally` branches | Expansion bloats the exception table and makes breakpoints harder to set |
-
-## 3. Execution Flow Diagram
-
-```mermaid
-flowchart TD
-    A["Declare a higher-order function"] --> B{"Does the lambda parameter need to be saved or called across contexts?"}
-    B -- "Needs to be saved as an object" --> C["Add noinline to that parameter"]
-    B -- "Needs to run inside another lambda" --> D["Add crossinline to that parameter"]
-    B -- "Neither" --> E{"Need to check the type parameter?"}
-    E -- "Yes" --> F["Add inline and mark the type parameter reified"]
-    E -- "No" --> G{"Is the function body small enough and called frequently?"}
-    G -- "Yes" --> H["Add inline to eliminate object allocation"]
-    G -- "No" --> I["Do not add inline; keep code size under control"]
-    C --> J["Compiles; the parameter is no longer inlined"]
-    D --> J
-    F --> J
-    H --> J
-    I --> J
-```
-
-## 4. Code: From Problematic to Correct
-
-The three bad examples below all **fail at compile time** and map exactly to the reasons the three modifiers exist.
+A **non-local return** is a `return` inside a lambda that returns from the enclosing function, not only from the lambda. This is allowed when the lambda is passed to an inline function, because the body now sits inside that enclosing function:
 
 ```kotlin
-// Bad example 1: ordinary generic functions cannot check type parameters at runtime (type erasure)
-fun <T> filterType(list: List<Any>): List<T> =
-    list.filter { it is T }          // compile error: Cannot check for instance of erased type
-
-// Bad example 2: the lambda parameter of an inline function cannot be saved as an object
-inline fun onClickOnce(block: () -> Unit) {
-    val saved: () -> Unit = block    // compile error: inline lambda parameter cannot be saved
-}
-
-// Bad example 3: the lambda of an inline function cannot be called in another execution context
-inline fun runLater(block: () -> Unit) {
-    Handler(Looper.getMainLooper()).post {
-        block()                      // compile error: needs crossinline for this call
+fun firstPositive(values: List<Int>): Int {
+    values.forEach { value ->
+        if (value > 0) return value
     }
+    return 0
 }
 ```
 
-Good example 1: `inline` + `reified` brings the type parameter to runtime, making generic utility functions genuinely usable.
+`forEach` is inline, so `return value` returns from `firstPositive`. A `return@forEach` returns only from the lambda. In a non-inline function, a bare `return` inside a lambda is a compile error; only a labeled return is allowed.
+
+## Compile errors that `noinline` and `crossinline` solve
+
+An inline lambda parameter cannot be stored in a field, placed in a collection, or passed to a non-inline function. The compiler reports that the inline parameter cannot be used that way, because after inlining there is no function object to store. Mark the parameter `noinline` to keep it as an ordinary function value. The rest of the function may still be inlined.
 
 ```kotlin
-// reified makes T a checkable real type inside the body; both is T and as T are legal
-inline fun <reified T> List<Any>.filterType(): List<T> = filter { it is T }.map { it as T }
-
-// Enum parsing is the most typical reified use case; enumValues needs the real type
-inline fun <reified T : Enum<T>> String.toEnumOrNull(): T? =
-    enumValues<T>().firstOrNull { it.name.equals(other = this, ignoreCase = true) }
-
-fun demo(values: List<Any>): List<String> = values.filterType<String>()
+inline fun runBoth(first: () -> Unit, noinline second: () -> Unit) {
+    first()
+    schedule(second)
+}
 ```
 
-Good example 2: `noinline` excludes a callback that needs to be saved from inlining.
+A non-local `return` is illegal when the lambda is invoked from another execution context, such as a nested lambda, a local function, or a `Runnable`. The compiler reports that the inline lambda cannot be inlined there because it may contain a non-local return. Mark the parameter `crossinline` to forbid non-local returns in that lambda. The lambda may still be inlined, and callers must use `return@label` if they need to leave only the lambda.
+
+## Boundaries of `reified` type parameters
+
+A `reified` type parameter keeps the call-site type available in the inlined body. It is allowed only on a type parameter of an `inline` function. The body may then write `value is T` or `T::class`.
 
 ```kotlin
-class ClickGuard {
-    private var pending: (() -> Unit)? = null
+inline fun <reified T> Any?.isA(): Boolean = this is T
 
-    // noinline: action must be stored in a field, so it must remain an object and cannot be expanded
-    inline fun once(noinline action: () -> Unit, crossinline wrap: (() -> Unit) -> Unit) {
-        pending = action               // legal because of noinline
-        wrap { pending?.invoke() }     // wrap is crossinline: still inlined, but bare return is forbidden
-    }
-
-    fun fire() {
-        pending?.invoke()
-        pending = null
-    }
-}
+val matches = "text".isA<String>()
 ```
 
-Good example 3: `crossinline` lets a lambda go into another lambda while forbidding non-local returns.
-
-```kotlin
-// crossinline: block is still inlined, but bare return is not allowed, so it can be placed inside a Runnable
-inline fun runOnMain(crossinline block: () -> Unit) {
-    Handler(Looper.getMainLooper()).post { block() }
-}
-
-fun start() {
-    runOnMain {
-        println("tick")
-        // return would be a compile error; to end early, write return@runOnMain
-    }
-}
-
-// Contrast: with forEach (no crossinline), return exits the whole start function directly
-fun stop(list: List<Int>) {
-    list.forEach { if (it == 0) return }   // non-local return; exits stop
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Adding `inline` to every higher-order function is better | Large bodies or many call sites bloat bytecode and dex method count, with negligible benefit |
-| `return` inside an `inline` function only exits the lambda | It returns directly from the caller function — a non-local return that easily skips later cleanup logic |
-| `noinline` and `crossinline` can be added freely | Each solves a specific compile error; overuse muddies parameter semantics (especially `crossinline`, which forbids `return`) |
-| `reified` can be added to ordinary functions | Only type parameters of `inline` functions can be `reified`, otherwise compilation fails |
-| Public `inline` functions can freely access `private` members | They cannot; use `@PublishedApi internal` to raise visibility, or the expanded call site cannot access it |
-| `inline` functions can be `override` | They cannot; `inline` is mutually exclusive with `open` / `abstract` |
-
-## 6. Self-Check Checklist
-
-- [ ] Can explain the two kinds of overhead that `inline` eliminates and its cost in bytecode size.
-- [ ] Can explain how non-local returns work and why `crossinline` forbids them.
-- [ ] Can state the applicability conditions for `reified` and give an example where `is T` works.
-- [ ] Can give a compile-error scenario that requires `noinline` and one that requires `crossinline`.
-
-## Further Reading
-
-- Back to section index [Kotlin Language Basics](/docs/kotlin)
-- Back to home overview [Knowledge Base](/)
+Reification does not undo nested erasure. A runtime check that a value is a `List<String>` still cannot inspect the `String` argument, because the list's element type is erased on the JVM. `reified` also cannot be used on class type parameters. Use it for checks and class literals of the function's own type parameter, and keep the inline function small.

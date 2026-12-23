@@ -5,138 +5,49 @@ sidebar_label: "Always Close Response Bodies"
 description: "Starting from how RealConnection returns to the connection pool, explains when close is mandatory, which APIs close automatically, and how to troubleshoot connection leaks."
 ---
 
-# Always Close Response Bodies
+A successful OkHttp call leaves a `RealConnection` allocated to that exchange until the `ResponseBody` is closed. Closing the body is what returns the connection to the `ConnectionPool` for keep-alive reuse. If the body stays open, the pool fills with busy sockets and later calls wait or fail.
 
-> Home entry: **Always Close Response Bodies — use / close releases connections, otherwise the connection pool is exhausted**
+## How `RealConnection` returns to the pool
 
-## 1. Core Conclusions
+After `CallServerInterceptor` reads the response headers, the body stream still owns the connection. `Response.close()` closes that body. OkHttp then decides whether the connection is healthy and eligible for reuse. If `Connection: close` was sent, if the protocol cannot reuse the socket, or if the body was not fully consumed in a reusable way, OkHttp closes the socket instead of pooling it.
 
-1. A `ResponseBody` sits on top of an exclusive socket connection. Only after the body has been fully read or `close()` has been called is `RealConnection` returned to the connection pool; otherwise it stays "occupied" and new requests can only create new connections.
-2. The connection pool's default capacity is `maxIdleConnections = 5` and `keepAliveDuration = 5 minutes`. Leaked connections are not "idle connections" and will not be evicted, eventually manifesting as fd exhaustion, `SocketException: Too many open files`, or requests timing out while queued.
-3. `response.body.string()` / `bytes()` read to completion and close automatically, whereas `body.byteStream()`, `body.charStream()`, `body.source()`, and `response.peekBody()` **do not** close the connection; you must wrap them in `use { }` yourself.
+HTTP/2 is similar at the API level: the response body holds a stream. Closing the body releases that stream so the multiplexed connection can carry other calls.
 
-## 2. How It Works
+Until close, `ConnectionPool.idleConnectionCount()` does not include that socket. Enough leaked bodies drive idle count to zero while `connectionCount()` stays high.
 
-### 2.1 What Closing Actually Does
+## When close is mandatory
 
-`ResponseBody.close()` is implemented as `source.close()`, eventually reaching the `Exchange.bodyComplete()` / `Exchange.bodyComplete` path: it marks the connection as reusable, releases it from the active connection list in `ExchangeFinder`, and then `connectionPool.put(connection)` puts `RealConnection` back into the idle queue.
+Close the response on every path: success, HTTP error status, early return, and exception after `execute()` or inside `onResponse`. Skipping the body still requires close; otherwise the unread stream pins the connection.
 
-When not closed, `RealConnection`'s reference count never drops to zero, and `cleanupRunnable` in `ConnectionPool` does not reclaim it either—it is not an "idle connection", so it is **never evicted by the 5-minute idle timeout**.
-
-### 2.2 Closing Semantics of OkHttp Read APIs
-
-| API | Reads Body to Completion? | Closes Connection? | Recommendation |
-| --- | --- | --- | --- |
-| `body.string()` | Yes | Yes (internal `use`) | Small text, the least worry |
-| `body.bytes()` | Yes | Yes | Small binary payloads |
-| `body.byteStream()` | No | No | Large file downloads; must be wrapped in `use { }` |
-| `body.charStream()` | No | No | Streaming text reads; must use `use { }` |
-| `body.source()` | No | No | Handed to an upstream parser (such as `JsonReader`), which closes it |
-| `response.peekBody(n)` | No (only reads a buffered copy) | No | Log printing; doesn't consume the original body, but the original body still must be closed |
-| `response.close()` | — | Yes (equivalent to `body.close()`) | Fallback when abandoning the response early |
-
-### 2.3 Two Typical Leak Scenarios
-
-- **Returning after only checking the status code**: `if (response.code != 200) return Result.fail()`, where the error response body is never read. This kind of leak is the most insidious because stress testing the happy path never reveals it.
-- **An interceptor replacing the body**: after `chain.proceed()` returns a response, it constructs a new `Response` to return but never closes the original `response.body`. Logging, encryption/decryption, and mock interceptors are most prone to this.
-
-The diagnostic tool is `EventListener`: a normal call inevitably shows the `responseBodyEnd` → `connectionReleased` → `callEnd` sequence corresponding to `bodyComplete` semantics; if the logs contain only `callEnd` and lack `connectionReleased`, you can basically conclude the body was not closed.
-
-## 3. Execution Flow Diagram
-
-```mermaid
-flowchart TD
-    A["client.newCall sends request"] --> B["ExchangeFinder reuses or creates RealConnection"]
-    B --> C["Obtain Response and ResponseBody"]
-    C --> D{"How the business uses the body"}
-    D -- "string or bytes" --> E["Read to completion, auto close"]
-    D -- "byteStream or source" --> F{"Wrapped in use?"}
-    F -- "Yes" --> E
-    F -- "No" --> G["Connection stays occupied"]
-    D -- "Return after checking code only" --> G
-    G --> H["RealConnection count never returns to zero"]
-    H --> I["Cannot put back into ConnectionPool"]
-    I --> J["New requests can only create new connections"]
-    J --> K["Connection count keeps growing until fd exhaustion or queue timeout"]
-    E --> L["connectionReleased"]
-    L --> M["Put back into pool, available for reuse"]
-```
-
-## 4. Code: From Problematic to Correct
-
-The approach below returns directly on the error branch, so the error response body is never closed—the number one source of connection leaks in production.
+`body.byteStream()`, `body.charStream()`, and `body.source()` hand you a live stream. Finish reading and then close the response. Kotlin `response.use { }` closes even when the block throws.
 
 ```kotlin
-// Bad example: returning directly on non-2xx branches leaks the error body
-fun loadWrong(url: String): String? {
-    val response = client.newCall(Request.Builder().url(url).build()).execute()
-    if (!response.isSuccessful) {
-        return null          // body not closed; the connection is occupied forever
-    }
-    return response.body.string()
+client.newCall(request).execute().use { response ->
+    if (!response.isSuccessful) error("HTTP ${response.code}")
+    val text = response.body!!.string()
+    parse(text)
 }
 ```
 
-Correct approach 1: wrap the whole response in `use` regardless of success or failure.
+`enqueue()` callbacks must close inside `onResponse`. A crash in parsing without `use` is a common leak.
+
+## APIs that close automatically
+
+`ResponseBody.string()`, `bytes()`, and `byteString()` read the entire payload and close the body. After those methods, the connection can be released. Closing the `Response` again is harmless.
+
+Higher-level libraries such as Retrofit close the raw body after conversion when you use their default converters. Streaming converters and manual `Response` handling put the close duty back on your code.
+
+`Cache` and logging interceptors that peek at the body must leave a readable body for the caller or close what they consume. Application code should still close the `Response` it receives.
+
+## How to troubleshoot connection leaks
+
+OkHttp logs a warning of the form `A connection to <url> was leaked. Did you forget to close a response body?` when a leaked response is garbage-collected. Treat that log as a missed `close()`.
+
+Compare `client.connectionPool.connectionCount()` and `idleConnectionCount()` under load. A rising total with idle stuck at zero often means bodies are not closed. On Android, StrictMode and heap dumps help find retained `Response` objects.
 
 ```kotlin
-// Good example: Response implements Closeable; wrap the whole thing in use
-fun load(url: String): String? {
-    val request = Request.Builder().url(url).build()
-    return client.newCall(request).execute().use { response ->
-        if (!response.isSuccessful) {
-            // use closes the body when it ends, so returning here is safe
-            Log.w("HTTP", "code=${response.code} message=${response.message}")
-            return@use null
-        }
-        response.body.string()
-    }
-}
+val pool = client.connectionPool
+Log.d("OkHttp", "total=${pool.connectionCount()} idle=${pool.idleConnectionCount()}")
 ```
 
-Correct approach 2: when streaming to a file, nest `use` at each layer to guarantee closing on exception paths too.
-
-```kotlin
-// Good example: downloading a large file; body.byteStream must be inside use
-fun download(url: String, target: File) {
-    val request = Request.Builder().url(url).build()
-    client.newCall(request).execute().use { response ->
-        if (!response.isSuccessful) error("HTTP ${response.code}")
-        val total = response.body.contentLength()      // may be -1
-        var written = 0L
-        response.body.byteStream().use { input ->      // key: closing the input stream closes the connection
-            target.outputStream().use { output ->
-                val buffer = ByteArray(8 * 1024)
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read == -1) break
-                    output.write(buffer, 0, read)
-                    written += read
-                }
-            }
-        }
-        Log.d("HTTP", "downloaded=$written total=$total")
-    }
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Fact |
-| --- | --- |
-| Thinking the connection pool reclaims unclosed connections | Unclosed connections are "active connections", not "idle connections"; `ConnectionPool`'s idle eviction logic cannot touch them |
-| Only closing the response on the success branch | Error responses hold a socket too; the robust approach is to always use `execute().use { }` |
-| Thinking the original body need not be closed after `peekBody` | `peekBody` only copies at most `n` bytes into a new Buffer; the original body still needs `close()` |
-| Returning a new `Response` in an interceptor but forgetting to close the old body | The old body's connection leaks; logging/encryption/mock interceptors are most likely to miss this |
-| Using `response.close()` instead of reading the body to completion | It does release the connection, but closing early prevents that connection from being reused, costing an extra TCP/TLS handshake |
-
-## 6. Self-Check List
-
-- [ ] Can list the differences in closing semantics among `string` / `bytes` / `byteStream` / `source`.
-- [ ] Knows `maxIdleConnections = 5` and `keepAliveDuration = 5 minutes` are connection pool defaults, and understands leaked connections are not subject to them.
-- [ ] Can write the standard `execute().use { response -> }` template and guarantee closing on error branches too.
-- [ ] Can use the missing `connectionReleased` in `EventListener` to diagnose connection leaks.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Fix leaks by closing at the call site, not by enlarging the pool. A larger `ConnectionPool` only postpones exhaustion.

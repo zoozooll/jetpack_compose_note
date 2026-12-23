@@ -5,149 +5,40 @@ sidebar_label: "Proxies & Packet Capture"
 description: "Explains OkHttp's proxy configuration entry points, the message differences between HTTP and HTTPS proxies, and practical packet-capture tool setup on Android."
 ---
 
-# Proxies & Packet Capture
+OkHttp can send traffic through an HTTP proxy for debugging or for a required egress hop. Configure `proxy` or `proxySelector` on the client. Cleartext HTTP and HTTPS use different proxy messages. Packet-capture tools on Android also need a trusted debug CA, and certificate pinning will reject that intercepting certificate.
 
-> Home entry: **Proxies & Packet Capture — proxy(), Charles / mitmproxy debugging configuration**
+## Proxy configuration entry points
 
-## 1. Core Conclusions
-
-1. OkHttp has two proxy entry points: `proxy(Proxy)` specifies a **fixed proxy**, while `proxySelector(ProxySelector)` selects dynamically by URL; the default is `ProxySelector.getDefault()` (on Android this follows the system Wi-Fi proxy settings), and `Proxy.NO_PROXY` forces a direct connection.
-2. When HTTP goes through a proxy, the request line becomes an **absolute URI** (`GET http://host/path HTTP/1.1`); when HTTPS goes through a proxy, it first sends **`CONNECT host:443`** to establish a tunnel and then performs the handshake. Therefore the capture tool must be able to issue dynamic certificates, otherwise HTTPS content stays encrypted.
-3. Starting with Android 7.0, **user-installed CAs are no longer trusted by apps by default**, so capture must be combined with `debug-overrides` in `networkSecurityConfig`; otherwise the phone reports `Trust anchor for certification path not found`.
-
-## 2. How It Works
+`OkHttpClient.Builder.proxy(Proxy)` pins one proxy for every call. `proxySelector(ProxySelector)` asks the selector for each route; the default is `ProxySelector.getDefault()`, which reads JVM or Android system proxy settings. `proxyAuthenticator` supplies credentials after a `407` challenge. `OkHttpClient.newBuilder()` can attach a debug proxy while sharing the production pool settings.
 
 ```kotlin
-fun proxy(proxy: Proxy?): Builder                        // null is equivalent to NO_PROXY
-fun proxySelector(proxySelector: ProxySelector): Builder
-fun proxyAuthenticator(authenticator: Authenticator): Builder   // handles 407
-```
-
-Priority among the three: **an explicit `proxy()` takes precedence over `proxySelector()`**; only when neither is set is the system default used.
-
-Proxy types and behavior differences:
-
-| Configuration | Message Shape | Use Case |
-| --- | --- | --- |
-| `Proxy.NO_PROXY` | Direct connection, bypassing any proxy | Intranet direct access, avoiding the system proxy |
-| `Proxy(Type.HTTP, InetSocketAddress)` | HTTP uses an absolute URI; HTTPS uses a `CONNECT` tunnel | Charles / mitmproxy / Fiddler |
-| `Proxy(Type.SOCKS)` | SOCKS5 handshake; OkHttp does not perform SOCKS authentication | Some corporate networks, SSH tunnels |
-| Custom `ProxySelector` | Choose a proxy or direct connection per URL | Proxy only business domains, skipping intranet and localhost |
-
-Default ports of common capture tools:
-
-| Tool | Default Port | Notes |
-| --- | --- | --- |
-| Charles | 8888 | Enable SSL Proxying and add a `*:443` rule |
-| mitmproxy | 8080 | Provides the `mitm.it` root certificate installation page |
-| Fiddler | 8888 | Common on Windows; rules are configured under Tools → Options |
-| Android emulator to host | 10.0.2.2 | 10.0.3.2 for Genymotion |
-
-## 3. Execution Flow Diagram
-
-```mermaid
-sequenceDiagram
-    participant App as App process
-    participant P as Capture proxy
-    participant S as Target server
-
-    App->>P: CONNECT api.example.com:443
-    P-->>App: 200 Connection Established
-    App->>P: TLS ClientHello with SNI
-    P->>P: Dynamically issue a certificate for the domain using a self-signed root CA
-    P-->>App: Forged certificate chain
-    App->>App: TrustManager validation passes via networkSecurityConfig
-    App->>P: Encrypted HTTP request
-    P->>S: Decrypt and forward the real request
-    S-->>P: Real response
-    P-->>App: Re-encrypt and return
-```
-
-Every link in this diagram can break: a failing `CONNECT` means the proxy address is wrong, a rejected certificate means trust configuration is missing, and a handshake failure means certificate pinning is enabled.
-
-## 4. Code: From Problematic to Correct
-
-Bad example: hard-coding the proxy into the shared `OkHttpClient` singleton, so release builds carry it too, and cleartext traffic is allowed for everything.
-
-```kotlin
-// Bad example: unconditional packet-capture configuration
-object Api {
-    val client = OkHttpClient.Builder()
-        .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("192.168.1.10", 8888)))
-        // Release users are also pointed at this intranet address, and all requests fail
-        .build()
-}
-```
-
-Good example 1: configure the proxy only in the debug build variant, and use a `ProxySelector` so intranet and localhost addresses connect directly.
-
-```kotlin
-// Good example 1: debug-only proxy; business domains go through the proxy, local addresses connect directly
-fun buildClient(): OkHttpClient {
-    val builder = OkHttpClient.Builder()
-
-    if (BuildConfig.DEBUG) {
-        val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("10.0.2.2", 8888))
-        builder.proxySelector(object : ProxySelector() {
-            override fun select(uri: URI): List<Proxy> {
-                val host = uri.host.orEmpty()
-                // Local integration and intranet services don't need capture; direct connections are faster
-                return if (host == "localhost" || host.startsWith("10.")) {
-                    listOf(Proxy.NO_PROXY)
-                } else {
-                    listOf(proxy)
-                }
-            }
-
-            override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) = Unit
-        })
-    }
-
-    return builder.build()
-}
-```
-
-Good example 2: when proxy authentication (`407`) is required, explicitly provide `proxyAuthenticator`, and allow user certificates to be trusted in debug builds.
-
-```kotlin
-// Good example 2: proxy with authentication
-val client = OkHttpClient.Builder()
-    .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", 8080)))
-    .proxyAuthenticator(object : Authenticator {
-        override fun authenticate(route: Route?, response: Response): Request? {
-            // Only 407 Proxy Authentication Required reaches here
-            if (response.code != 407) return null
-            val credential = Credentials.basic("mitm", "mitm", Charsets.UTF_8)
-            return response.request.newBuilder()
-                .header("Proxy-Authorization", credential)
-                .build()
-        }
-    })
+val debugClient = productionClient.newBuilder()
+    .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("10.0.2.2", 8888)))
     .build()
 ```
 
-A proxy alone is not enough: since Android 7.0, user-installed CAs are not in the app's default trust chain. You need to add `debug-overrides` in `res/xml/network_security_config.xml` with `<certificates src="user" />` inside it, then reference `android:networkSecurityConfig` on the `<application>` element in `AndroidManifest`. This configuration only takes effect in debuggable builds; release builds are unaffected.
+On the Android emulator, `10.0.2.2` reaches the host machine. A physical device needs the capture tool's LAN address.
 
-When capturing on a physical device over USB, use `adb reverse tcp:8888 tcp:8888` to forward the device port to your computer, then set the proxy address to `127.0.0.1:8888`; no shared network segment is needed.
+## HTTP proxy versus HTTPS proxy messages
 
-## 5. Common Pitfalls
+For `http://` URLs, OkHttp sends the request to the proxy with an absolute URI, for example `GET http://example.com/notes HTTP/1.1`, plus a `Host` header. The proxy forwards that request and returns the origin response.
 
-| Misconception | Fact |
-| --- | --- |
-| Modifying the proxy on an already built client | `OkHttpClient` is immutable; you must rebuild with `newBuilder()`. Directly changing fields won't even compile |
-| Forgetting that Android 7+ doesn't trust user certificates | Need to enable `debug-overrides` in `networkSecurityConfig` and trust `src="user"` |
-| Leaving certificate pinning enabled during capture | The pinned public key differs from the proxy's forged certificate, inevitably causing `Certificate pinning failure`; disable pinning in debug builds |
-| Entering the computer's LAN IP in the emulator | The emulator reaches the host via `10.0.2.2`; `127.0.0.1` points to the emulator itself |
-| Using `http://` to connect directly to the proxy port for HTTPS requests | HTTPS must first send `CONNECT host:443` to establish a tunnel, and the capture tool must enable SSL Proxying |
-| Assuming HTTP/2 capture always works | Some tools have limited `h2` support; you can restrict `protocols` to `HTTP_1_1` on the debug client |
+For `https://` URLs, OkHttp first sends `CONNECT example.com:443 HTTP/1.1` to the proxy. After `200 Connection Established`, OkHttp runs TLS through that tunnel. The proxy sees the host and port, and it sees ciphertext unless it terminates TLS with a generated certificate. That intercepting mode is what Charles and mitmproxy use for HTTPS inspection.
 
-## 6. Self-Check List
+`Proxy.Type.SOCKS` is a different hop: the SOCKS handshake replaces HTTP `CONNECT`.
 
-- [ ] Can state the priority of `proxy()` and `proxySelector()`, and the meaning of `Proxy.NO_PROXY`.
-- [ ] Can explain why HTTPS through an HTTP proxy must first send `CONNECT host:443`.
-- [ ] Can configure a proxy in the debug build variant while ensuring release builds carry no proxy configuration.
-- [ ] Knows that Android 7+ capture requires `debug-overrides` in `networkSecurityConfig`.
+## Packet-capture setup on Android
 
-## Further Reading
+Install the capture tool on the development machine, set the device Wi-Fi proxy to that machine's IP and port, and install the tool's CA certificate. On Android 7 and later, user CAs are untrusted by default for apps that target API 24+. Add a debug-only Network Security Config that trusts user certificates, or install the CA as a system certificate on a rooted or emulator image.
 
-- Back to [Knowledge Base overview](/docs/)
+```xml
+<network-security-config>
+    <debug-overrides>
+        <trust-anchors>
+            <certificates src="user" />
+        </trust-anchors>
+    </debug-overrides>
+</network-security-config>
+```
+
+Disable `CertificatePinner` in debug builds; pins reject the capture tool's substitute certificate. Keep pinning and user-CA trust out of release builds. After capture, confirm `response.handshake` shows the expected peer when the proxy is removed.

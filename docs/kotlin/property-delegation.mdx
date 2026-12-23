@@ -5,184 +5,69 @@ sidebar_label: "Property Delegation"
 description: "Explains the three thread-safety modes of lazy, the callback timing of observable and vetoable, and a complete implementation of a custom ReadWriteProperty."
 ---
 
-# Property Delegation
+Property delegation lets a property forward its getter, and optionally its setter, to another object. The `by` keyword connects the property to a **delegate**. Kotlin ships `lazy`, `Delegates.observable`, and `Delegates.vetoable`, and you can implement the same contract yourself.
 
-> Home entry: **Property Delegation — by lazy, Delegates.observable / vetoable, ReadWriteProperty**
+## Three thread-safety modes of `lazy`
 
-## 1. Key Takeaways
+`lazy` computes a `val` on first read and then stores the result. The second argument selects a `LazyThreadSafetyMode`:
 
-1. `by lazy` only works for `val`, defaults to `LazyThreadSafetyMode.SYNCHRONIZED` (double-checked locking), and runs the initialization block only on first access, caching the result.
-2. `Delegates.observable` calls back **after each assignment** (it cannot prevent the write); `Delegates.vetoable` calls back **before the assignment** and decides whether the write actually happens based on the returned `Boolean`.
-3. A custom delegate must implement `getValue` / `setValue` of `ReadWriteProperty<in R, T>`; the `operator` keyword is provided by the interface, and the delegate object gets an extra `thisRef` parameter pointing to the instance that owns the property.
-
-## 2. How It Works
-
-### Delegation Compilation Rules
-
-In `val x by lazy { ... }`, `lazy` returns a `Lazy<T>` that already implements `getValue(thisRef, property)`, so it can be delegated to. The compiler-generated property access is equivalent to:
-
-```kotlin
-private val x$delegate = lazy { ... }
-val x: T get() = x$delegate.getValue(this, ::x)
-```
-
-For `var`, it additionally generates `x$delegate.setValue(this, ::x, value)`. This explains three restrictions: `val` can only use delegates that provide `getValue`; `var` requires both `getValue` and `setValue`; the delegate expression is evaluated once, only **before the first access to the property** (for `val`).
-
-### The Three Thread-Safety Modes of lazy
-
-| Mode | Locking | Initialization block executions | Use case |
-| --- | --- | --- | --- |
-| `SYNCHRONIZED` (default) | Synchronized lock, double-checked | Exactly once | Expensive singletons shared across threads |
-| `PUBLICATION` | Lock-free, allows concurrent executions | Possibly multiple, but only the first result is cached | Pure computation with no side effects during initialization |
-| `NONE` | No locking at all | Possibly multiple under concurrency | Guaranteed single-threaded access, e.g. main-thread UI state |
-
-Performance-wise, `NONE` is fastest; `SYNCHRONIZED` has the cost of a volatile read plus locking on first access; `PUBLICATION` uses CAS to ensure only one result is published.
-
-### Differences Between observable and vetoable
-
-| Feature | `Delegates.observable(init)` | `Delegates.vetoable(init)` |
+| Mode | First-read behavior | When to use |
 | --- | --- | --- |
-| Callback timing | **After** the new value is written to the property | **Before** the new value is written to the property |
-| Callback signature | `(property, oldValue, newValue) -> Unit` | `(property, oldValue, newValue) -> Boolean` |
-| Can veto the write | No | Yes; returning `false` discards the assignment |
-| Does the initial value trigger the callback | No; `init` is only the initial value | No |
-| Typical use | Logging, syncing to other state | Validation, range restriction |
-
-Neither of them calls back on the initializing assignment — this is the easiest thing to trip over.
-
-### Which Interface Should a Custom Delegate Implement?
-
-| Interface | Methods to implement | Use case |
-| --- | --- | --- |
-| `ReadOnlyProperty<in R, out T>` | `getValue(thisRef, property)` | Read-only properties |
-| `ReadWriteProperty<in R, T>` | `getValue` + `setValue` | Read-write properties |
-| `provideDelegate` | Returns the delegate instance; can do extra validation | Needs to check property names etc. at compile/initialization time |
-
-## 3. Execution Flowchart
-
-```mermaid
-flowchart TD
-    A["Access property x"] --> B{"Is the delegate type lazy?"}
-    B -- "Yes" --> C{"Already initialized?"}
-    C -- "Yes" --> D["Return the cached value directly, no locking cost"]
-    C -- "No" --> E["Lock according to thread mode and run the initialization block"]
-    E --> F["Store the result and mark as initialized"]
-    F --> D
-    B -- "No" --> G{"Is it a var being assigned?"}
-    G -- "No" --> H["Call getValue to return the current value"]
-    G -- "Yes" --> I["Call the vetoable callback before setValue"]
-    I --> J{"Does the callback return true?"}
-    J -- "Yes" --> K["Write the field and trigger the observable callback"]
-    J -- "No" --> L["Discard the assignment; the field keeps the old value"]
-```
-
-## 4. Code: From Problematic to Correct
-
-Anti-pattern: hand-written lazy loading and setter validation; lots of boilerplate and easy to miss thread safety.
+| `SYNCHRONIZED` | One thread runs the initializer; others wait on a lock. This is the default. | Shared properties that may be read from several threads. |
+| `PUBLICATION` | Several threads may run the initializer; the first published value wins and the others are discarded. | Initializers that are cheap, side-effect free, and safe to run more than once. |
+| `NONE` | No lock and no coordination. | Access confined to a single thread. |
 
 ```kotlin
-// Anti-pattern: hand-written double-null check forces a nullable field and !! all over the call sites
-class ImageLoader {
-    private var _config: Config? = null
+val config by lazy { loadConfig() }
+val cache by lazy(LazyThreadSafetyMode.PUBLICATION) { buildCache() }
+val local by lazy(LazyThreadSafetyMode.NONE) { expensiveLocal() }
+```
 
-    val config: Config
-        get() {
-            if (_config == null) {           // checking and assigning is not atomic
-                _config = Config.create()    // will be created multiple times under multithreading
-            }
-            return _config!!
-        }
+`SYNCHRONIZED` is the safe default for shared state. `PUBLICATION` can reduce contention, but duplicate initialization is allowed, so the lambda must not assume it runs once. `NONE` is the fastest option and is incorrect if two threads can race on the first read.
+
+## Callback timing of `observable` and `vetoable`
+
+`Delegates.observable` and `Delegates.vetoable` wrap a `var`. Both receive the property metadata, the old value, and the proposed new value. They differ in **when** the callback runs and whether it can reject the write.
+
+`observable` assigns first, then calls the lambda. The property already holds the new value when the callback runs. Use it for logging, derived updates, or notifications after a successful change.
+
+`vetoable` calls the lambda **before** the assignment. The lambda returns `Boolean`. `true` accepts the new value; `false` keeps the old value. The callback therefore sees a proposed change, not a completed one.
+
+```kotlin
+var title: String by Delegates.observable("Untitled") { _, old, new ->
+    println("$old -> $new")
 }
 
-// Anti-pattern: hand-written setter validation separates validation from the property declaration, easy to miss
-class Range {
-    private var _value: Int = 0
-    var value: Int
-        get() = _value
-        set(v) {
-            if (v in 0..100) _value = v      // validation scattered inside the setter
-        }
+var retries: Int by Delegates.vetoable(0) { _, _, new ->
+    new in 0..5
 }
 ```
 
-Pattern 1: `by lazy` for lazy loading, `Delegates.vetoable` for write validation.
+Do not treat `observable` as a validator: the write has already happened. Do not treat `vetoable` as an after-change hook: a rejected write never updates the property.
+
+## A complete custom `ReadWriteProperty`
+
+A `val` needs `ReadOnlyProperty`. A `var` needs `ReadWriteProperty`. Both expose `getValue`; the writable form also exposes `setValue`. Each operator receives the owner instance and a `KProperty` describing the delegated property.
 
 ```kotlin
-class ImageLoader {
-    // SYNCHRONIZED by default, guaranteeing a single creation and safe publication to multiple threads
-    val config: Config by lazy { Config.create() }
+import kotlin.properties.ReadWriteProperty
+import kotlin.reflect.KProperty
 
-    // Use NONE when access is guaranteed to be on the main thread only, saving lock overhead
-    val cache: MutableMap<String, ByteArray> by lazy(LazyThreadSafetyMode.NONE) {
-        mutableMapOf()
-    }
-}
-
-class Range {
-    // vetoable calls back before the write; returning false discards the assignment
-    var value: Int by Delegates.vetoable(0) { _, old, new ->
-        // The return value decides whether to write: reject out-of-range values, keeping old
-        new in 0..100
-    }
-}
-
-fun main() {
-    val r = Range()
-    r.value = 50
-    r.value = 200   // returns false, assignment discarded, the field remains 50
-    println(r.value)
-}
-```
-
-Pattern 2: `observable` for linked side effects, custom `ReadWriteProperty` to encapsulate a validating delegate.
-
-```kotlin
-class FormState {
-    // observable calls back after assignment, good for syncing changes to other fields
-    var nickname: String by Delegates.observable("") { _, old, new ->
-        println("nickname: $old -> $new")
-        dirty = true          // linked side effect
-    }
-
-    var dirty: Boolean = false
-}
-
-// Custom delegate: encapsulates "non-blank + whitelist" validation into a reusable component
-class NotBlankString : ReadWriteProperty<Any?, String> {
+class TrimmedString : ReadWriteProperty<Any?, String> {
     private var stored: String = ""
 
     override fun getValue(thisRef: Any?, property: KProperty<*>): String = stored
 
     override fun setValue(thisRef: Any?, property: KProperty<*>, value: String) {
-        require(value.isNotBlank()) { "${property.name} must not be blank" }
-        stored = value
+        stored = value.trim()
     }
 }
 
 class Profile {
-    var name: String by NotBlankString()
-    var city: String by NotBlankString()
+    var displayName: String by TrimmedString()
 }
 ```
 
-## 5. Common Pitfalls
+`getValue` returns the current stored text. `setValue` trims the incoming string before storing it. The compiler rewrites `profile.displayName` and `profile.displayName = "  Ari  "` into those two calls. Keep delegate state private, honor the declared property type, and avoid hidden work in `getValue` that callers would not expect from a property read.
 
-| Misconception | Fact |
-| --- | --- |
-| `by lazy` can be used on `var` | Only `val`; `var` requires `getValue` + `setValue`, while `Lazy` only provides a getter |
-| `observable` can intercept invalid assignments | It calls back **after** assignment; use `vetoable` to intercept, and its callback must return `Boolean` |
-| The initializing assignment also triggers the observable callback | No; `init` in `Delegates.observable(init)` is only the initial value, and the callback fires on the first assignment |
-| The `lazy` initialization block runs only once in every mode | `PUBLICATION` and `NONE` may execute multiple times under concurrency; only the first result is cached |
-| Custom delegates do not need the `operator` keyword | The `ReadWriteProperty` interface already declares `operator`, so there is no need to repeat it; only custom classes writing methods directly need `operator` |
-| The delegate object is recreated on every property access | The delegate expression is evaluated once at property initialization and cached (the expression on the right of `by` runs only once) |
-
-## 6. Self-Check Checklist
-
-- [ ] Can describe the locking strategy and use cases of the three `lazy` thread-safety modes, and explain when `NONE` is safe.
-- [ ] Can write a complete example of `vetoable` blocking an invalid assignment and explain the role of the callback return value.
-- [ ] Can explain why `Delegates.observable` cannot be used for validation and at which step its callback runs.
-- [ ] Can implement a `ReadWriteProperty` and explain the purpose of both the `thisRef` and `KProperty` parameters.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Use `lazy` for one-time initialization, `observable` for after-change reactions, `vetoable` for validation, and a custom `ReadWriteProperty` when storage, conversion, or access rules do not match those built-in delegates.

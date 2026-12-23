@@ -5,164 +5,47 @@ sidebar_label: "MockWebServer Testing"
 description: "Use okhttp3 mockwebserver's MockResponse and SocketPolicy to construct timeouts, disconnects, and error codes, reliably covering exception branches in the OkHttp client."
 ---
 
-# MockWebServer Testing
+MockWebServer is a local HTTP server for client tests. In OkHttp 4.x the artifact is `com.squareup.okhttp3:mockwebserver` and the package is `okhttp3.mockwebserver`. Enqueue `MockResponse` values, point the client at `server.url()`, and use `SocketPolicy` plus delays to force timeouts, disconnects, and error codes.
 
-> Home entry: **MockWebServer Testing — locally simulate responses, timeouts, and error codes to cover network branches**
+## MockResponse for bodies, headers, and error codes
 
-## 1. Core Conclusions
-
-1. `MockWebServer` starts a real HTTP server on a random local port and returns `server.url("/")`. The client goes through the complete, real OkHttp pipeline—interceptors, serialization, and retries are all exercised—making it closer to production than mocking at the API layer.
-2. Each `enqueue` of a `MockResponse` serves only a single request. When the queue is empty, `QueueDispatcher` blocks and waits, so the test **hangs instead of failing**; therefore assertions must also check `server.requestCount`.
-3. Branches such as timeouts, disconnects, and handshake failures are produced with `SocketPolicy` and `setBodyDelay` / `setHeadersDelay`. No real network outage is needed, and execution time stays in the millisecond range.
-
-## 2. How It Works
-
-### 2.1 Dependency and the Two API Shapes
-
-OkHttp 4.x uses `com.squareup.okhttp3:mockwebserver`, where `MockResponse` is a mutable object (`setResponseCode`, `setBody`):
+Create a `MockWebServer`, `enqueue` responses, then `start()`. Each client call consumes the next queued response. `setResponseCode` sets the status. `setBody` sets the payload. `addHeader` sets headers. After the call, `takeRequest()` returns a `RecordedRequest` so the test can assert method, path, and body. Shut the server down in teardown; an instance is not reused after `shutdown()`.
 
 ```kotlin
-testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
-```
+val server = MockWebServer()
+server.enqueue(
+    MockResponse()
+        .setResponseCode(500)
+        .setBody("{\"error\":\"unavailable\"}")
+)
+server.start()
 
-OkHttp 5.x moves to the `mockwebserver3` package, `MockResponse` becomes a Builder (`MockResponse.Builder().code(200).body("{}").build()`), and JUnit support is split into `mockwebserver3-junit4` / `mockwebserver3-junit5`. The two APIs are incompatible, so tests must be updated together when upgrading.
-
-### 2.2 Common Capabilities Comparison
-
-| Test Purpose | MockWebServer Configuration | Client-side Assertion |
-| --- | --- | --- |
-| Normal JSON response | `MockResponse().setResponseCode(200).setBody("{}")` | Fields of the parsed object |
-| Business error code | `setResponseCode(422).setBody("{\"code\":1001}")` | Branch logic and error message |
-| Read timeout | `.setBodyDelay(2, TimeUnit.SECONDS)` + client `readTimeout(300ms)` | Throws `SocketTimeoutException` |
-| Server does not respond | `.setSocketPolicy(SocketPolicy.NO_RESPONSE)` | Throws `SocketTimeoutException` |
-| Disconnect immediately after connecting | `.setSocketPolicy(SocketPolicy.DISCONNECT_AT_START)` | Throws `IOException` / triggers retry |
-| Disconnect in the middle of the response body | `.setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)` | Throws `IOException` while reading the body |
-| Slow transfer | `.throttleBody(64, 100, TimeUnit.MILLISECONDS)` | Download progress and timeout behavior |
-| Verify the request | `server.takeRequest()` | `method`, `path`, `headers`, `body` |
-
-`SocketPolicy` is an enum. Besides the cases above, it also includes `KEEP_OPEN`, `DISCONNECT_AT_END`, `UPGRADE_TO_SSL_AT_END`, `FAIL_HANDSHAKE`, and `SHUTDOWN_INPUT_AT_END`, used for long-lived connections, TLS upgrades, handshake failures, and similar scenarios.
-
-### 2.3 Why Assert requestCount
-
-By default, `QueueDispatcher` blocks via `dispatchBlock.take()` when the queue is empty, rather than returning 500. If the code under test retries (for example, replaying after a 503), the second request waits there forever, and after the test times out it only reports "test timed out", making the root cause hard to locate. Asserting `server.requestCount == 2` turns "how many times it retried" into an explicit contract.
-
-## 3. Execution Flow Diagram
-
-```mermaid
-sequenceDiagram
-    participant T as Test method
-    participant M as MockWebServer
-    participant C as OkHttpClient
-    participant S as Code under test
-    T->>M: enqueue MockResponse 200 and JSON
-    T->>M: enqueue MockResponse 503
-    M-->>T: url is the local random port
-    T->>S: call repository method with baseUrl
-    S->>C: newCall sends request
-    C->>M: GET local path
-    M-->>C: first call returns 200
-    C-->>S: Response parsed normally
-    S->>C: retry triggers a second request
-    C->>M: GET local path
-    M-->>C: second call returns 503
-    C-->>S: throws HttpException or returns error
-    T->>M: takeRequest verifies path and header
-    T->>M: assert requestCount equals 2
-    T->>M: shutdown
-```
-
-## 4. Code: From Problematic to Correct
-
-The approach below relies on the real network and `Thread.sleep`; it is unstable and cannot test exception branches.
-
-```kotlin
-// Bad example: hits a real domain + sleeps to wait; cannot cover timeouts or error codes
-@Test
-fun loadWrong() = runBlocking {
-    val repo = UserRepository(OkHttpClient())
-    val user = repo.fetch("https://api.example.com/user/1")
-    Thread.sleep(1000)                       // Guess async completion by waiting
-    assertNotNull(user)                      // Fails randomly when offline or rate-limited
+val client = OkHttpClient()
+val request = Request.Builder().url(server.url("/notes")).build()
+client.newCall(request).execute().use { response ->
+    assertEquals(500, response.code)
 }
+server.shutdown()
 ```
 
-Correct approach 1: use MockWebServer to cover the "read timeout" branch.
+A `Dispatcher` can choose the response from the request path when a queue is too rigid.
+
+## SocketPolicy for timeouts and disconnects
+
+`MockResponse.socketPolicy` controls the socket. `NO_RESPONSE` reads the request and never writes a reply, which trips `readTimeout`. `DISCONNECT_AT_START` closes before HTTP, which surfaces as a connect or protocol I/O failure. `DISCONNECT_AFTER_REQUEST` closes after the request and before the response. `DISCONNECT_DURING_RESPONSE_BODY` writes half the body, then closes. `STALL_SOCKET_AT_START` accepts the socket and sends nothing.
+
+`throttleBody` slows the response. `setBodyDelay` and `setHeadersDelay` postpone bytes. Pair those delays with short client timeouts so the test finishes quickly.
 
 ```kotlin
-// Good example: delayed body + short read timeout reliably reproduces SocketTimeoutException
-class TimeoutTest {
-    private val server = MockWebServer()
+server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
 
-    @Before fun setUp() = server.start()
-    @After fun tearDown() = server.shutdown()
-
-    @Test
-    fun readTimeout_throwsSocketTimeout() {
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setBody("""{"id":1}""")
-                .setBodyDelay(2, TimeUnit.SECONDS)     // response headers sent first, body delayed by 2 seconds
-        )
-
-        val client = OkHttpClient.Builder()
-            .readTimeout(300, TimeUnit.MILLISECONDS)   // far shorter than the delay
-            .retryOnConnectionFailure(false)           // disable automatic retries to avoid an extra request
-            .build()
-
-        val request = Request.Builder().url(server.url("/user/1")).build()
-        val error = assertFailsWith<SocketTimeoutException> {
-            client.newCall(request).execute().use { it.body.string() }
-        }
-        assertTrue(error.message!!.contains("timeout"))
-    }
-}
+val timeoutClient = client.newBuilder()
+    .readTimeout(200, TimeUnit.MILLISECONDS)
+    .build()
 ```
 
-Correct approach 2: use multiple `enqueue` calls to verify the retry count and request contents.
+## Covering client exception branches
 
-```kotlin
-// Good example: first 503, second 200; verify backoff retry actually happens and only once
-@Test
-fun retryOnce_on503() = runBlocking {
-    server.enqueue(MockResponse().setResponseCode(503).setBody("busy"))
-    server.enqueue(MockResponse().setResponseCode(200).setBody("""{"id":1,"name":"tom"}"""))
+Write one test per branch the production client handles: success, HTTP 404 and 500, `SocketTimeoutException` from `NO_RESPONSE`, disconnect mid-body, and TLS failure with `FAIL_HANDSHAKE` on an HTTPS MockWebServer. Assert both the exception type and any retry or UI state. Keep the real `OkHttpClient` configuration, including interceptors, so the test exercises the same stack as production.
 
-    val client = OkHttpClient.Builder().retryOnConnectionFailure(false).build()
-    val repo = UserRepository(client, baseUrl = server.url("/").toString())
-
-    val user = repo.fetchWithRetry(id = 1)          // internally retries once on 503
-
-    assertEquals("tom", user.name)
-    assertEquals(2, server.requestCount)            // key assertion: only retried once
-
-    val first = server.takeRequest()
-    val second = server.takeRequest()
-    assertEquals("/user/1", first.path)
-    assertEquals("application/json", first.getHeader("Accept"))
-    assertEquals(second.path, first.path)
-    // Idempotency convention: multiple retries of the same business operation must reuse the same request identifier
-    assertEquals(first.getHeader("X-Request-Id"), second.getHeader("X-Request-Id"))
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Fact |
-| --- | --- |
-| Treating MockWebServer as a "fake API layer" and only testing the happy path | Its real value is precisely the exception branches built with `SocketPolicy` and delays; the happy path is faster with a fake implementation |
-| Forgetting `shutdown()` | Ports and threads are not released, interfering with each other when multiple test classes run in parallel or repeatedly |
-| Enqueueing fewer responses than actual requests | When the queue is empty the server blocks and waits, so the test shows up as a timeout rather than a clear failure |
-| Using `setBodyDelay` to produce a "connection timeout" | It delays the body and triggers `readTimeout`; connection timeouts require `SocketPolicy.NO_RESPONSE` or an unreachable address |
-| Continuing to use `setResponseCode` in OkHttp 5 | 5.x has moved to `mockwebserver3` and switched to the `MockResponse.Builder()` chainable API |
-
-## 6. Self-Check List
-
-- [ ] Can write the Gradle dependency coordinates for `mockwebserver` and the `@Before` / `@After` lifecycle.
-- [ ] Can reproduce read timeouts using `setBodyDelay` and `SocketPolicy.NO_RESPONSE` respectively.
-- [ ] Can use `takeRequest()` to verify path, header, and body, and assert `requestCount`.
-- [ ] Knows that the test blocks when the queue is empty, and the package name and Builder API changes in OkHttp 5.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Use `server.url("/path")` as the base URL. For HTTPS, call `server.useHttps` with a handshake certificate from `okhttp-tls` and trust that certificate on the test client.

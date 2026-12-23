@@ -5,179 +5,52 @@ sidebar_label: "Image Loading"
 description: "Explains the two paths for local resources and network images, contentScale's cropping rules, and Coil's placeholder, error state, and crossfade configuration."
 ---
 
-# Image Loading
+Compose draws images with `Image` or with a `Painter` inside another composable. Local drawables and bitmaps are available immediately through `painterResource`. Network images need a loading library; Coil's `AsyncImage` is the usual Compose integration. Both paths share `contentScale`, which decides how pixels map into the layout bounds.
 
-> Homepage entry: **Image Loading — Image + painterResource, Coil AsyncImage, contentScale, crossfade**
+## Local resources and network images
 
-## 1. Key Takeaways
-
-1. Local resources use `Image(painter = painterResource(R.drawable.x), ...)`, which decodes synchronously and **does not support placeholders or error states**; network and local files are both handled by Coil's `AsyncImage`, which encapsulates requests, caching, sampling, and lifecycle.
-2. `contentScale` decides "how to handle a mismatch between image size and container size"; the default `ContentScale.Fit` leaves blank space. Avatars and thumbnails almost always use `ContentScale.Crop` + a fixed `aspectRatio`, otherwise the layout jumps with the image's aspect ratio.
-3. `crossfade(true)` only solves "the image appears too abruptly"; the real experience problem is **placeholder dimensions**: without a fixed container size, the placeholder and the real image differ in size and cause a jump. Container size should be decided by the layout, not by the image.
-
-## 2. How It Works
-
-### The two loading paths
-
-| Dimension | `painterResource` | Coil `AsyncImage` |
-| --- | --- | --- |
-| Data source | `drawable` / `mipmap` / vector drawables | URL, `Uri`, `File`, `ByteArray`, `Drawable` |
-| Decoding timing | Synchronous decode during composition (vector drawables are lighter) | Asynchronous in a coroutine, does not block composition |
-| Memory cache | Relies on the `Drawable` cache | `MemoryCache` + `DiskCache` |
-| Placeholder / error state | Not supported; you have to build it yourself | `placeholder` / `error` / `fallback` |
-| Sampling by container size | Not supported | Supported; computed automatically from `Modifier.size` |
-| Use for | Icons, static illustrations, vector drawables | All images that come from the network |
-
-Key point: bitmaps loaded by `painterResource` are **decoded into memory at their original resolution**; a 2000×2000 cover image occupies the full memory even if it is only displayed at 100dp. Large images must go through Coil, or be pre-scaled in `drawable-nodpi`.
-
-### contentScale cropping rules
-
-| Value | Behavior | Typical scenario |
-| --- | --- | --- |
-| `ContentScale.Fit` (default) | Scales proportionally until fully visible; may leave blank space | Charts, long image previews |
-| `ContentScale.Crop` | Scales proportionally to fill the container and crops the overflow | Avatars, cover thumbnails |
-| `ContentScale.FillBounds` | Stretches non-proportionally to fill; distorts | Rarely used |
-| `ContentScale.Inside` | Only shrinks when the image is larger than the container; never enlarges | Cases where small images must not be blurry |
-| `ContentScale.None` | Original size, centered | Pixel-level previews |
-| `ContentScale.FillWidth` / `FillHeight` | Fills one dimension and scales the other proportionally | Banner images |
-
-### Key parameters of AsyncImage
-
-| Parameter | Type | Description |
-| --- | --- | --- |
-| `model` | `Any?` | Image source; you can pass a URL string or an `ImageRequest` directly |
-| `contentDescription` | `String?` | Accessibility description; pass `null` for decorative images |
-| `placeholder` / `error` / `fallback` | `Painter?` | Shown while loading / on failure / when `model` is null |
-| `contentScale` | `ContentScale` | Same as `Image` |
-| `alpha` / `colorFilter` | `Float` / `ColorFilter?` | Opacity and tinting |
-| `onState` | `(AsyncImagePainter.State) -> Unit` | Observe Loading / Success / Error |
-
-`crossfade` is not a direct parameter of `AsyncImage`; instead it is enabled in `ImageRequest.Builder(context).crossfade(true)`. With a string model you cannot configure crossfade; you need to construct an `ImageRequest`.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["AsyncImage receives a model"] --> B{"Memory cache hit?"}
-    B -- "Hit" --> C["Return the Bitmap directly, no network request"]
-    B -- "Miss" --> D{"Disk cache hit?"}
-    D -- "Hit" --> E["Read from disk and decode"]
-    D -- "Miss" --> F["Start a network request to download"]
-    F --> E
-    E --> G["Compute the sampling ratio from the container size"]
-    C --> G
-    G --> H["Decode to a Bitmap and write it to the memory cache"]
-    H --> I{"Result state"}
-    I -- "Success" --> J["Fade in if crossfade is enabled"]
-    I -- "Failure" --> K["Show the error painter"]
-    J --> L["Draw cropped or letterboxed per contentScale"]
-    K --> L
-    L --> M{"Has the composition that owns the request left?"}
-    M -- "Left" --> N["Cancel the request to avoid useless decoding"]
-    M -- "Still active" --> O["Keep the current frame"]
-```
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-The counter-example loads network images from a `painterResource` location (after manually downloading them to local resources) and creates a new `ImageRequest` on every recomposition.
+For a drawable, vector, or mipmap in the module, call `painterResource(id)` and pass the painter to `Image`. Provide a `contentDescription`, or `null` when the image is decorative and a nearby label already names it.
 
 ```kotlin
-// Counter-example: creates a new ImageRequest on every recomposition, and the image has no fixed container size
-@Composable
-fun BadAvatar(url: String, context: Context) {
-    AsyncImage(
-        model = ImageRequest.Builder(context)
-            .data(url)
-            .crossfade(true)
-            .build(),                 // A new request object is created on every composition frame
-        contentDescription = "Avatar",
-        modifier = Modifier.width(48.dp)   // Only width is given; height is decided by the image → layout jumps
-    )
-}
+Image(
+    painter = painterResource(R.drawable.cover),
+    contentDescription = "Note cover",
+    modifier = Modifier.fillMaxWidth().height(180.dp),
+    contentScale = ContentScale.Crop
+)
 ```
 
-Correct example 1 caches the request with `remember` and provides a fixed container size and `Crop` cropping.
+`painterResource` is for resources packaged with the app. A remote URL is not a resource id. Coil's `AsyncImage` accepts a `model` such as a URL string, starts the request, and draws the result when it arrives. Coil owns memory and disk caches, decoding, and request cancellation when the composable leaves composition.
+
+## contentScale cropping rules
+
+`contentScale` is applied after the painter reports its intrinsic size:
+
+- `ContentScale.Crop` scales uniformly until both axes fill the bounds, then clips overflow. Use it for photographic covers.
+- `ContentScale.Fit` scales uniformly until the whole image is visible. Letterboxing may appear.
+- `ContentScale.FillBounds` stretches each axis independently and can distort the image.
+- `ContentScale.Inside` is `Fit` unless the image is already smaller than the bounds, in which case it stays at intrinsic size.
+- `ContentScale.None` draws at intrinsic size with no scaling.
+- `ContentScale.FillWidth` and `ContentScale.FillHeight` match one axis and scale the other uniformly.
+
+Pair `Crop` with a fixed size or `fillMaxWidth` plus height. An unbounded constraint leaves `Crop` without a box to fill.
+
+## Coil placeholder, error, and crossfade
+
+`AsyncImage` accepts `placeholder` and `error` painters. The placeholder shows while the request is in flight. The error painter shows when the request fails. `crossfade(true)` on the request fades from placeholder or previous image to the loaded image.
 
 ```kotlin
-// Correct example 1: the request is built once, size is decided by layout, and the image fills with Crop
-@Composable
-fun Avatar(url: String) {
-    val context = LocalContext.current
-    val request = remember(url) {
-        ImageRequest.Builder(context)
-            .data(url)
-            .crossfade(true)
-            .build()
-    }
-
-    AsyncImage(
-        model = request,
-        contentDescription = "User avatar",
-        modifier = Modifier
-            .size(48.dp)
-            .clip(CircleShape),                 // For circular avatars use clip, not scale
-        contentScale = ContentScale.Crop,
-        placeholder = ColorPainter(MaterialTheme.colorScheme.surfaceVariant),
-        error = painterResource(R.drawable.ic_broken_image)
-    )
-}
+AsyncImage(
+    model = ImageRequest.Builder(LocalContext.current)
+        .data(coverUrl)
+        .crossfade(true)
+        .build(),
+    contentDescription = "Note cover",
+    placeholder = painterResource(R.drawable.cover_placeholder),
+    error = painterResource(R.drawable.cover_error),
+    contentScale = ContentScale.Crop,
+    modifier = Modifier.fillMaxWidth().height(180.dp)
+)
 ```
 
-Correct example 2 shows the cover image trio: a fixed `aspectRatio`, `placeholder` and `error` as separate fallbacks, and `SubcomposeAsyncImage` only when you genuinely need "show a skeleton while loading" (it has subcomposition overhead).
-
-```kotlin
-// Correct example 2: fixed-ratio cover + loading skeleton to avoid layout jumps
-@Composable
-fun CoverImage(url: String) {
-    SubcomposeAsyncImage(
-        model = url,
-        contentDescription = "Cover",
-        modifier = Modifier
-            .fillMaxWidth()
-            .aspectRatio(16f / 9f)
-            .clip(RoundedCornerShape(12.dp)),
-        contentScale = ContentScale.Crop,
-        loading = {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(MaterialTheme.colorScheme.surfaceVariant)
-            )
-        },
-        error = {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(MaterialTheme.colorScheme.errorContainer),
-                contentAlignment = Alignment.Center
-            ) {
-                Text("Failed to load", color = MaterialTheme.colorScheme.onErrorContainer)
-            }
-        }
-    )
-}
-```
-
-If you only need "a placeholder color + fade-in", plain `AsyncImage` with `placeholder` and `crossfade(true)` is enough; there is no need to pay the subcomposition cost of `SubcomposeAsyncImage`.
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| `painterResource` samples according to the display size | It decodes at the original resolution, so a large image in a small control still occupies the full memory |
-| `ContentScale` affects the measured size | It only affects scaling while drawing; the container size is still decided by `Modifier` |
-| `crossfade(true)` solves layout jumps | Jumps come from a size mismatch between the placeholder and the real image; fix them with a fixed `size` / `aspectRatio` |
-| Creating a new `ImageRequest` inside composition is fine | Creating one every frame breaks caching and skipping; use `remember(url)` |
-| `SubcomposeAsyncImage` is a more complete `AsyncImage` | It introduces subcomposition; heavy use in lists significantly increases overhead |
-| Circular avatars should use `contentScale` to crop a circle | Circles come from `Modifier.clip(CircleShape)`; `contentScale` only handles rectangular cropping |
-
-## 6. Self-Check Checklist
-
-- [ ] You can describe how `painterResource` and Coil `AsyncImage` differ in decoding timing, caching, and placeholder capabilities.
-- [ ] You can choose the right `ContentScale` for a scenario and explain the visual difference between `Fit` and `Crop`.
-- [ ] You can write a cover image with `placeholder`, `error`, `crossfade`, and a fixed `aspectRatio`.
-- [ ] You know why `ImageRequest` needs `remember` and the cost of `SubcomposeAsyncImage`.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Keep the same `contentScale` and size modifiers on the placeholder path as on the success path so the layout does not jump when the bitmap arrives. Drive the URL from UI state. A new `model` starts a new request; Coil cancels the previous one for that composable.

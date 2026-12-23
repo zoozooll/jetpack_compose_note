@@ -5,173 +5,48 @@ sidebar_label: "Structured Concurrency"
 description: "Explains how parent and child coroutines bind their lifecycles, how child failures propagate up and down the parent-child chain, and the failure isolation boundaries of supervisorScope."
 ---
 
-# Structured Concurrency
+**Structured concurrency** means every coroutine belongs to a parent `Job`. The parent owns the child's lifetime: it waits for children, and cancelling the parent cancels the children. Work started this way cannot outlive the scope that launched it.
 
-> Home entry: **Structured concurrency — coroutineScope / supervisorScope, parent-child relationships, and cancellation propagation**
+## How parent and child lifecycles bind
 
-## 1. Core Conclusions
-
-1. Structured concurrency means **coroutines can only be started within their scope, and a scope cannot finish until all its child coroutines have finished**: a parent coroutine suspends until all children complete while "structurally" collecting their exceptions.
-2. A failed child **by default cancels its parent upward, which in turn cancels all sibling coroutines**; when this cascading cancellation is unwanted, use `supervisorScope {}` or `SupervisorJob()` to confine the failure to a single child coroutine.
-3. `CancellationException` is the cooperative signal for "normal cancellation"; it **does not participate in failure propagation** and must never be swallowed by `catch (e: Exception)`, otherwise the cancellation chain breaks and coroutines leak.
-
-## 2. How It Works
-
-### Difference Between coroutineScope and supervisorScope
-
-| Dimension | `coroutineScope { }` | `supervisorScope { }` |
-| --- | --- | --- |
-| When it fails itself | Exception thrown to the caller | Exception thrown to the caller (an error in its own logic still aborts it) |
-| When a child fails | Cancels all other children and marks itself as failed | Only the failing child ends; siblings keep running |
-| Waiting for children | Returns only when all complete | Returns only when all complete |
-| Exception collection | The first exception is thrown, the rest are suppressed | Child exceptions do not enter the parent scope; handle them yourself |
-| Typical use | A group of parallel tasks that must "live and die together" | Multiple independent request cards in a UI |
-
-Note: `supervisorScope`'s "isolation" only applies to **child coroutines**. If the lambda body of `supervisorScope` itself throws directly (not inside a child coroutine), the exception still propagates out.
-
-### Three Rules of the Parent-Child Relationship
-
-| Rule | Description |
-| --- | --- |
-| Lifecycle binding | A parent `Job` cannot complete until all child `Job`s complete; after `launch` returns, the parent coroutine does not exit early |
-| Cancellation propagates downward | When the parent is cancelled, all child coroutines receive the cancellation signal immediately |
-| Failure propagates upward | A child failure first cancels the parent, the parent then cancels the remaining siblings, and finally the scope's exception handler or the caller takes over |
-
-The most important conclusion from these three rules is: **you can never "forget" a coroutine**. As long as it is started by a structured `scope`, someone will wait for it to finish and someone is responsible for its exceptions.
-
-### Job vs SupervisorJob
-
-`Job()` creates a normal root Job; `SupervisorJob()` creates a root Job where "failure does not propagate upward". With `CoroutineScope(SupervisorJob() + Dispatchers.Main)`, multiple `launch` calls are independent of each other, but **cancelling the parent Job still cancels all child coroutines** — the supervisor only affects the direction of exception propagation, not the direction of cancellation.
-
-### Cancellation Is Cooperative
-
-`cancel()` only sets the Job to the cancelling state; actually stopping depends on whether the coroutine checks for cancellation: `delay`, `yield`, `ensureActive`, and all suspend functions provided by kotlinx are cancellation points; a pure computation loop that never checks cancellation will never respond. Therefore cleanup logic must go in `finally`, and suspend functions called there must use `withContext(NonCancellable)`.
-
-## 3. Execution Flowchart
-
-```mermaid
-flowchart TD
-    A["Parent coroutine starts children A and B"] --> B{"Does child A throw an exception?"}
-    B -- "No" --> C["Both A and B finish normally"]
-    C --> D["Parent continues after all children finish"]
-    B -- "Yes" --> E{"Is the scope supervisorScope?"}
-    E -- "Yes" --> F["Only A ends; B keeps running; A handles its own exception"]
-    F --> D
-    E -- "No" --> G["A's exception cancels the parent coroutine"]
-    G --> H["Parent cancels sibling B"]
-    H --> I["Parent finishes in failed state and throws the first exception"]
-    I --> J["If CancellationException, it is not a failure; only marked cancelled"]
-```
-
-## 4. Code: From Problematic to Correct
-
-Counterexample: using `GlobalScope` so each request fades for itself, or swallowing `CancellationException` with try-catch.
+`launch` and `async` inside a `CoroutineScope` create child jobs of that scope's job. `coroutineScope` creates a child scope, runs a block, and suspends until every child in that block has completed. The parent coroutine therefore cannot finish while a child is still running.
 
 ```kotlin
-// Counterexample 1: no parent-child relationship between tasks; cannot cancel them together when the page is destroyed
-fun loadDashboard() {
-    GlobalScope.launch { loadUser() }     // three orphan coroutines
-    GlobalScope.launch { loadOrders() }
-    GlobalScope.launch { loadCoupons() }
-    // No idea which finishes first, nobody handles failures, and they keep running after leaving the page
-}
-
-// Counterexample 2: swallowing CancellationException breaks the cancellation chain and later code keeps running
-suspend fun work() {
-    try {
-        delay(1000)
-    } catch (e: Exception) {
-        log(e)          // CancellationException is swallowed; the coroutine thinks it is still alive
-    }
-    doMoreWork()        // still runs after cancellation, causing a resource leak
+suspend fun loadScreen() = coroutineScope {
+    val profile = async { fetchProfile() }
+    val feed = async { fetchFeed() }
+    Screen(profile.await(), feed.await())
 }
 ```
 
-Positive example 1: `coroutineScope` makes a group of tasks "live and die together", rolling back everything if any one fails.
+If `loadScreen` is cancelled, both `async` children are cancelled. If `loadScreen` returns normally, both children have already finished. This binding is the core guarantee: completion and cancellation follow the tree.
+
+## Failure propagation up and down the chain
+
+In a regular job, an uncaught child failure does two things. It **propagates up**: the parent is cancelled with that failure. It also **propagates down**: the cancelled parent cancels the remaining children. Sibling work therefore stops when one sibling fails.
+
+`CancellationException` is treated as cooperative cancellation, not as a crash. A child that fails only because it was cancelled does not cancel its siblings.
+
+`launch` reports an uncaught failure when it reaches a root coroutine. `async` stores the failure in its `Deferred`, and `await()` throws it. In a regular scope, a failed `async` child can still cancel the parent before anyone calls `await()`.
 
 ```kotlin
-suspend fun loadDashboard(): Dashboard = coroutineScope {
-    // Three tasks in parallel; any exception cancels the other two
-    val user = async { api.getUser() }
-    val orders = async { api.getOrders() }
-    val coupons = async { api.getCoupons() }
-
-    // await joins inside coroutineScope; the result is built only if all succeed
-    Dashboard(user.await(), orders.await(), coupons.await())
-}
-
-// coroutineScope also waits for all children to finish, so an early return does not leak
-suspend fun warmUp() = coroutineScope {
-    launch { cache.warm() }
-    launch { prefetchImages() }
-    // No join needed here; coroutineScope waits for both launches when it exits
+coroutineScope {
+    launch { error("child failed") }
+    launch { delay(1_000) } // cancelled after the sibling fails
 }
 ```
 
-Positive example 2: `supervisorScope` isolates failures, so an error in one card does not affect the others.
+## Failure isolation in `supervisorScope`
+
+`supervisorScope` uses a supervisor job. A child failure **does not** cancel the supervisor or the other children. Isolation applies at that supervisor boundary: one failed child is contained, and siblings continue.
+
+The supervisor still waits for every child. Isolation is not silent success. A failed `async` still throws from `await()`. A failed `launch` child must handle its own exception, or the failure is reported according to the usual root-coroutine rules. Nested regular jobs inside a child still follow ordinary parent-child cancellation; the supervisor does not flatten the whole tree.
 
 ```kotlin
-// Each request is independent: a failure only affects its own UI section
-suspend fun loadCards(): List<CardState> = supervisorScope {
-    val cards = listOf<suspend () -> CardState>(
-        { CardState.User(api.getUser()) },
-        { CardState.Orders(api.getOrders()) },
-        { CardState.Coupons(api.getCoupons()) },
-    )
-
-    cards.map { loader ->
-        // Each child handles its own errors; the parent scope does not cancel siblings because of it
-        async {
-            try {
-                loader()
-            } catch (e: CancellationException) {
-                throw e                       // cancellation must keep propagating upward
-            } catch (e: Exception) {
-                CardState.Error(e.message ?: "Unknown error")
-            }
-        }
-    }.awaitAll()
-}
-
-// Correct cancellation direction: cleanup in finally must be wrapped in NonCancellable
-suspend fun streamDownload(url: String) = coroutineScope {
-    val job = launch { downloadLoop(url) }
-    delay(5_000)
-    job.cancelAndJoin()          // cancel and wait until it really finishes
-}
-
-suspend fun downloadLoop(url: String) {
-    try {
-        while (true) {
-            downloadChunk(url)
-            yield()              // cancellation point that lets cancel take effect
-        }
-    } finally {
-        withContext(NonCancellable) {
-            releaseConnection()  // cleanup must not be interrupted by cancellation
-        }
-    }
+supervisorScope {
+    launch { error("one task failed") }
+    launch { refreshCache() } // still runs
 }
 ```
 
-## 5. Common Pitfalls
-
-| Misconception | Fact |
-| --- | --- |
-| No exception in `supervisorScope` escapes outward | It only isolates **child coroutine** failures; exceptions thrown directly in the lambda body still propagate to the caller |
-| `SupervisorJob` prevents a parent from cancelling children | It only changes the direction of exception propagation; cancellation still propagates downward from the parent to all children |
-| `catch (e: Exception)` catches all exceptions | It also swallows `CancellationException`, breaking cancellation propagation; you must first `if (e is CancellationException) throw e` |
-| An early return from `coroutineScope` leaks children | No; it must wait for all children to finish before returning, which is the guarantee of structured concurrency |
-| After `cancel()`, a coroutine stops immediately | Cancellation is cooperative; the coroutine must reach a check point (`delay` / `yield` / suspend call); pure computation loops do not respond |
-| The `withTimeout` exception is a normal `Exception` | It throws `TimeoutCancellationException`, a subclass of `CancellationException`; do not retry it as a business exception |
-
-## 6. Self-Test Checklist
-
-- [ ] I can state the three constraints between parent and child coroutines: lifecycle binding, downward cancellation, upward failure.
-- [ ] I can distinguish `coroutineScope` and `supervisorScope` when a child fails.
-- [ ] I can explain why `CancellationException` must not enter a business catch, and the correct pattern.
-- [ ] I can explain why suspend cleanup logic in `finally` must use `NonCancellable`.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Use `coroutineScope` when child tasks form one unit of work and any failure should stop the rest. Use `supervisorScope` when child tasks are independent and one failure should not abort the others. In both cases, keep coroutines inside a scope whose lifetime matches the component that needs the work.

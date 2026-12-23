@@ -5,170 +5,44 @@ sidebar_label: "StateFlow / SharedFlow"
 description: "Compares the buffering, replay, and deduplication semantics of StateFlow and SharedFlow, and explains the three start strategies of stateIn / shareIn and the real meaning of the WhileSubscribed timeout parameters."
 ---
 
-# StateFlow / SharedFlow
+`StateFlow` and `SharedFlow` are **hot** flows: they can emit while collectors come and go, and they do not restart their source for each collector. They differ in whether they always hold a current value, how they buffer and replay, and whether they drop consecutive duplicates.
 
-> Home entry: **StateFlow / SharedFlow — hot flows, stateIn / shareIn, initial values, and replay strategies**
+## Buffering, replay, and deduplication
 
-## 1. Core Conclusions
+`StateFlow` always has a current `value`. A new collector immediately receives that value. Replay is fixed at one. Updates are **conflated**: a slow collector may miss intermediate values and later see only the latest. Consecutive values that are equal according to `equals` are not emitted again. That is built-in **deduplication**.
 
-1. `StateFlow` is a hot flow that **always has a value and always keeps only the latest value**: you must provide an `initialValue`, it is internally equivalent to `conflate + distinctUntilChanged`, and `value` can be read synchronously.
-2. `SharedFlow` is a hot flow with **configurable replay and buffering**: `replay` determines how many historical values new subscribers see, `extraBufferCapacity` determines how far emitters can buffer ahead, and `onBufferOverflow` decides whether emitters suspend or drop when the buffer is full.
-3. `stateIn` / `shareIn` are the **only correct way to convert a cold flow to a hot flow**; using `SharingStarted.WhileSubscribed(5_000)` as the start strategy avoids re-requesting upstream during brief no-subscriber periods such as screen rotation.
+`SharedFlow` has no required current value. Replay, extra buffer capacity, and overflow policy are configurable. Default replay is zero, so a new collector sees only later emissions unless you set `replay`. `SharedFlow` does not drop equals-duplicates unless you add `distinctUntilChanged` yourself.
 
-## 2. How It Works
-
-### 1. The Fundamental Difference Between Hot and Cold Flows
-
-Each collector of a cold flow (`flow { }`) gets its own independent execution; a hot flow has a **shared internal state/buffer** that all collectors read from. `SharedFlowImpl` internally maintains a `buffer: Array<Any?>` plus a `replayIndex`; new subscribers start reading from `replayIndex`, so emissions before subscription can only be recovered through `replay`.
-
-`StateFlowImpl` goes further: it extends `SharedFlowImpl`, but fixes `replay` to 1 and uses `equals` in the `value` setter to compare; if the value has not changed, downstream is not notified (`distinctUntilChanged` is built in).
-
-### 2. Parameter Comparison of the Two Hot Flows
-
-| Dimension | StateFlow | SharedFlow |
+| Property | `StateFlow` | `SharedFlow` |
 | --- | --- | --- |
-| Initial value | Must have `initialValue` | Defaults to `replay = 0`; no value before subscription |
-| Reading the current value | `value` readable synchronously | No `value`; can only collect |
-| Replay | Fixed at 1 (latest value) | `replay` configurable from 0 to n |
-| Deduplication | Built-in `equals` deduplication | No deduplication; equal values are still emitted |
-| Buffer overflow | Naturally conflates; emitters never block | Determined by `extraBufferCapacity` + `onBufferOverflow` |
-| Completion | Never completes; `collect` never finishes naturally | Emitting can finish while the `SharedFlow` stays active; collectors end only after upstream ends |
-| Typical use | UI state | One-off events, multicast notifications |
+| Current value | Always present | Optional |
+| Replay | Always 1 | Configurable, default 0 |
+| Deduplication | Consecutive `equals` values skipped | None by default |
+| Slow collector | Sees the latest value | Depends on buffer and overflow settings |
 
-One detail of `MutableSharedFlow`: when `extraBufferCapacity = 0 && replay = 0`, it can only `emit` to existing subscribers, and `tryEmit` always returns `false` (because there is no buffer and it cannot suspend). To use `tryEmit` as an "event bus", set at least `extraBufferCapacity = 1`.
+Use `StateFlow` for observable state. Use `SharedFlow` for events, or for a stream that must replay several past values or keep duplicates.
 
-### 3. What StateFlow Does Not Do
+## Start strategies of `stateIn` and `shareIn`
 
-- **Does not distribute events**: `StateFlow` is "sticky"; a recreated UI receives the last value. One-off events such as Toast or navigation should use `SharedFlow(replay = 0)` or `Channel(BUFFERED)`.
-- **Does not guarantee every update is seen**: if two `value` changes happen too quickly, collectors may only see the last one (conflate semantics).
+`stateIn` converts a cold `Flow` into a `StateFlow`. `shareIn` converts it into a `SharedFlow`. Both need a scope and a `SharingStarted` strategy:
 
-### 4. Three Start Strategies of stateIn / shareIn
-
-| Strategy | When upstream starts | When upstream stops | Use case |
-| --- | --- | --- | --- |
-| `Eagerly` | Immediately (when `stateIn` is called) | When the scope ends | State must always stay fresh, e.g. global configuration |
-| `Lazily` | When the first subscriber appears | When the scope ends (never stops due to having no subscribers) | Shared long-term after one start |
-| `WhileSubscribed(stopTimeout, replayExpiration)` | When the first subscriber appears | After `stopTimeout` once there are no subscribers | Preferred in the UI layer, e.g. `WhileSubscribed(5_000)` |
-
-The two parameters of `WhileSubscribed` mean different things: `stopTimeoutMillis` is "how long to wait after the last subscriber disappears before cancelling upstream", used to bridge gaps such as screen rotation; `replayExpirationMillis` is "how long to wait before clearing the cached replay values", defaulting to `Long.MAX_VALUE`, i.e. never cleared.
-
-## 3. Execution Flowchart
-
-```mermaid
-flowchart TD
-    A["Cold upstream data source"] --> B{"Choose conversion"}
-    B -- "Need to read value synchronously" --> C["stateIn, must provide initialValue"]
-    B -- "Need multi-replay or event semantics" --> D["shareIn, configure replay and extraBufferCapacity"]
-    C --> E["Start upstream according to SharingStarted strategy"]
-    D --> E
-    E --> F{"Any current subscribers?"}
-    F -- "No" --> G["Keep waiting; do not run upstream"]
-    F -- "Yes" --> H["Run upstream once, write results into the shared buffer"]
-    H --> I["All subscribers read from their own positions"]
-    I --> J{"All subscribers leave"}
-    J -- "Yes" --> K["Wait stopTimeout, then cancel upstream"]
-    K --> L["Decide whether to clear replay cache by replayExpiration"]
-    J -- "No" --> I
-```
-
-## 4. Code: From Problematic to Correct
-
-### Counterexample 1: New Flow on Every Access, Repeated Requests from Multiple Subscribers
+- `SharingStarted.Eagerly` starts the upstream immediately and keeps it active until the scope is cancelled.
+- `SharingStarted.Lazily` starts on the first subscriber and then stays active until the scope is cancelled, even if subscribers later leave.
+- `SharingStarted.WhileSubscribed` starts when the first subscriber appears and can stop after subscribers are gone.
 
 ```kotlin
-// Counterexample: without stateIn, each UI component that collects issues its own network request
-class ProfileViewModel(private val repo: Repo) : ViewModel() {
-    val profile: Flow<Profile> = flow { emit(repo.load()) } // cold flow
-}
+val uiState: StateFlow<UiState> = repository.observe()
+    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), UiState.Loading)
 ```
 
-### Counterexample 2: Using StateFlow for One-Off Events
+`Eagerly` suits data that must stay warm. `Lazily` suits a source that should start once and then remain available. `WhileSubscribed` suits UI state that should follow active collectors.
 
-```kotlin
-// Counterexample: navigation events with StateFlow re-trigger navigation after screen rotation
-private val _nav = MutableStateFlow<Route?>(null)
-val nav = _nav.asStateFlow()
-```
+## Real meaning of the `WhileSubscribed` timeouts
 
-### Positive Example 1: stateIn + WhileSubscribed for Real State Sharing
+`WhileSubscribed(stopTimeoutMillis, replayExpirationMillis)` has two independent delays.
 
-```kotlin
-class ProfileViewModel(private val repo: Repo) : ViewModel() {
+`stopTimeoutMillis` is the wait after the **last subscriber disappears** before the upstream is stopped. The default is `0`, so sharing stops at once. A positive timeout covers brief gaps, such as a configuration change, so a returning collector can reuse the still-running upstream.
 
-    val uiState: StateFlow<UiState> = repo.observeProfile()   // cold flow
-        .map { UiState.Ready(it) }
-        .catch { emit(UiState.Error(it.message)) }            // only catches upstream exceptions
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(5_000),   // stays connected across rotation within 5s
-            initialValue = UiState.Loading
-        )
-}
-```
+`replayExpirationMillis` starts after sharing has stopped. When it elapses, the replay cache is reset. For `stateIn`, reset means restoring the initial value. The default is `Long.MAX_VALUE`, so the last replayed value is kept. A finite expiration avoids showing stale state after a long absence.
 
-### Positive Example 2: SharedFlow as an Event Bus with Replay 0
-
-```kotlin
-// replay = 0 means new subscribers do not get historical events, avoiding duplicate consumption
-// extraBufferCapacity = 1 gives tryEmit a chance to succeed without suspending
-private val _events = MutableSharedFlow<UiEvent>(
-    replay = 0,
-    extraBufferCapacity = 1,
-    onBufferOverflow = BufferOverflow.DROP_OLDEST
-)
-val events: SharedFlow<UiEvent> = _events.asSharedFlow()
-
-fun onRetryClick() {
-    // tryEmit does not suspend and can be called safely from UI callbacks
-    val ok = _events.tryEmit(UiEvent.Retry)
-    if (!ok) Log.w("TAG", "Event dropped: no subscribers and buffer is full")
-}
-```
-
-### Positive Example 3: shareIn Multicasting an Expensive Upstream
-
-```kotlin
-// The upstream is an expensive sensor read; multiple consumers share the same data
-val sensorStream: SharedFlow<Sample> = rawSensorFlow()
-    .shareIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(1_000),
-        replay = 3                                    // new subscribers receive the latest 3 values
-    )
-```
-
-### Positive Example 4: Lifecycle-Aware Collection in Compose / Lifecycle
-
-```kotlin
-// Activity: avoid collecting in the background and doing unnecessary work
-lifecycleScope.launch {
-    repeatOnLifecycle(Lifecycle.State.STARTED) {
-        viewModel.uiState.collect { render(it) }
-    }
-}
-
-// Compose: collectAsStateWithLifecycle also uses repeatOnLifecycle internally
-val state by viewModel.uiState.collectAsStateWithLifecycle()
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Fact |
-| --- | --- |
-| `StateFlow` guarantees every update is collected | It has conflate semantics; rapid consecutive updates skip intermediate values. Use a buffered `SharedFlow` if you need every value |
-| Using `StateFlow<Event?>` for navigation events | It is sticky; a recreated UI consumes it again. Use `SharedFlow` with `replay = 0` or `Channel` |
-| `MutableSharedFlow()` can `tryEmit` successfully by default | Defaults are `replay = 0` and `extraBufferCapacity = 0`; with no subscribers, `tryEmit` returns `false` directly |
-| `stateIn`'s `initialValue` is just a placeholder | It is the real current state; `value` may return it at any time, so it must be a semantically valid state |
-| `WhileSubscribed()` with no arguments behaves the same | Without `stopTimeoutMillis`, the default is 0, so upstream stops immediately with no subscribers and rotation re-requests |
-| `shareIn` and `stateIn` can be swapped freely | `shareIn` has no `value` and does not deduplicate; only `stateIn` supports synchronous reading of the current state |
-
-## 6. Self-Test Checklist
-
-- [ ] I can state the differences between `StateFlow` and `SharedFlow` on initial value, replay, deduplication, and buffering.
-- [ ] I can explain what problem the 5000 ms in `WhileSubscribed(5_000)` guards against, and what the second parameter controls.
-- [ ] I can decide whether a scenario should use `StateFlow` or `SharedFlow(replay = 0)` and justify the choice.
-- [ ] I can write both ways to collect lifecycle-safely in Activity and Compose.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+A new subscriber during `stopTimeoutMillis` cancels the pending stop. Choose a short stop timeout for UI screens, and set replay expiration only when an old cached value would be misleading.

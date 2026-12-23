@@ -5,168 +5,53 @@ sidebar_label: "State & mutableStateOf"
 description: "Compose's observable state is created by mutableStateOf and relies on the snapshot system to achieve \"read to subscribe, write to invalidate\"; the by delegate is just syntactic sugar."
 ---
 
-# State & mutableStateOf
+Compose needs a value that UI can read and that can notify the UI when it changes. That observable holder is `State`, and the usual factory is `mutableStateOf`. Observation is implemented by the snapshot system: a read during composition subscribes the current scope, and a write invalidates the scopes that subscribed. The `by` keyword is only a property-delegate shortcut over the same `State` object.
 
-> Homepage entry: **State & mutableStateOf — `mutableStateOf` + `by` delegation, read to subscribe**
+## Observable state created by `mutableStateOf`
 
-## 1. Key Takeaways
+`mutableStateOf` returns a `MutableState` whose `value` property is readable and writable. Specialized factories such as `mutableIntStateOf` avoid boxing for primitives. The holder is typically stored with `remember` so the same instance survives recomposition.
 
-1. `mutableStateOf(value)` returns a `MutableState<T>` that implements both `State<T>` and `MutableState<T>`: **reading `.value` registers a read with the current snapshot, and writing `.value` invalidates the code blocks that read it**. This mechanism is called "read to subscribe" and requires no manual `notifyDataSetChanged`.
-2. `var x by remember { mutableStateOf(0) }` is just syntactic sugar: `by` hooks up the `getValue` / `setValue` extension functions, which is equivalent to `x.value`. You must import `androidx.compose.runtime.getValue` and `setValue`, otherwise the delegate cannot be resolved.
-3. The second parameter of `mutableStateOf` is a `SnapshotMutationPolicy`, which decides whether a new value counts as a change. The default `structuralEqualityPolicy` compares with `==`, so a `copy` of a `data class` will not trigger recomposition as long as the content is the same; when you need "changed only if the reference changed", switch to `referentialEqualityPolicy`.
-
-## 2. How It Works
-
-### 2.1 The Full Path from Write to Recomposition
-
-The implementation class of `MutableState` is `SnapshotMutableStateImpl`. It internally holds a `StateRecord`; the `value` getter calls `readable(this)` to associate the current snapshot with this state, and the setter calls `writable(this)` and compares against the previous record using the policy:
-
-```text
-Read: the Snapshot containing the composer records state -> current record
-Write: creates a new record; when policy.equivalent(old, new) is false, notifies all write observers of the Snapshot
-Notify: scopes marked invalid are queued by Recomposer for recomposition
-```
-
-This leads to three corollaries: **read in composition and write outside composition is the most natural pattern**; **reading outside composition and writing inside composition (for example, reading in `onClick`) will not invalidate that composable** — which is also a common performance optimization; **the comparison policy determines the number of recompositions**.
-
-### 2.2 The Three Comparison Policies
-
-| Policy | Basis for "changed" | Use case | Cost |
-| --- | --- | --- | --- |
-| `structuralEqualityPolicy` (default) | `old == new` is false | The vast majority of `data class` types and primitives | An `equals` call on every write |
-| `referentialEqualityPolicy` | `old === new` is false | Objects recomputed every time, or a wrapped `List` that should only be compared by reference | Very few false positives, but may "recompose even when content is the same" |
-| `neverEqualPolicy` | Always considered changed | Forced refresh, e.g. manually triggering a redraw | Recomposition on every write; use with caution |
-
-### 2.3 The State Family
-
-| Type | Creation | Are elements observable | Notes |
-| --- | --- | --- | --- |
-| `MutableState<T>` | `mutableStateOf` | Whole replacement is observable | A single value, most common |
-| `SnapshotStateList<T>` | `mutableStateListOf` | Adds, removals and updates are all observable | Calling `add` / `removeAt` directly triggers recomposition |
-| `SnapshotStateMap<K, V>` | `mutableStateMapOf` | `put` / `remove` are observable | Good for sparse data |
-| `State<T>` (read-only) | Via parameters or `produceState` | Read-only | A contract for "consume only, cannot modify" |
-
-A plain `List` or `mutableListOf` is **not** an observable collection; changing its contents will not trigger recomposition, which is one of the most common pitfalls.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Composable reads state.value when executing Text"] --> B["Current Record is registered in the snapshot's read set"]
-    B --> C["A later callback executes state.value = new"]
-    C --> D{"Does policy.equivalent consider the value changed"}
-    D -- "No" --> E["No notification, no recomposition"]
-    D -- "Yes" --> F["Write a new Record and notify invalidation"]
-    F --> G["Recomposer receives the invalidation signal and marks the matching recomposition scope"]
-    G --> H["Execute the composables in that scope on the next frame"]
-    H --> A
-```
-
-## 4. Code: From Problematic to Correct
-
-The following example demonstrates three typical mistakes: using a local variable as state, mutating a mutable collection, and forgetting `remember`.
+`State` is the read-only view. APIs that should not write, such as a `ViewModel` exposing UI state, can return `State` while keeping `MutableState` private.
 
 ```kotlin
-// Anti-pattern 1: a plain local variable is not State; writes notify nobody
 @Composable
-fun BadCounter() {
-    var count = 0                       // reset to 0 on every recomposition
-    Button(onClick = { count++ }) {     // mutates the local variable, but nobody observes it
-        Text("Clicked $count times")    // never updates
-    }
-}
-
-// Anti-pattern 2: a plain mutable collection is not a snapshot collection; adding or removing elements does not trigger recomposition
-@Composable
-fun BadList() {
-    val items = remember { mutableListOf<String>() }   // type is MutableList, not SnapshotStateList
-    Column {
-        Button(onClick = { items.add("new note") }) { Text("Add") }
-        Text("${items.size} items in total")   // the number never refreshes
-    }
-}
-
-// Anti-pattern 3: forgetting remember recreates MutableState on every recomposition
-@Composable
-fun BadInput() {
-    val text = mutableStateOf("")        // a new instance every recomposition, so the field stays empty
-    BasicTextField(value = text.value, onValueChange = { text.value = it })
-}
-```
-
-The first good example is the standard pattern: `remember` keeps the instance alive, and `by` delegation removes the `.value` noise.
-
-```kotlin
-// Good example 1: remember + mutableStateOf + property delegation
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.setValue
-
-@Composable
-fun GoodCounter() {
-    // remember keeps the same MutableState instance alive across recompositions
-    var count by remember { mutableStateOf(0) }
-
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        // Reading count here -> this Text subscribes to it
-        Text(text = "Clicked $count times", style = MaterialTheme.typography.titleLarge)
-        Button(onClick = { count++ }) {   // the lambda reads and writes only on click; Button itself does not subscribe
-            Text("Add one")
-        }
-    }
-}
-```
-
-The second good example demonstrates "the read location determines the recomposition scope": push the read down to the smallest unit and explain how to choose collections.
-
-```kotlin
-// Good example 2: use SnapshotStateList for collections and push read points down
-@Composable
-fun GoodList() {
-    // mutableStateListOf returns a SnapshotStateList; adds, removals and updates are all observable
-    val items = remember { mutableStateListOf<String>() }
-
-    Column {
-        Button(onClick = { items.add("Note " + (items.size + 1)) }) { Text("Add") }
-        // Only this Text reads size, so only it recomposes when items are added or removed
-        Text(text = "${items.size} items in total")
-        items.forEach { item ->
-            // Beyond using the loop variable as a key, this only demonstrates reading
-            Text(text = item)
-        }
-    }
-}
-
-// Example B: for immutable data, assign a new object via copy; the default structural equality policy filters out no-op recompositions
-data class UiState(val keyword: String, val page: Int)
-
-@Composable
-fun SearchBar(state: UiState, onStateChange: (UiState) -> Unit) {
-    // copy creates a new object; if the content equals the old value, structuralEqualityPolicy treats it as unchanged and skips recomposition
-    BasicTextField(
-        value = state.keyword,
-        onValueChange = { onStateChange(state.copy(keyword = it)) },
+fun NameField() {
+    val name = remember { mutableStateOf("") }
+    OutlinedTextField(
+        value = name.value,
+        onValueChange = { name.value = it }
     )
 }
 ```
 
-## 5. Common Pitfalls
+## The snapshot system
 
-| Misconception | Fact |
-| --- | --- |
-| "Once `mutableStateOf` is used, the UI will definitely refresh automatically" | You must pair it with `remember` to keep the instance alive, and you must actually read `.value` in composition; writing without reading causes no recomposition |
-| "`by` delegation is another storage mechanism" | It is just the `getValue` / `setValue` extension functions; without importing those two extensions it fails to compile |
-| "Reading state inside `onClick` will recompose the button" | The read happens during the event callback, not inside a composition scope, so it does not subscribe and is actually cheaper |
-| "Adding `remember` to `mutableListOf` makes it drive the UI" | A plain `MutableList` has no snapshot records; switch to `mutableStateListOf` or replace the whole list |
-| "Changing a field of a `data class` triggers recomposition" | `val` properties cannot be modified; mutating a mutable property does not produce a new object, so the default structural equality policy never sees the change; you must use `copy` |
-| "Recomposition cost comes from the number of writes" | The cost comes from the size of the invalidated scope; the optimization point is narrowing read points, not reducing writes |
+Snapshot state is managed by Compose’s snapshot system, not by a simple listener list on the widget. A snapshot is a consistent view of state at a moment in time. Composition reads state inside a snapshot and records which objects were read.
 
-## 6. Self-Check List
+Writes apply to mutable state and produce a new snapshot. The runtime then notifies observers that those objects changed. This model lets composition, and other snapshot readers, see a coherent set of values rather than a mix of old and new writes.
 
-- [ ] Can explain that "read to subscribe" relies on the snapshot system's read observers, and say who is responsible for queuing recomposition after a write.
-- [ ] Knows which two extension functions `by` delegation requires, and can write the equivalent `.value` form.
-- [ ] Can pick the right `SnapshotMutationPolicy` for a `data class` scenario, and explain why the default policy "swallows" writes with identical content.
-- [ ] Can spot at a glance when "reading at the parent level" makes the recomposition scope too large, and push the read point down.
+## Read to subscribe, write to invalidate
 
-## Further Reading
+During composition, reading `state.value` registers the current recomposition scope as a reader of that state. That registration is the subscription. No separate `observe` call is required.
 
-- Back to [Knowledge Base overview](/docs/)
+Writing `state.value` compares the new value with the old value using the state’s snapshot mutation policy. The default policy is structural equality. If the value changed, every scope that read the state is invalidated and scheduled for recomposition. If the value is equal, readers are not invalidated.
+
+A read that happens outside composition, for example in a click handler, does not subscribe a composable. Only reads that occur while a snapshot observer is active create that link.
+
+## The `by` delegate is syntactic sugar
+
+Kotlin property delegates can unpack a `MutableState` so the property looks like a plain variable. A local declared with `by remember` and `mutableIntStateOf` still stores a `MutableState`. Reads and writes go through `getValue` and `setValue`, which access `value`.
+
+The delegate does not change subscription or invalidation. It only removes `.value` at the call site. Import `androidx.compose.runtime.getValue` and `setValue` so the delegates resolve.
+
+```kotlin
+@Composable
+fun Counter() {
+    var count by remember { mutableIntStateOf(0) }
+    Button(onClick = { count++ }) {
+        Text("Count: $count")
+    }
+}
+```
+
+Use `by` when the local name should read as a value. Keep the explicit `State` object when you need to pass the holder itself, for example into an API that takes `State`.

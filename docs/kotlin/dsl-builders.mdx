@@ -5,212 +5,56 @@ sidebar_label: "DSLs & Type-Safe Builders"
 description: "Explains how lambdas with receivers form an implicit receiver scope, how @DslMarker prevents accidental cross-level calls, and how the invoke convention turns the final step of a configuration block into an object."
 ---
 
-# DSLs & Type-Safe Builders
+A **DSL** (domain-specific language) in Kotlin is a small, typed configuration syntax built from ordinary functions and lambdas. A **type-safe builder** constructs an object by running a configuration lambda. Three language features make that style work: **lambdas with receivers**, **`@DslMarker`**, and the **`invoke` convention**.
 
-> Home entry: **DSLs & Type-Safe Builders — @DslMarker, lambdas with receivers, the invoke convention**
+## Lambdas with receivers and the implicit receiver scope
 
-## 1. Core Conclusions
+A lambda with receiver has the type `T.() -> Unit` or `T.() -> R`. Inside the lambda, `T` is an **implicit receiver**. You can call members of `T` without naming the receiver, as if the lambda body were written inside `T`. The compiler still type-checks every call against that receiver.
 
-1. A lambda with a receiver (`T.() -> Unit`) turns the receiver into an **implicit this**, so methods inside can be accessed without writing `this.` — this is the syntactic foundation of every Kotlin DSL.
-2. `@DslMarker` is an "annotation of annotations"; once applied, **outer receivers within the same DSL level cannot be accessed implicitly**, preventing `table { tr { td { } } }` from accidentally calling `td` in an outer scope.
-3. Builders usually use a receiver class to collect configuration and then return the final object via the `invoke` convention or `apply`; `@DslMarker` only restricts implicit access — **explicitly writing `this@Outer` still pierces through**.
+```kotlin
+class Panel {
+    var title: String = ""
+    fun padding(value: Int) { /* store padding */ }
+}
 
-## 2. How It Works
+fun panel(block: Panel.() -> Unit): Panel = Panel().apply(block)
 
-### 1. Difference Between Lambdas with Receivers and Plain Lambdas
+val settings = panel {
+    title = "Preferences"
+    padding(8)
+}
+```
 
-| Syntax | Type | How members are accessed inside | Typical use |
-| --- | --- | --- | --- |
-| Plain lambda | `(T) -> Unit` | Through the parameter name, such as `it.name` | `forEach`, `map` |
-| Lambda with receiver | `T.() -> Unit` | Implicit this, just `name` | DSL config blocks, `apply`, `with` |
-| Receiver + parameter | `T.(A) -> Unit` | `this` is T, parameter is A | Event callbacks needing context |
-| Multiple receivers | Not supported | Only nesting | Use `@DslMarker` to manage levels |
+`apply` runs the lambda on the new `Panel` and returns that panel. Nested builders introduce nested receivers. Inside an inner lambda, the inner receiver is closest, but outer receivers may still be visible. That visibility is what makes nested DSLs concise, and also what makes accidental cross-level calls possible.
 
-After compilation both are `Function1<T, Unit>`; the difference is only **how the compiler generates the binding for this**. So inside Kotlin, `T.() -> Unit` and `(T) -> Unit` can be converted to each other, but at the source level they cannot be mixed.
+## How `@DslMarker` prevents accidental cross-level calls
 
-### 2. How @DslMarker Works
-
-`@DslMarker` can only annotate **annotation classes**; the annotation it marks is then applied to DSL receiver classes:
+`@DslMarker` is a meta-annotation. You apply it to an annotation type, then apply that annotation to the receiver classes of one DSL. Inside a marked DSL, the compiler restricts **implicit** access to outer receivers when a nearer receiver of the same DSL is in scope. A call that would silently bind to an outer builder becomes a compile error unless you name the outer receiver explicitly.
 
 ```kotlin
 @DslMarker
-@Target(AnnotationTarget.CLASS, AnnotationTarget.TYPE)
-@Retention(AnnotationRetention.BINARY)
-annotation class HtmlDsl
+annotation class PanelDsl
 
-@HtmlDsl class Table { fun tr(block: Tr.() -> Unit) { } }
-@HtmlDsl class Tr { fun td(block: Td.() -> Unit) { } }
-@HtmlDsl class Td { fun text(s: String) { } }
+@PanelDsl
+class Panel { /* ... */ }
+
+@PanelDsl
+class Row { /* ... */ }
 ```
 
-The effect is: inside `td { }`, the implicit receiver is `Td`, and members of `Tr` and `Table` **are no longer resolved with priority**. Without `@DslMarker`, when both `Table` and `Tr` have a `text` method, members not defined in the inner level automatically fall back to the outer level; writing `table { tr { td { text("x") } } }` looks fine, but may actually call `Tr.text`, which is an extremely subtle bug.
+Without the marker, a call inside `row { ... }` might resolve to a member of the enclosing `Panel` if `Row` does not declare that member. With the marker, that implicit outer call is rejected. Use an explicit receiver, such as a labeled `this`, when an outer-level call is intentional. Mark every receiver type that belongs to the same DSL. Types from a different DSL are not restricted by that marker.
 
-### 3. invoke and Builder Return
+## The `invoke` convention as the final configuration step
 
-Builders have two ways to finish:
-
-| Style | Form | Characteristics |
-| --- | --- | --- |
-| `apply` style | `fun table(block: Table.() -> Unit): Table = Table().apply(block)` | Returns the receiver directly, simplest |
-| `invoke` convention | `operator fun invoke(block: Table.() -> Unit): Table` | Makes a "factory object" callable, such as `Router() { }` |
-| Staged building | `fun head(block: Head.() -> Unit)` followed by `fun body(...)` | Enforces order and prevents forgetting required items |
-
-Staged building achieves "**fails to compile if a required item is missing**", the highest form of a type-safe DSL: encoding "required" as "only after calling `head()` can you call `body()`". The cost is more classes and a more complex implementation.
-
-## 3. Execution Flowchart
-
-```mermaid
-flowchart TD
-    A["Call the table function"] --> B["Create a Table instance as the receiver"]
-    B --> C["Pass in the lambda with receiver"]
-    C --> D{"Call some method inside the lambda"}
-    D --> E{"Does the current receiver Table have that method"}
-    E -- "Yes" --> F["Resolve to Table's member and execute"]
-    E -- "No" --> G{"Does @DslMarker allow fallback to outer receivers"}
-    G -- "Not marked with DslMarker" --> H["Fall back to outer receiver, may call the wrong method"]
-    G -- "Marked with DslMarker" --> I["Outer receivers are hidden, compile error"]
-    F --> J["Configuration is written into the receiver's internal state"]
-    H --> J
-    J --> K{"Configuration block finishes executing"}
-    K --> L["apply returns the receiver or invoke constructs the final object"]
-```
-
-## 4. Code: From Problematic to Correct
-
-### Counterexample 1: Hand-written Chained Setters, Optional Parameters Explode
+The `invoke` convention lets an object be called like a function. If a type defines `operator fun invoke(...)`, then `value(args)` is rewritten to `value.invoke(args)`. DSL builders use this when a configuration object should accept a final block, or when a factory object should look like a function.
 
 ```kotlin
-// Counterexample: with many parameters you must rely on a Builder or lots of named arguments, which is hard to read and easy to misconfigure
-val request = HttpRequest(
-    url = "https://api.example.com/users",
-    method = "POST",
-    headers = mapOf("Content-Type" to "application/json"),
-    timeout = 30_000,
-    retry = 3,
-    body = null,
-    followRedirect = true
-)
+class PanelFactory {
+    operator fun invoke(block: Panel.() -> Unit): Panel = panel(block)
+}
+
+val factory = PanelFactory()
+val dialog = factory { title = "Confirm" }
 ```
 
-### Counterexample 2: Without @DslMarker, Method Resolution Silently Escapes to the Outer Level
-
-```kotlin
-// Counterexample: Tr conflicts with the method; when the inner level does not define it, resolution falls back to Table, behaving unexpectedly
-class Table {
-    fun text(s: String) = println("Table.text: $s")
-    fun tr(block: Tr.() -> Unit) = Tr().block()
-}
-
-class Tr {
-    fun td(block: () -> Unit) = block()
-}
-
-// The intent here is to print Tr's content, but it actually calls Table.text
-fun html(block: Table.() -> Unit) = Table().block()
-```
-
-### Good Example 1: Lambda with Receiver + @DslMarker
-
-```kotlin
-// A unified DSL marker annotation; BINARY retention is enough since it is not needed at runtime
-@DslMarker
-@Target(AnnotationTarget.CLASS, AnnotationTarget.TYPE)
-@Retention(AnnotationRetention.BINARY)
-annotation class HtmlDsl
-
-@HtmlDsl
-class Table {
-    private val rows = mutableListOf<Tr>()
-
-    fun tr(block: Tr.() -> Unit) {
-        val row = Tr()
-        row.block()          // Executes within Tr's receiver scope
-        rows.add(row)
-    }
-
-    fun render() = "<table>${rows.joinToString("") { it.render() }}</table>"
-}
-
-@HtmlDsl
-class Tr {
-    private val cells = mutableListOf<Td>()
-
-    fun td(block: Td.() -> Unit) {
-        val cell = Td()
-        cell.block()
-        cells.add(cell)
-    }
-
-    fun render() = "<tr>${cells.joinToString("") { it.render() }}</tr>"
-}
-
-@HtmlDsl
-class Td {
-    private var content = ""
-    fun text(s: String) { content = s }
-    fun render() = "<td>$content</td>"
-}
-
-// Top-level entry: apply returns the built object
-fun table(block: Table.() -> Unit): Table = Table().apply(block)
-```
-
-Usage levels are very clear, and thanks to `@DslMarker` writing `tr { }` directly inside `td { }` is a compile error; you must step back to the outer scope:
-
-```kotlin
-val html = table {
-    tr {
-        td { text("First cell") }
-        td { text("Second cell") }   // Table.tr cannot be called here; the hierarchy is strictly enforced
-    }
-}.render()
-```
-
-### Good Example 2: Making a Factory Object Callable with the invoke Convention
-
-```kotlin
-class Router {
-    private val routes = mutableMapOf<String, String>()
-
-    // Internal configuration receiver
-    class RouteBuilder {
-        var handler: String = ""
-    }
-
-    // operator invoke lets a Router instance accept a configuration block like a function
-    operator fun invoke(block: Router.() -> Unit): Router = apply(block)
-
-    fun get(path: String, block: RouteBuilder.() -> Unit) {
-        routes[path] = RouteBuilder().apply(block).handler
-    }
-}
-
-val router = Router() {
-    get("/home") { handler = "HomeHandler" }
-    get("/detail") { handler = "DetailHandler" }
-}
-```
-
-There is also a practical rule: **DSLs are suited to expressing "optional configuration", while required items should stay as ordinary function parameters** (for example `httpRequest(url: String) { ... }`); otherwise you can only rely on runtime `require` checks and lose compile-time guarantees.
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| `@DslMarker` prevents all cross-level access | It only hides implicit receivers; explicitly writing `this@Outer.foo()` still works |
-| `@DslMarker` can annotate plain classes directly | It can only annotate annotation classes; plain classes are affected indirectly via an annotation marked with it |
-| Lambdas with receivers and plain lambdas are fully equivalent | Bytecode types are similar, but the this binding differs at the source level, so they cannot be passed interchangeably |
-| One recursive call is enough to get the result | A DSL receiver instance only has complete state after the configuration block finishes; use it after `apply` |
-| Using a DSL means documentation is unnecessary | Implicit scoping improves writing efficiency but also raises comprehension cost; complex hierarchies should include examples |
-| It is safe to do IO inside a builder | Configuration blocks may be executed multiple times or reused; IO belongs in an explicit method after construction |
-
-## 6. Self-Check List
-
-- [ ] Can write the signature of a lambda with receiver and explain how it differs from `(T) -> Unit`.
-- [ ] Can explain the correct way to annotate `@DslMarker` (an annotation class + `@Target` / `@Retention`) and the scope it applies to.
-- [ ] Can give a concrete example where, without `@DslMarker`, method resolution escapes to the outer level.
-- [ ] Can judge which fields of a requirement should be DSL configuration items and which should be required parameters.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Here the last step of configuration is an `invoke` call that runs the receiver lambda and returns the built object. The same convention can hide what a call does if the type is not clearly a factory or builder. Use `invoke` only when the call site remains obvious. Validate required values when producing the final object, and report invalid configuration with a useful message.

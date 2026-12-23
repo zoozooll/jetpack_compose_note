@@ -5,191 +5,56 @@ sidebar_label: "Channel & produce"
 description: "Explains Channel's four capacity semantics, the structured concurrency guarantees of produce / consumeEach, fan-out and fan-in patterns, and which scenarios Channel and Flow each fit best."
 ---
 
-# Channel & produce
+A `Channel` is a queue that suspending coroutines use to send and receive values. `send` waits when the channel cannot accept another element. `receive` waits when no element is available. Capacity decides when those waits happen.
 
-> Home entry: **Channel & produce — producer-consumer, capacity strategies, trade-offs with Flow**
+## Four capacity semantics
 
-## 1. Key Takeaways
-
-1. `Channel` is a **one-shot queue between coroutines**: each element is received by **exactly one** receiver (point-to-point), which is the most fundamental difference from `SharedFlow` (which broadcasts to all subscribers).
-2. The capacity strategy decides when `send` suspends: `RENDEZVOUS` (0, both sides must be ready at the same time), `BUFFERED` (64), `CONFLATED` (1, overwrites old values), `UNLIMITED` (unbounded, may OOM).
-3. `produce { }` binds the producer to the parent coroutine's structured scope: when the parent coroutine is cancelled, the producer is automatically cancelled; when the producer throws, the parent coroutine fails with it. After use, you must either `close()` it or let the scope end naturally, otherwise the receiver will hang forever waiting.
-
-## 2. Under the Hood
-
-### 1. The Essential Division of Labor Between Channel and Flow
-
-Flow is a "**description of data**": execution only begins on collection, and it naturally supports an independent pass for each collector. Channel is an "**already-existing queue**": it starts accumulating elements as soon as it is created, regardless of whether any receiver exists. So:
-
-- Need "cold start, one independent request per subscriber" → Flow;
-- Need "multiple consumers competing for the same batch of tasks, each task processed only once" → Channel;
-- Need "hot multicast" → `SharedFlow` (`BroadcastChannel` has been deprecated since coroutines 1.5).
-
-### 2. Capacity Strategy Comparison
-
-| Capacity | Constant value | `send` behavior | Overflow behavior | Suitable for |
-| --- | --- | --- | --- | --- |
-| `Channel.RENDEZVOUS` | 0 | Must wait until a receiver calls `receive` before continuing | No buffer, never overflows | Strong synchronization, handshake-style handoff |
-| `Channel.BUFFERED` | 64 (`DEFAULT_BUFFER_SIZE`) | Returns immediately while the buffer is not full | Suspends when full | General-purpose default |
-| `Channel.CONFLATED` | 1 | Returns immediately | A new value overwrites the unconsumed old value | Only care about the latest state |
-| `Channel.UNLIMITED` | `Int.MAX_VALUE` | Returns immediately | Never suspends, may OOM | Production far faster than consumption, where data must not be lost and volume is predictable |
-
-`Channel(capacity, onBufferOverflow)` also lets you explicitly specify `BufferOverflow.SUSPEND`, `DROP_OLDEST`, or `DROP_LATEST`; `RENDEZVOUS` cannot use a dropping strategy (it throws `IllegalArgumentException`).
-
-### 3. Three Kinds of Close Semantics
-
-| Method | Effect | Subsequent `send` | Subsequent `receive` |
-| --- | --- | --- | --- |
-| `close()` | Normal close; once the receiver drains the buffered elements, `receive` returns `ClosedReceiveChannelException` | Throws `ClosedSendChannelException` | Throws after draining the buffer |
-| `close(cause)` | Close with an exception | Same as above | Throws the given `cause` after draining the buffer |
-| `cancel(cause)` | Immediately discards the buffer and closes | Same as above | Throws immediately; buffered elements are lost |
-
-`consumeEach` **automatically `cancel`s the channel when it finishes or throws**, so it cannot be called twice; `for (x in channel)` does not cancel the channel and can be traversed multiple times (though the elements have already been consumed).
-
-### 4. Fan-Out and Fan-In
-
-- **Fan-out**: multiple consumers with `for (x in channel)` compete for the same Channel; each element is received by only one consumer, naturally distributing tasks.
-- **Fan-in**: multiple producers `send` to the same Channel, and the receiver processes them in arrival order.
-
-The benefit of `produce` is that `ProducerScope` extends `CoroutineScope`, so `launch` calls inside the producer are managed by the `produce` scope; the return value of `produce` is a `ReceiveChannel`, and cancelling it cancels the entire producer coroutine.
-
-## 3. Sequence Diagram
-
-```mermaid
-sequenceDiagram
-    participant P as "Producer produce"
-    participant CH as "Channel buffer"
-    participant C1 as "Consumer A"
-    participant C2 as "Consumer B"
-    P->>CH: "send element 1"
-    CH-->>C1: "receive element 1, element taken"
-    P->>CH: "send element 2"
-    CH-->>C2: "receive element 2, another consumer gets it"
-    P->>CH: "send element 3"
-    Note over CH: "When the buffer is full, send suspends waiting for space"
-    P->>CH: "close the channel"
-    CH-->>C1: "Throws close exception after buffer is drained"
-    CH-->>C2: "Throws close exception after buffer is drained"
-```
-
-## 4. Code: From Problematic to Correct
-
-### Bad Example 1: A global Channel that is never closed, so receivers hang forever
+| Capacity | Send behavior | Receive behavior |
+| --- | --- | --- |
+| `Channel.RENDEZVOUS` (`0`) | Suspends until a receiver is ready. | Suspends until a sender is ready. |
+| `Channel.BUFFERED` or a positive size | Succeeds while the buffer has space, then suspends. `BUFFERED` uses the default buffer size. | Takes the oldest buffered value. |
+| `Channel.UNLIMITED` | Never suspends for lack of space. Memory can grow without bound. | Takes the oldest value. |
+| `Channel.CONFLATED` | Never suspends; a new value replaces the unread one. | Receives the latest value, not every intermediate value. |
 
 ```kotlin
-// Bad example: the channel is a top-level singleton; when the producer dies on error without close, receivers wait forever
-val eventChannel = Channel<Event>(Channel.BUFFERED)
+val rendezvous = Channel<Int>()
+val buffered = Channel<Int>(capacity = 16)
+val latest = Channel<Int>(Channel.CONFLATED)
+```
 
-fun startProducer(scope: CoroutineScope) {
-    scope.launch {
-        while (true) {
-            eventChannel.send(pollEvent()) // If this throws, the channel remains open
-        }
-    }
+Use rendezvous for hand-off, a fixed buffer for bursty producers, unlimited only when you control volume, and conflated when only the newest value matters.
+
+## Structured concurrency of `produce` and `consumeEach`
+
+`produce` starts a child coroutine that sends into a channel and returns a `ReceiveChannel`. The producer is bound to the calling scope: cancelling the scope cancels the producer. Closing or cancelling the returned channel also stops the producer.
+
+`consumeEach` receives until the channel is closed. If the consumer block throws, `consumeEach` cancels the channel, which stops further sends. These helpers keep producer and consumer lifetimes inside structured concurrency instead of leaving an open channel behind.
+
+```kotlin
+val jobs = produce {
+    repeat(3) { send(it) }
 }
+jobs.consumeEach { println(it) }
 ```
 
-### Bad Example 2: Using the deprecated BroadcastChannel
+## Fan-out and fan-in
+
+**Fan-out** means several coroutines receive from the same channel. Each element is delivered to only one receiver. This distributes work across workers.
+
+**Fan-in** means several coroutines send to the same channel. One consumer, or a smaller set of consumers, reads the merged stream.
 
 ```kotlin
-// Bad example: BroadcastChannel has been deprecated since coroutines 1.5; use SharedFlow for multicast
-@OptIn(DelicateCoroutinesApi::class)
-val bus = GlobalScope.broadcast<Event> { }
-```
-
-### Good Example 1: produce bound to a structured scope
-
-```kotlin
-fun CoroutineScope.launchWorker(limit: Int): ReceiveChannel<Task> = produce(
-    capacity = Channel.BUFFERED // Buffer of 64, so production faster than consumption doesn't suspend immediately
-) {
-    for (i in 1..limit) {
-        send(Task(i))           // Suspends when the buffer is full, providing backpressure
-    }
-    // The block closes the channel automatically on exit, so receivers never hang forever
-}
-
-// Usage: produce and consumption live in the same parent scope, and cancel together when the parent is cancelled
-suspend fun run() = coroutineScope {
-    val jobs = launchWorker(100)
-    for (task in jobs) {        // Exits automatically after draining, with no extra exception
-        handle(task)
-    }
-}
-```
-
-### Good Example 2: Fan-out, multiple consumers competing for the same tasks
-
-```kotlin
-suspend fun dispatch(tasks: List<Task>) = coroutineScope {
-    val queue = Channel<Task>(capacity = 32)
-
-    // Producer: close after sending everything so consumers can exit naturally
+repeat(4) {
     launch {
-        for (t in tasks) queue.send(t)
-        queue.close()          // Must close, otherwise consumers hang forever
-    }
-
-    // Three consumers compete; each task is processed by exactly one of them
-    repeat(3) {
-        launch {
-            for (task in queue) {   // The for loop ends normally after close
-                process(task)
-            }
-        }
+        for (task in tasks) process(task)
     }
 }
 ```
 
-### Good Example 3: Using trySend from a non-suspending context
+Fan-out is a work queue. Fan-in is a merge of independent producers. Neither pattern broadcasts one value to every listener.
 
-```kotlin
-// UI callbacks cannot suspend; use trySend and handle the failure branch
-fun onEvent(e: Event) {
-    val result = channel.trySend(e)
-    if (result.isFailure) {
-        // The channel is closed or the buffer is full; log it explicitly instead of silently dropping it
-        Log.w("TAG", "Dropped event: $e", result.exceptionOrNull())
-    }
-}
-```
+## When to use `Channel` and when to use `Flow`
 
-### Good Example 4: Switch to SharedFlow when every subscriber must receive the event
+Use a `Channel` for communication between coroutines: work queues, hand-off, fan-out workers, and conflated latest-value mailboxes. A channel is hot, and each value is consumed once.
 
-```kotlin
-// Events need to be broadcast to all subscribers; Channel is the wrong tool
-private val _bus = MutableSharedFlow<Event>(extraBufferCapacity = 8)
-val bus: SharedFlow<Event> = _bus.asSharedFlow()
-```
-
-### Good Example 5: Bridging callbacks into a channel with awaitClose
-
-```kotlin
-fun callbacks(): ReceiveChannel<Callback> = GlobalScope.produce {
-    val listener = Listener { trySend(it) }
-    register(listener)
-    awaitClose { unregister(listener) } // Guaranteed to run when the channel closes
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| A Channel can also broadcast to multiple receivers | Each element is taken by only one receiver; use `SharedFlow` for broadcasting |
-| `produce` won't close the channel automatically when it ends | The `produce` block closes the channel on completion, but on exception paths you should confirm cancellation propagates; receivers generally get a close exception |
-| `consumeEach` can be called repeatedly | It `cancel`s the channel when it finishes, so a second call throws `IllegalStateException` |
-| `UNLIMITED` capacity is the most worry-free | An unbounded buffer keeps consuming memory when consumers can't keep up, eventually resulting in OOM |
-| A failed `trySend` doesn't matter | Failure means data loss; you must handle it explicitly or switch to a buffered/retry strategy |
-| `Channel` can replace Flow for data streams | It lacks the operator ecosystem and lifecycle awareness; cold data streams should prefer Flow |
-
-## 6. Self-Check Checklist
-
-- [ ] I can describe how Channel and SharedFlow differ in "how many consumers can receive one element".
-- [ ] I can list the constant values and `send` suspension conditions for all four capacity strategies.
-- [ ] I can write the fan-out pattern and explain why the producer must call `close()`.
-- [ ] I can decide whether a requirement should use `Channel`, `produce`, or `Flow`, and justify the choice.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Use a `Flow` for a stream of data that collectors observe. A cold flow starts for each collector and can apply `map`, `filter`, and other operators. Prefer `Flow` for repository streams and UI state. Prefer `Channel` when coroutines must exchange discrete messages under backpressure. Do not use a channel as a substitute for shared UI state; `StateFlow` or `SharedFlow` fits that case better.

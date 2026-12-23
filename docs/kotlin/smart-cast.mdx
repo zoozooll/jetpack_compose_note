@@ -5,172 +5,62 @@ sidebar_label: "Smart Casts"
 description: "Explains the conditions for smart casts, the CHECKCAST the compiler inserts, every failure case, and three fixes: snapshots, let, and contracts."
 ---
 
-# Smart Casts
+A **smart cast** is a compile-time refinement. After a successful type or null check, the compiler treats a stable value as the narrower type in the guarded region. You can then call members of that type without writing a second cast. The compiler still inserts a runtime cast in bytecode, because the JVM does not share Kotlin's proof.
 
-> Home entry: **Smart casts — automatic casting after an `is` check; `val` properties and local variables can be smart-cast**
+## Conditions for a smart cast
 
-## 1. Core Conclusions
+The compiler applies a smart cast only when it can prove that the value cannot change between the check and the use.
 
-1. A smart cast is not a runtime mechanism: when you use the value after an `is` or null check, the compiler **narrows its static type** and inserts a `CHECKCAST` instruction where needed. The variable's runtime type does not change.
-2. There is only one condition — **the compiler can prove the value will not change between the check and the use**. Therefore a `val` without a custom getter and a local `var` not captured by a closure in the same scope work; `var` properties, custom getters, cross-module `val`, `lateinit`, and Java fields do not.
-3. When it fails, fix in this order: first **take a snapshot into a local `val`**, then use `?.let { }` to confine the non-null branch to a scope, and only then consider an explicit `as`; if the failure comes from a custom function, adding a `contract` lets the compiler trust it again.
-
-## 2. How It Works
-
-### 2.1 What Happens at Compile Time
-
-For `if (x is String) { x.length }`, the compiler does three steps:
-
-1. Emits an `INSTANCEOF` check at the branch entry;
-2. After entering the branch, marks `x`'s static type as `String`, so `x.length` resolves to `String.length()`;
-3. Inserts `CHECKCAST java/lang/String` before the call, because at the JVM level the variable slot is still declared as `Object`.
-
-If `x` is already of type `String` (for example, after a null check on `String?`), **no `CHECKCAST` is needed** after step 2, because the JVM descriptor is already `String`. This is also why null-safety checks are lighter than `is` checks.
-
-### 2.2 Stability Rules
-
-| Scenario | Smart cast possible | Reason |
-| --- | --- | --- |
-| Local `val` | Yes | Cannot be reassigned, so the conclusion always holds |
-| Local `var` within the same scope | Yes | No concurrent writes or closure capture in the scope |
-| Local `var` captured by a lambda | No | The lambda may run later; the check conclusion may be stale |
-| Class `val` property, no custom getter, same module | Yes | Considered stable; reading once equals reading many times |
-| Class `val` property, cross-module | No | The compiler cannot confirm the other side compiled it as `final` and cannot guarantee stability |
-| Class `var` property | No | Another thread may change it back to null or another type |
-| Property with a custom getter | No | Each read may return a different value |
-| `lateinit var` | No | The compiler cannot track initialization timing |
-| Java fields / platform types | No | No `final` or stability information |
-| Delegated property `by` | No | Every read goes through `getValue` |
-
-### 2.3 Regaining Compiler Trust: contract
-
-The experimental `contract` introduced in Kotlin 1.3 has been stable in later versions; the standard library's `requireNotNull`, `checkNotNull`, `isNullOrEmpty`, and `takeIf` all come with contracts. A custom validation function only needs to declare a contract for call sites to trigger smart casts:
+- A local `val` is stable. The check always enables a smart cast, except for a local delegated property.
+- A local `var` is stable only if it is not reassigned between the check and the use, and no lambda can reassign it.
+- A `val` property is stable only when it is `private` or `internal`, or when the check sits in the same module that declares the property. The property must also be final and must use the default getter.
+- A `var` property is never smart-cast. Other code can assign a new value at any time.
 
 ```kotlin
-fun requireValid(input: String?): String {
-    contract { returns() implies (input != null) }
-    require(!input.isNullOrBlank()) { "input must not be blank" }
-    return input
-}
-```
-
-Note that the `contract` block must be the first statement of the function body, and can only describe a limited set of semantics (`returns() implies`, `returns(false) implies`, `callsInPlace`).
-
-### 2.4 Alternatives for Collections
-
-To filter a `List<Any>` by type, do not write a `for` loop with `is` then `as`; use `filterIsInstance<String>()` directly. It already performs the type check internally and returns `List<String>`, with no unchecked warning.
-
-## 3. Execution Flowchart
-
-```mermaid
-flowchart TD
-    A["Use a variable after an is or null check"] --> B{"Can the compiler prove the value will not change?"}
-    B -- "Yes" --> C["Narrow the static type and use it"]
-    C --> D{"Does the JVM descriptor need a cast?"}
-    D -- "Yes" --> E["Insert a CHECKCAST instruction"]
-    D -- "No" --> F["Call members directly"]
-    B -- "No" --> G{"Is the cause a mutable property?"}
-    G -- "Yes" --> H["Take a local val snapshot first"]
-    G -- "No" --> I{"Is the cause a custom validation function?"}
-    I -- "Yes" --> J["Add a contract declaration to the function"]
-    I -- "No" --> K["Switch to a let scope or filterIsInstance"]
-    H --> C
-    J --> C
-    K --> C
-```
-
-## 4. Code: From Problematic to Correct
-
-The counterexample stuffs a mutable property directly into an `is` branch; the compiler refuses the smart cast, and authors often add an `as` to paper over the problem.
-
-```kotlin
-class EventHolder {
-    // var property: another thread may overwrite it at any time
-    var payload: Any? = null
-
-    fun handle() {
-        if (payload is String) {
-            // Compile error: Smart cast to 'String' is impossible,
-            // because 'payload' is a mutable property that could have been changed by this time
-            val len = payload.length
-
-            // Some people "work around" it like this: a concurrent write causes ClassCastException here
-            val unsafe = (payload as String).length
-        }
+fun lengthOf(value: Any): Int {
+    if (value is String) {
+        return value.length   // Smart cast to String
     }
+    return 0
 }
 ```
 
-Positive example 1: take a local snapshot of the property, so after one read every check is based on that snapshot.
+## CHECKCAST in bytecode
+
+Kotlin's proof lives in the compiler. JVM bytecode still needs a cast. After `value is String`, the compiler emits `INSTANCEOF` for the check and `CHECKCAST` before members of `String` are used. `CHECKCAST` throws `ClassCastException` if the runtime type is wrong.
+
+That instruction is a safety net. If the value changed after the check, the program fails at the cast rather than calling a member that does not exist. A successful smart cast therefore still has a runtime cost of one checkcast, even though the source code shows no `as`.
+
+## Every failure case
+
+A smart cast is refused in each of these cases:
+
+1. A local `var` is assigned after the check.
+2. A local `var` is captured by a lambda that may assign it.
+3. A local `val` or `var` is a delegated property, because the getter can return a different value on each read.
+4. The subject is a `var` property, including `lateinit var`.
+5. The subject is a `val` property with a custom getter.
+6. The subject is an `open` or overridden `val` property.
+7. The subject is a public or protected `val` property declared in another module.
+8. The subject is a delegated `val` property.
+
+In these cases the compiler reports that the smart cast is impossible. The check still runs. Only the automatic narrowing is withheld.
+
+## Snapshots, let, and contracts
+
+Three fixes restore a usable narrower type.
+
+A **snapshot** copies the unstable value into a local `val`, then checks the local. The local cannot change, so the smart cast succeeds:
 
 ```kotlin
-class EventHolder {
-    var payload: Any? = null
-
-    fun handle() {
-        val snapshot = payload ?: return   // local val, stable
-        if (snapshot is String) {
-            println(snapshot.length)       // smart cast succeeds
-        } else if (snapshot is Int) {
-            println(snapshot + 1)
-        }
-    }
+val current = holder.name
+if (current is String) {
+    println(current.length)
 }
 ```
 
-Positive example 2: when a multi-branch `when` is needed, declare the subject directly inside `when`; combined with sealed types, this yields exhaustiveness checking.
+`let` handles the nullable case. `value?.let { text -> ... }` runs the block only when `value` is not `null`, and the parameter has the non-null type. The snapshot is the lambda parameter, so later mutation of the original property does not affect the block.
 
-```kotlin
-class EventHolder {
-    var payload: Any? = null
+A **contract** tells the compiler what a helper function proves. After a call that returns normally, the compiler can treat the argument as non-null or as a given type. Contracts use `kotlin.contracts.contract` and remain experimental, so they need an opt-in. Prefer a snapshot or `let` in ordinary code. Use a contract when the same check is wrapped in a reusable assertion function.
 
-    fun describe(): String {
-        // the when subject is stored in a temporary local val, so branches can smart cast directly
-        return when (val value = payload) {
-            null -> "Empty event"
-            is String -> "String, length ${value.length}"
-            is Int -> "Integer, value $value"
-            is List<*> -> "List, size ${value.size}"
-            else -> "Other type ${value::class.simpleName}"
-        }
-    }
-}
-```
-
-Positive example 3: add a `contract` to a custom validation function so call sites can smart-cast too.
-
-```kotlin
-fun requireNonBlank(value: String?): String {
-    contract { returns() implies (value != null) }   // tells the compiler: a normal return implies non-null
-    require(!value.isNullOrBlank()) { "value must not be blank" }
-    return value
-}
-
-fun use(raw: String?) {
-    requireNonBlank(raw)
-    println(raw.length)   // with the contract, no !! or ?. is needed here
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Fact |
-| --- | --- |
-| Smart casts are automatic casts at runtime | They narrow the static type at compile time and insert at most one `CHECKCAST`; no extra object is created |
-| If a property is `val`, it can definitely be smart-cast | It also requires "no custom getter + compiled in the same module"; cross-module `val` still fails |
-| Adding `!!` or `as` solves it | That disables the check rather than solving the problem; it throws directly when concurrency or data changes occur |
-| Local `var` can never be smart-cast | It can when not captured by a closure in the same scope; only lambda capture or cross-coroutine use invalidates it |
-| A `lateinit var` can be used after a null check | `lateinit` properties do not participate in smart casts; a null check itself is invalid because their type is non-null |
-| `filterIsInstance` is equivalent to `is` plus `as` | The former has no unchecked warning and returns the correct generic type, while the latter produces an unchecked cast and may throw elsewhere |
-
-## 6. Self-Test Checklist
-
-- [ ] I can explain what the compiler does for a smart cast (narrowing the static type + inserting `CHECKCAST` when necessary).
-- [ ] I can list four scenarios where smart casts fail and know the corresponding fix for each.
-- [ ] I know what `contract { returns() implies (...) }` does and can write a validation function that triggers a smart cast.
-- [ ] I can explain the difference between `when (val value = x)` and writing `val value = x` followed by `when (value)`.
-
-## Further Reading
-
-- Back to section index [Kotlin Language Basics](/docs/kotlin)
-- Back to home overview [Knowledge Base](/)
+Use smart casts when the value is local and stable. Snapshot properties at the call site. Avoid relying on a smart cast of a public `var` or of a property from another module.

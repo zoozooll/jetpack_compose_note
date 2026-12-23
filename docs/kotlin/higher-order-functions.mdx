@@ -5,203 +5,58 @@ sidebar_label: "Higher-Order Functions & Function Types"
 description: "This guide explains the syntax of function types, choosing between it and explicit parameters, how function types with receivers differ, when lambda objects are created, and the parameter-order convention for trailing lambdas."
 ---
 
-# Higher-Order Functions and Function Types
+A **higher-order function** accepts a function as a parameter or returns a function. Callers pass behavior as a lambda or as a function reference. Kotlin describes that behavior with a **function type**, which is a type whose values can be invoked.
 
-> Home entry: **Higher-Order Functions and Function Types — `(Int) -> String`, `(A, B) -> C`, the single-parameter `it` convention**
+## Syntax of function types
 
-## 1. Core Conclusions
-
-1. The function type `(Int) -> String` is syntactic sugar for `Function1<Int, String>`. To represent a **nullable function**, you must wrap the whole type in parentheses and write `((Int) -> String)?`; `(Int) -> String?` means the return value is nullable, and the two are completely different.
-2. The implicit parameter name for a single-parameter lambda is `it`; once you name the parameter explicitly, `it` is no longer available. Multiple parameters must be declared explicitly, and `Pair` / `Map.Entry` can be destructured with `{ (k, v) -> }`. In nested lambdas, the inner `it` shadows the outer one, so you must name parameters explicitly.
-3. Function type parameters are instantiated as objects in **non-`inline`** higher-order functions, and a new object may be created on every call (especially when outer variables are captured). That is why standard library functions `let/map/filter/forEach/run/repeat` are all `inline`, and custom higher-order functions should decide on inlining by the same standard.
-
-## 2. How It Works
-
-### 2.1 Ways to Write Function Types
-
-| Form | Meaning | Key points |
-| --- | --- | --- |
-| `() -> Unit` | No parameters, no return value | Most common for callbacks |
-| `(Int) -> String` | One `Int` parameter, returns `String` | Parameter types and return type are inferred |
-| `(A, B) -> C` | Two parameters | Multi-parameter lambdas must declare parameter names explicitly |
-| `Int.() -> Boolean` | With receiver | You can use `this` and `Int` members directly inside; `it` disappears |
-| `((Int) -> Unit)?` | Nullable function type | The outer parentheses are mandatory; call with `?.invoke()` |
-| `(Int) -> Unit?` | Returns nullable `Unit` | Almost always a mistake; take care to distinguish |
-| `suspend () -> Unit` | Suspending function type | Can only be called from a `suspend` function or coroutine body |
-| `typealias OnClick = (View) -> Unit` | Type alias | Reduces noisy long signatures and does not create a new type |
-
-A function type with a receiver and `(Int) -> Boolean` are the same `Function1` on the JVM; the difference is only whether members can be called directly via `this` inside the lambda, and how the call site is written.
-
-### 2.2 Lambda Parameter Conventions
-
-| Form | Parameters | Notes |
-| --- | --- | --- |
-| `list.map { println(it) }` | Implicit `it` | Only usable with a single parameter |
-| `list.map { x -> println(x) }` | Explicitly named | Overrides `it`; more readable |
-| `map.forEach { (k, v) -> }` | Destructuring | Relies on `component1/component2` of `Map.Entry` |
-| `list.fold(0) { acc, x -> acc + x }` | Two parameters must be explicit | `it` does not apply to multiple parameters |
-| `list.map { _, v -> v }` | Underscore placeholder | Indicates ignoring that parameter |
-| `forEach { if (x == 1) return@forEach }` | Labeled return | Exits only the current lambda, not the outer function |
-
-### 2.3 When Lambda Objects Are Created
-
-| Situation | Allocates an object? | Notes |
-| --- | --- | --- |
-| Non-inline function + no captured variables | May reuse a singleton | Depends on compiler optimization; not guaranteed |
-| Non-inline function + captures outer variables | New object every time | Closure object whose fields store the captured values |
-| Inline function | No allocation | The function body is copied to the call site and the lambda body is expanded directly |
-| Lambda returned as a value | Always allocates | Either captures or is a constant singleton |
-| Function reference `::foo` | May create a new object | Non-capturing references have been optimized since Kotlin 1.5, but do not rely on it |
-
-This is why "passing lambdas to chained collection calls is cheap, but passing lambdas to custom callback interfaces deserves care".
-
-### 2.4 Parameter Order and Trailing Lambdas
-
-You can place a lambda outside the parentheses only when the **last parameter** is a function type:
+A function type is written `(ParameterTypes) -> ReturnType`. No parameters use empty parentheses. A function that returns no useful value uses `Unit`.
 
 ```kotlin
-fun load(url: String, onSuccess: (String) -> Unit, onError: (Throwable) -> Unit)   // cannot be trailing
-fun load(url: String, onResult: (Result<String>) -> Unit)                         // can be trailing
+val predicate: (Int) -> Boolean = { n -> n > 0 }
+val logger: (String) -> Unit = { message -> println(message) }
+val factory: () -> String = { "ready" }
+
+fun transform(value: Int, operation: (Int) -> Int): Int = operation(value)
 ```
 
-So when designing an API, put function type parameters last and converge them into a single `Result` callback where possible; call sites become noticeably cleaner.
+`(Int, String) -> Boolean` takes an `Int` and a `String` and returns a `Boolean`. Function types can themselves appear as parameters, which is how callbacks and strategies are declared.
 
-## 3. Execution Flow Diagram
+## Choosing `it` or explicit parameter names
 
-```mermaid
-flowchart TD
-    A["Call a higher-order function and pass a lambda"] --> B{"Is the function inline?"}
-    B -- "Yes" --> C["Function body and lambda body are expanded at the call site"]
-    C --> D{"Is there a return inside the lambda?"}
-    D -- "Yes" --> E["Non-local return: returns directly from the outer function"]
-    D -- "No" --> F["No object allocation; execution finishes"]
-    B -- "No" --> G{"Does the lambda capture outer variables?"}
-    G -- "Yes" --> H["New Function object stores the captured values"]
-    G -- "No" --> I["May reuse a singleton object"]
-    H --> J["Call the object's invoke method"]
-    I --> J
-    J --> K["return inside the lambda can only return from the lambda itself"]
-```
+A lambda with one parameter may omit the name and use the implicit name `it`, as in `transform(4) { it * 2 }`. Use `it` when the lambda is short and the meaning of the single value is obvious.
 
-## 4. Code: From Problematic to Correct
+Write an explicit name when the lambda has several parameters, when the body is longer, or when nested lambdas would make `it` ambiguous. Explicit names such as `item` or `error` document the role of the value. A lambda with two or more parameters always needs names, because `it` is defined only for the single-parameter case.
 
-Bad example: putting function type parameters first, passing capturing lambdas to non-inline higher-order functions, and relying on `it` inside nested lambdas.
+## Function types with receivers
+
+A **function type with a receiver** is written `Receiver.(Parameters) -> ReturnType`. Inside the lambda, the receiver is `this`, as in an extension function. Members of the receiver can be called without a qualifier.
 
 ```kotlin
-// Bad example 1: function type in the first parameter position; call sites cannot use a trailing lambda and must write verbose parentheses
-fun retry(times: Int = 3, block: () -> Unit, onFail: (Throwable) -> Unit = {}) {
-    repeat(times) {
-        try {
-            block()
-            return
-        } catch (t: Throwable) {
-            onFail(t)
-        }
-    }
+fun buildPanel(block: Panel.() -> Unit): Panel {
+    val panel = Panel()
+    panel.block()
+    return panel
 }
 
-// Bad example 2: a non-inline higher-order function creates a new closure object on every call and degrades into nested callbacks
-class Loader {
-    fun loadAll(urls: List<String>, onEach: (String, Int) -> Unit) {
-        urls.forEachIndexed { index, url -> onEach(url, index) }
-    }
-}
-
-fun demo(loader: Loader, prefix: String) {
-    // prefix is captured, so a new closure object is produced on every call
-    loader.loadAll(listOf("a", "b")) { url, index -> println("$prefix$index$url") }
-
-    // Bad example 3: in nested lambdas it is shadowed by the inner lambda, making the referent easy to misread
-    listOf(listOf(1, 2), listOf(3)).forEach { it.forEach { println(it) } }
+buildPanel {
+    title = "Notes" // this is the Panel
 }
 ```
 
-Good example 1: put the function type parameter last and drop redundant default callbacks so call sites can use a trailing lambda.
+A plain function type `(Panel) -> Unit` passes the panel as an argument, usually named `it` or `panel`. A receiver type is the usual choice for builders and DSLs, where the lambda configures one object. The call `panel.block()` and the call `block(panel)` are both valid for a receiver function type.
+
+## Lambda objects and trailing-lambda order
+
+A lambda is a function value. When a higher-order function is **not** `inline`, the compiler must represent that value at runtime. On the JVM the lambda becomes a function object, either as a generated class or through `invokedynamic`, depending on the target. A lambda that captures local variables may allocate an object that holds those captures. If the higher-order function is `inline`, the compiler copies the lambda body into the call site and can avoid creating a function object. A parameter marked `noinline` is kept as a real function value, so an object is created for that argument. Measure performance-sensitive code instead of assuming a fixed allocation cost.
+
+If the last parameter of a function is a function type, the lambda may be written after the closing parenthesis. That form is a **trailing lambda**:
 
 ```kotlin
-// Parameter order: regular parameters first, the single function type parameter last
-inline fun retry(times: Int = 3, block: () -> Unit) {
-    var lastError: Throwable? = null
-    repeat(times) {
-        try {
-            block()
-            return
-        } catch (t: Throwable) {
-            lastError = t
-        }
-    }
-    throw lastError ?: IllegalStateException("retry failed")
+fun load(id: Int, onReady: (String) -> Unit) {
+    onReady("item-$id")
 }
 
-fun demo() {
-    // Trailing lambda syntax, combined with inline so there is no object allocation
-    retry(times = 3) {
-        println("attempt")
-    }
-}
+load(7) { text -> println(text) }
 ```
 
-Good example 2: use explicit parameter names to avoid `it` shadowing, and function types with receivers to make call sites more natural.
-
-```kotlin
-fun showMatrix(matrix: List<List<Int>>) {
-    // Explicit names prevent confusion from nesting
-    matrix.forEach { row ->
-        row.forEach { cell -> print("$cell ") }
-        println()
-    }
-}
-
-// Function type with receiver: call members via this inside, ideal for DSL-style configuration
-fun buildConfig(block: StringBuilder.() -> Unit): String =
-    StringBuilder().apply(block).toString()
-
-fun config(): String = buildConfig {
-    append("debug=true")     // use receiver members directly, no it needed
-    append("\nlevel=2")
-}
-```
-
-Good example 3: use `typealias` to tame long signatures, and function references instead of thin wrapper lambdas.
-
-```kotlin
-typealias OnItemClick = (id: Long, name: String) -> Unit
-
-class ListBinder {
-    private var listener: OnItemClick? = null
-
-    fun setOnItemClick(l: OnItemClick) {
-        listener = l                     // in non-inline code, storing the callback object is reasonable
-    }
-
-    fun bind(id: Long, name: String) {
-        listener?.invoke(id, name)       // nullable function types must be called with invoke or ?.invoke
-    }
-}
-
-fun reference(): List<String> =
-    listOf("a", "b").map(String::uppercase)   // a method reference is more direct than { it.uppercase() }
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| `(Int) -> String?` means "nullable function" | It means the return type is `String?`; a nullable function must be written `((Int) -> String)?` |
-| `it` in a nested lambda refers to the outer lambda | It always refers to the single parameter of the innermost lambda; name parameters explicitly when nesting |
-| Higher-order functions have no extra overhead | Non-inline functions that capture variables create a new closure object on every call |
-| `return` inside a lambda exits the outer function | Non-local returns are only allowed in inline functions; ordinary lambdas need a label like `return@xxx` |
-| Function type parameters can go in any position | Only the last function type parameter can be trailing; otherwise call sites are forced to write parentheses |
-| A `suspend` lambda can be passed to an ordinary function and executed directly | Suspending lambdas can only be called in a `suspend` context; ordinary function signatures cannot accept them |
-
-## 6. Self-Check Checklist
-
-- [ ] Can write the correct syntax for four function types (no parameters, one parameter, with receiver, nullable) and point out where parentheses are necessary.
-- [ ] Can explain the scope of `it` and why nested lambdas require explicit parameter names.
-- [ ] Know when passing a lambda allocates an object, and how `inline` eliminates that overhead.
-- [ ] Can explain the parameter-position constraint for trailing lambdas and apply it to your own API design.
-
-## Further Reading
-
-- Back to section index [Kotlin Language Basics](/docs/kotlin)
-- Back to home overview [Knowledge Base](/)
+If the lambda is the only argument, the parentheses may be omitted. Place the callback last when the API should support this syntax. If a function has two function parameters, only the last one can trail. Give the others clear names and pass them as named arguments so the call stays readable.

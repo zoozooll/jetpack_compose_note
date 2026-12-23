@@ -5,179 +5,55 @@ sidebar_label: "Destructuring Declarations"
 description: "Explains the componentN convention behind destructuring, the automatic generation rules for data classes, underscore placeholders, and destructuring syntax and ordering pitfalls in lambdas and for loops."
 ---
 
-# Destructuring Declarations
+**Destructuring** declares several variables from one value in a single statement. Kotlin does not unpack fields by name. It follows the **`componentN` convention**: the first variable comes from `component1()`, the second from `component2()`, and so on. Position, not the local variable name, decides which value you receive.
 
-> Home entry: **Destructuring Declarations — componentN, Pair / Triple, lambda parameter destructuring**
+## The `componentN` convention
 
-## 1. Core Conclusions
-
-1. Destructuring is just **syntactic sugar**: `val (a, b) = x` compiles to `val a = x.component1(); val b = x.component2()`, so any type that provides `componentN` functions marked with `operator` can be destructured.
-2. A `data class` automatically generates `component1()`…`componentN()` **in the declaration order of primary constructor parameters**, which means inserting a field into the list shifts the meaning of every position after it.
-3. Lambda parameter destructuring (such as `map.forEach { (k, v) -> }`) relies on the same convention; `Map.Entry`'s `component1` / `component2` are extension functions provided by the standard library, not members.
-
-## 2. How It Works
-
-### 1. What the Compiler Actually Generates
+A type supports destructuring when it provides `operator fun component1()`, `operator fun component2()`, and further numbered functions as needed. The functions may be members or extensions. `Pair` and `Triple` provide them, which is why `val (first, second) = pair` works.
 
 ```kotlin
-val (name, age) = Person("Tom", 18)
+val pair = "id" to 7
+val (key, value) = pair   // key = pair.component1(), value = pair.component2()
 ```
 
-is equivalent to:
+The compiler rewrites each position into the matching `componentN` call. If a component function is missing, destructuring that many variables is a compile error. The order of `componentN` is part of the type's API. Swapping `component1` and `component2` would silently swap every destructuring call site.
+
+## Automatic generation for data classes
+
+A data class generates `componentN` functions for primary-constructor properties, in declaration order. The first constructor property becomes `component1`, the second becomes `component2`, and so on. Properties declared only in the class body do not receive `componentN` functions and cannot be destructured.
 
 ```kotlin
-val name = person.component1()
-val age = person.component2()
+data class Point(val x: Int, val y: Int)
+val (x, y) = Point(3, 5)
 ```
 
-Two things to note: `componentN` must have the `operator` modifier; if you only destructure the first two, it does not matter that `component3` does not exist — the compiler only resolves the indices you use. Conversely, writing `val (a, b, c) = pair` produces `Unresolved reference: component3`.
+Because generation follows constructor order, reordering constructor parameters changes every destructuring site. For a public data class, treat constructor order as a published contract. Prefer named properties at call sites when positions are not obvious.
 
-### 2. How Many Items Each Type Can Destructure
+## Underscore placeholders
 
-| Type | Destructurable items | Source of componentN | Notes |
-| --- | --- | --- | --- |
-| `data class` | Equal to the number of primary constructor parameters | Generated automatically by the compiler | Only includes `val` / `var` parameters in the primary constructor; class-body properties are excluded |
-| Plain `class` | Depends on how many you hand-write | You must write `operator fun componentN()` yourself | Hand-written support is required, commonly used for wrapper classes |
-| `Pair` | 2 | Member functions | `component1` = first, `component2` = second |
-| `Triple` | 3 | Member functions | first / second / third in order |
-| `Map.Entry` | 2 | Standard library extension functions | `key` → `component1`, `value` → `component2` |
-| `List` / `Array` | 5 | Standard library extension functions | `kotlin.collections` only provides up to `component5` |
-| Custom types | Arbitrary | Extension functions allowed | Just add `operator` to the extension functions |
-
-That `List` can only destructure 5 items is an easy edge case to hit: `val (a, b, c, d, e, f) = listOf(1,2,3,4,5,6)` fails to compile.
-
-### 3. Underscore Placeholders
-
-Unneeded positions can be skipped with `_`: `val (_, age) = person`. This avoids the noise of "inventing a name for the first value just to get the second one". The same works in lambda destructuring: `map.forEach { (_, v) -> println(v) }`.
-
-### 4. Prerequisites for Lambda Destructuring
-
-The syntax `{ (a, b) -> }` requires the parameter type to have matching `componentN` functions. If the lambda has a single parameter and it is a `Pair`, you can write `map.map { (k, v) -> ... }` directly; if the value of `map` is also a `Pair`, write nested `(k, (x, y))`, and the compiler will call `componentN` layer by layer.
-
-## 3. Execution Flowchart
-
-```mermaid
-flowchart TD
-    A["Source: val a, b = obj"] --> B{"Does obj's type have component1"}
-    B -- "No" --> C["Compile error: Unresolved reference component1"]
-    B -- "Yes" --> D{"Is component1 marked with operator"}
-    D -- "No" --> E["Compile error: cannot be used for destructuring"]
-    D -- "Yes" --> F["Generate val a = obj.component1"]
-    F --> G{"Is a second item needed"}
-    G -- "Yes" --> H["Generate val b = obj.component2"]
-    G -- "No" --> I["Destructure only one item, ignore the rest"]
-    H --> J["Variables bind in declaration order, independent of names"]
-    I --> J
-```
-
-## 4. Code: From Problematic to Correct
-
-### Counterexample 1: Using Positional Destructuring Instead of Named Access; Reordering Breaks It
+Use `_` for a component you do not need. The compiler still calls the matching `componentN`, then discards the value. Placeholders keep the remaining names aligned with the correct positions.
 
 ```kotlin
-data class User(val id: Long, val name: String, val email: String)
+val (name, _) = user
+val (_, yOnly) = Point(3, 5)
+```
 
-// Counterexample: only email matters, yet three variables are destructured; the first two are meaningless and easy to misread
-fun sendMail(user: User) {
-    val (a, b, c) = user
-    send(c)   // Is c really email or something else? Reordering fields breaks it silently
+Do not skip a position by omitting a comma. `val (y) = point` binds `component1`, which is `x`, not `y`.
+
+## Lambda and `for` pitfalls
+
+Destructuring works in `for` loops and in lambda parameters when the element type provides the needed `componentN` functions. Map entries are the common case: `for ((key, value) in map)`.
+
+```kotlin
+for ((key, value) in scores) {
+    println("$key: $value")
+}
+
+scores.forEach { (key, value) ->
+    println("$key: $value")
 }
 ```
 
-### Counterexample 2: Destructuring a Plain Class Directly
+Two pitfalls appear often. First, **order**: writing `(value, key)` compiles if both types match, and the names then lie about the data. Second, **syntax**: a lambda that destructures uses parentheses around the component list, as in the `forEach` example. A single-parameter lambda without those parentheses receives the whole entry, not the first component. Nested destructuring is possible when a component itself supports `componentN`, but it becomes hard to read quickly.
 
-```kotlin
-// Counterexample: a plain class has no componentN, so the following line does not compile
-class Point(val x: Int, val y: Int)
-// val (x, y) = Point(1, 2)   // Compile error
-```
-
-### Good Example 1: Skip Unneeded Positions with Underscores
-
-```kotlin
-data class User(val id: Long, val name: String, val email: String)
-
-fun sendMail(user: User) {
-    // Explicitly expresses "only email matters"; discard the other positions with underscores
-    val (_, _, email) = user
-    send(email)
-}
-```
-
-The more recommended style is direct named access `user.email` — **destructuring only pays off in readability when you genuinely need several values at once**.
-
-### Good Example 2: Return Multiple Values with Pair / Triple and Destructure
-
-```kotlin
-// Returning two related results; destructuring makes the semantics clear
-fun parseRange(raw: String): Pair<Int, Int> {
-    val parts = raw.split("-")
-    return parts[0].toInt() to parts[1].toInt()
-}
-
-val (start, end) = parseRange("10-20")
-println("$start to $end")
-```
-
-When more than 3 values are returned, define a `data class` instead of using nested `Pair`s — nested destructuring like `((a, b), c)` quickly hurts readability.
-
-### Good Example 3: Destructuring While Iterating a Map
-
-```kotlin
-val scores = mapOf("Tom" to 90, "Amy" to 85)
-
-// Map.Entry provides component1 = key and component2 = value as extensions
-for ((name, score) in scores) {
-    println("$name => $score")
-}
-
-// Lambda parameter destructuring, using an underscore to ignore the value
-scores.forEach { (name, _) -> println(name) }
-```
-
-### Good Example 4: Add componentN to a Plain Class to Support Destructuring
-
-```kotlin
-class Version(private val raw: String) {
-    private val parts = raw.split(".")
-
-    // Hand-written componentN enables destructuring without requiring a data class
-    operator fun component1(): Int = parts.getOrNull(0)?.toIntOrNull() ?: 0
-    operator fun component2(): Int = parts.getOrNull(1)?.toIntOrNull() ?: 0
-}
-
-val (major, minor) = Version("2.6.1")   // major = 2, minor = 6
-```
-
-### Good Example 5: Nested Destructuring in a Lambda
-
-```kotlin
-// The value is itself a Pair; nested destructuring extracts three levels of information at once
-val data = mapOf("A" to (1 to "x"))
-data.forEach { (key, pair) ->
-    val (num, label) = pair
-    println("$key / $num / $label")
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Destructuring matches fields by variable name | Binding is entirely by the numeric order of `componentN`; variable names are just receivers, and renaming does not affect the value |
-| Properties in the class body of a `data class` can also be destructured | Only parameters declared in the primary constructor generate `componentN` |
-| `List` can be destructured without limit | The standard library only provides `component1`…`component5` for `List` / `Array` |
-| Destructuring declarations can only use `val` | `var (a, b) = pair` is also legal, supported since Kotlin 1.1 |
-| Lambda destructuring requires explicit types | Any type with `componentN` can be destructured; `(k, v)` in `Map.forEach` works through standard library extensions |
-| Destructuring improves readability the more you use it | Destructuring 5 positional parameters at once is less readable than named access; define a `data class` when more than 3 values are involved |
-
-## 6. Self-Check List
-
-- [ ] Can write the two equivalent lines that `val (a, b) = x` expands into and explain why `operator` is necessary.
-- [ ] Can state the scope within which a `data class` generates `componentN`, and how a plain class can support destructuring.
-- [ ] Know the maximum number of items a `List` can destructure, and what error occurs when exceeded.
-- [ ] Can judge whether a scenario should use destructuring or named access, and explain why.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Keep names aligned with component order. Use `_` for unused positions. Prefer named properties when a public API's positions are easy to confuse.

@@ -5,155 +5,58 @@ sidebar_label: "Objects & Companion Objects"
 description: "Explains the JVM implementation, initialization timing, and usage boundaries of singleton objects, companion objects, and object expressions."
 ---
 
-# Objects and Companion Objects
+Kotlin has three related constructs that create objects without a public constructor call. An **object declaration** defines a named singleton. A **companion object** is a singleton tied to a class. An **object expression** creates an anonymous instance at the point where the expression runs. They share syntax and differ in lifetime, initialization, and intended use.
 
-> Home entry: **Objects and Companion Objects — singleton objects, companion object, object expressions (anonymous objects)**
+## Singleton objects
 
-## 1. Key Takeaways
+`object Registry` declares one instance for the whole process. On the JVM, the compiler emits a final class with a private constructor and a public static field named `INSTANCE`. Call sites read `Registry.INSTANCE` and then invoke instance members.
 
-1. `object X {}` compiles to a class + a `public static final X INSTANCE` field + a private constructor; **initialization is lazy via class initialization**: `<clinit>` runs only on the first access to `X`.
-2. A `companion object` is an ordinary singleton object attached to the outer class (JVM field name `Companion`); its members are not static by default. Adding `@JvmStatic` generates extra static bridge methods on the outer class.
-3. Object expressions `object : Listener { ... }` are used when you need a "one-off implementation of an interface"; when they capture outer variables they become ordinary inner classes, and **each creation is a new instance**, completely different from a singleton's semantics.
+```kotlin
+object Registry {
+    fun id(): String = "main"
+}
+```
 
-## 2. How It Works
+Initialization is lazy and thread-safe. The instance is created the first time the object is accessed, under the JVM class-initialization lock. Later accesses reuse the same instance. Members of an object declaration cannot capture local variables from a surrounding function, because the object outlives any one call.
 
-### Compilation Differences of the Three Kinds of object
+Use an object declaration for a process-wide service, a stateless utility that must implement an interface, or a named strategy. Avoid hidden mutable global state. A singleton that stores changing data becomes a shared dependency that tests and concurrent callers must coordinate.
 
-| Form | JVM output | Number of instances | Can have constructor parameters |
+## Companion objects
+
+A `companion object` is an object declaration nested in a class. Callers reach its members through the class name, as in `Parser.parse(text)`. On the JVM, the compiler emits a nested class, often named `Companion`, and a static field on the outer class that holds the companion instance. Members remain instance methods of that nested object unless `@JvmStatic` is added. `@JvmStatic` also generates a real static method on the outer class for Java callers.
+
+```kotlin
+class Parser {
+    companion object {
+        fun parse(text: String): Parser = Parser()
+    }
+}
+```
+
+A companion object is initialized when the enclosing class is initialized, matching the timing of Java static state. First active use of the class, such as constructing an instance or reading a companion member, triggers that initialization. A class may have only one companion object. The companion can implement interfaces and can be named.
+
+Use a companion for factories, constants, and operations that belong to the type rather than to one instance. Prefer a top-level function when the operation needs no private access to the class. Do not treat a companion as a dumping ground for unrelated helpers.
+
+## Object expressions
+
+An object expression creates an anonymous object, often to implement an interface or extend a class for one use:
+
+```kotlin
+val listener = object : Runnable {
+    override fun run() {
+        println("tick")
+    }
+}
+```
+
+On the JVM, the compiler emits an anonymous class. A new instance is created each time the expression is evaluated. Initialization happens immediately at that point, not lazily on a later first access. The expression may capture local variables from the surrounding scope, including `var` locals.
+
+Use an object expression for a one-off implementation, especially when several methods must be supplied. Prefer a lambda when the target is a single-abstract-method interface and a lambda is clearer. Store the instance if it must be reused. Creating a new object expression on every call allocates a new object each time.
+
+| Construct | Instances | Initialization | Captures locals |
 | --- | --- | --- | --- |
-| `object Singleton` | Class + `INSTANCE` static field | Globally unique | No |
-| `companion object` | Static nested class of the outer class + `Companion` field | One per outer class | No |
-| `object : Api {}` object expression | Anonymous class; holds outer references when capturing variables | One per evaluation of the expression | No |
-| `class` + private constructor + `getInstance()` | Ordinary class | Depends on implementation | Yes |
+| `object` declaration | One | First access | No |
+| `companion object` | One per class | Enclosing class initialization | No |
+| Object expression | One per evaluation | When the expression runs | Yes |
 
-### Initialization Timing
-
-The singleton nature of `object` is guaranteed by JVM class initialization: `<clinit>` is executed under a JVM lock and is inherently thread-safe, so **no hand-written double-checked locking is needed**. The costs:
-
-- The first access to any member (even just reading a `val`) triggers initialization of the whole object;
-- If initialization throws, subsequent accesses to that class throw `NoClassDefFoundError` and cannot be retried;
-- Therefore, do not put heavy initialization logic in an `object` (such as blocking network requests or reading disk configuration).
-
-### The Real Identity of companion object
-
-```kotlin
-class Repo {
-    companion object {
-        const val BASE_URL = "https://api.example.com"
-        fun create(): Repo = Repo()
-    }
-}
-```
-
-Because `BASE_URL` is a `const val`, it is **inlined** as a constant at the call site without even accessing `Companion`; the real signature of `create()` is `Repo$Companion.create()`, and `Repo.create()` on the Kotlin side is just syntactic sugar. This has two consequences:
-
-| Concern | Without annotation | With `@JvmStatic` |
-| --- | --- | --- |
-| Kotlin calls | `Repo.create()` works | Also works |
-| Java calls | Must use `Repo.Companion.create()` | Can use `Repo.create()` |
-| Reflection lookup | Must find the `Companion` nested class | Static method on the outer class |
-| Generates a bridge method? | No | Yes, an extra static forwarder |
-
-### When Not to Use object
-
-`object` is **a breeding ground for global mutable state**. An `object` with `var` fields is equivalent to a global variable: it cannot be replaced in tests and cannot be made safe under concurrency; a typical anti-pattern is "caching user info in an object". When you need dependency injection or replaceability, use an ordinary class with constructor injection.
-
-## 3. Execution Flowchart
-
-```mermaid
-flowchart TD
-    A["First access to an object member"] --> B["JVM triggers class initialization"]
-    B --> C["Runs clinit: constructs the singleton instance and assigns it to INSTANCE"]
-    C --> D{"Did initialization throw?"}
-    D -- "No" --> E["Members are usable; later accesses read INSTANCE directly"]
-    D -- "Yes" --> F["Throws ExceptionInInitializerError"]
-    F --> G["Class is marked as failed; further access throws NoClassDefFoundError"]
-    E --> H["Concurrent access runs only once under the JVM class initialization lock"]
-```
-
-## 4. Code: From Problematic to Correct
-
-Anti-pattern: a hand-written double-checked locking singleton easily forgets `volatile`, so instruction reordering can expose a partially initialized object.
-
-```kotlin
-// Anti-pattern: hand-written lazy singleton; missing volatile may publish an unconstructed object
-class Config private constructor() {
-    companion object {
-        private var instance: Config? = null  // missing @Volatile
-
-        fun get(): Config {
-            if (instance == null) {
-                synchronized(this) {
-                    if (instance == null) {
-                        instance = Config()  // may assign before the constructor body runs
-                    }
-                }
-            }
-            return instance!!
-        }
-    }
-}
-```
-
-Pattern 1: use `object` to express a singleton directly; thread safety is provided for free by JVM class initialization.
-
-```kotlin
-// Pattern: the JVM guarantees <clinit> runs once under a lock; no synchronization code needed
-object AppConfig {
-    // Immutable fields, fully initialized together, inherently safe
-    val baseUrl: String = "https://api.example.com"
-    val timeoutMs: Long = 10_000L
-
-    // Can access an outer private constructor (if declared in the same file)
-    fun isDebug(): Boolean = baseUrl.contains("test")
-}
-
-// Usage: looks like a static member call, but is actually INSTANCE.baseUrl
-fun buildClient() = HttpClient(AppConfig.baseUrl, AppConfig.timeoutMs)
-```
-
-Pattern 2: put the factory method in a `companion object` and also expose a static entry to Java.
-
-```kotlin
-class UserRepository private constructor(
-    private val api: UserApi,
-) {
-    // const val is inlined into callers, with no Companion access overhead
-    companion object Factory {
-        const val PAGE_SIZE = 20
-
-        // @JvmStatic lets Java call UserRepository.create(api) directly
-        @JvmStatic
-        fun create(api: UserApi): UserRepository = UserRepository(api)
-    }
-}
-
-// Object expression: needs an "inline implementation" callback; creates a new instance each time
-fun observe(view: View) {
-    view.setOnClickListener(object : View.OnClickListener {
-        override fun onClick(v: View) = Unit  // anonymous object; can access outer local variables
-    })
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Fact |
-| --- | --- |
-| `object` is lazy, so there is no cost before use | Lazy loading is true, but the first access to any member initializes **the whole object**, including all `val`s |
-| Members of `companion object` are static members | They are generated in the `Companion` nested class by default; without `@JvmStatic`, Java must write `X.Companion.foo()` |
-| A `var` inside an `object` is just a normal field | It is process-level global mutable state: tests cannot reset it and concurrency is unprotected; use `val` whenever possible |
-| Object expressions are singletons too | Each evaluation creates a new instance, completely different from an `object` declaration |
-| `companion object` can declare constructor parameters | Not allowed; if you need parameters, use a factory method or `operator fun invoke` |
-| Throwing during `object` initialization can be retried later | Initialization failure is permanently recorded; further access throws `NoClassDefFoundError`, and only a process restart recovers |
-
-## 6. Self-Check Checklist
-
-- [ ] Can state which JVM mechanism guarantees thread safety of `object` singletons.
-- [ ] Can describe the bytecode differences caused by `const val` and `@JvmStatic` in a `companion object`.
-- [ ] Can distinguish instance counts between the `object X` declaration and the `object : X {}` object expression.
-- [ ] Can point out the concrete problems of "caching with `var` in an `object`" in tests and under concurrency.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Choose a named object when the instance is a long-lived singleton. Choose a companion when the singleton belongs to a class. Choose an object expression when the instance is local and short-lived.

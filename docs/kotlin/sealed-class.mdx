@@ -5,186 +5,51 @@ sidebar_label: "Sealed Classes & Interfaces"
 description: "Explains sealed's inheritance restrictions, how it works with when exhaustiveness checks, the key version changes in Kotlin 1.5 and 1.7, and how to choose among sealed classes, enums, and abstract classes."
 ---
 
-# Sealed Classes and Interfaces
+A **sealed** class or interface is a closed type hierarchy. The compiler knows every direct subtype. That knowledge lets `when` check that every case is handled. The cost is a restriction on who may inherit.
 
-> Home entry: **Sealed classes & interfaces — restricted inheritance hierarchies, combined with `when` to achieve exhaustive branches**
+## Inheritance restrictions
 
-## 1. Core Conclusions
-
-1. `sealed class` / `sealed interface` restricts all direct subtypes to the **same module and same package** (before Kotlin 1.5 they had to be in the same file), so the compiler knows the complete set of subtypes and `when` can perform exhaustiveness checks.
-2. Exhaustiveness checking is a hard requirement only when `when` is **used as an expression** (assignment, `return`, argument). When used as a plain statement, since Kotlin 1.7 a non-exhaustive `when` over `sealed`, enums, or `Boolean` is a compile error (in 1.6 it was only a warning).
-3. Its position lies between `enum` and open inheritance: more flexible than `enum` (each subclass can carry different fields), safer than `open` (adding a new subtype causes compile errors at every `when` instead of silently falling into `else`).
-
-## 2. How It Works
-
-### 2.1 Comparing Four Modeling Approaches
-
-| Dimension | `enum class` | `sealed class` | `sealed interface` | `open` / `abstract` |
-| --- | --- | --- | --- | --- |
-| Number of subtypes | Fixed constants, all with the same structure | Fixed set of classes | Fixed set of classes | Unlimited, extensible across modules |
-| Can each carry different fields | No | Yes | Yes | Yes |
-| Can implement multiple interfaces | Can implement multiple interfaces | Single inheritance | Can implement multiple interfaces | Single inheritance |
-| Can add subclasses across modules | No | No | No | Yes |
-| `when` exhaustiveness check | Yes | Yes | Yes | No, must write `else` |
-| Can be instantiated directly | No | No, constructor is `private` or `protected` | Not applicable | Yes |
-| Equality | Instance identity | Determined by each subclass | Determined by each subclass | Reference identity |
-
-The usual decision order is: identical structure → `enum`; different structures but finite members → `sealed`; needs extension by third parties → `open` / interface.
-
-### 2.2 Behavior Differences Across Versions
-
-| Version | Change |
-| --- | --- |
-| 1.0 | Direct subclasses of `sealed` must be in the **same file** as the sealed class |
-| 1.1 | Subclasses may be `data class` |
-| 1.5 | Subclasses may live in **other files of the same module and package**; `sealed interface` added |
-| 1.6 | Non-exhaustive `when` statements over `sealed`, enums, and `Boolean` produce a **warning** |
-| 1.7 | The above becomes a **compile error** |
-| 1.9 | `data object` added; field-less subtypes get stable class names in `toString` |
-
-These rules directly determine whether the same code compiles under different Kotlin versions; this is the easiest place to trip when upgrading AGP / Kotlin.
-
-### 2.3 How the Compiler Knows the Full Set
-
-The list of subtypes of a sealed class is recorded in the class metadata at compile time. When compiling `when`, the consumer reads this metadata and checks whether the branches cover each subtype:
-
-- Full coverage → the expression is legal and no `else` branch is generated;
-- Something missing → the `when` expression reports an error; since 1.7 `when` statements do too;
-- Once `else` is written → the protection is completely lost, and new subtypes are silently swallowed.
-
-So "do not write `else`" is not a style preference; it is a precondition for this mechanism to work.
-
-### 2.4 Common Modeling Patterns
-
-| Scenario | Recommended hierarchy |
-| --- | --- |
-| Network / UI state | `sealed interface UiState` + `data object Loading` + `data class Success(val data: T)` + `data class Error(val message: String)` |
-| One-way event stream | `sealed interface Event` + several `data object` / `data class` |
-| Form validation result | `sealed interface Valid` + `data class Invalid(val field: String, val reason: String)` |
-| Needs further layering | Subtypes can themselves be `sealed`, forming a nested exhaustive tree |
-
-For states without fields, always use `data object` (1.9+) instead of `object`: the former has a readable `toString()` and type-based `equals`, so logs will not show `State$Loading@3f9a`.
-
-## 3. Execution Flowchart
-
-```mermaid
-flowchart TD
-    A["Add a new sealed subtype"] --> B["Recompile the consuming module"]
-    B --> C["Compiler reads the full subtype set from sealed class metadata"]
-    C --> D["Check each when branch"]
-    D --> E{"Do the branches cover all subtypes?"}
-    E -- "Covered" --> F["Compiles; no else branch generated"]
-    E -- "Missing and no else" --> G["Error at expression position: when must be exhaustive"]
-    E -- "Missing but has else" --> H["Compiles; new state silently swallowed"]
-    G --> I["Add the missing branch"]
-    H --> J["Remove else to expose the omission"]
-    I --> F
-    J --> G
-```
-
-## 4. Code: From Problematic to Correct
-
-Counterexample: expressing state with string constants plus an abstract class; `when` must have an `else`, and adding a new state gives no compile-time warning at all.
+A sealed class cannot be instantiated. Direct subclasses must be declared in the same package and the same module as the sealed type. Nested subclasses inside the sealed type itself are also allowed. Indirect subclasses, meaning subclasses of a subclass, may live elsewhere if the intermediate type is not sealed.
 
 ```kotlin
-// Counterexample 1: string constants to distinguish states; typos do not error and each state cannot carry its own data
-const val STATE_LOADING = "loading"
-const val STATE_SUCCESS = "success"
-
-abstract class UiState {
-    // Counterexample 2: open inheritance + mandatory else; a new subclass silently falls back to the default text
-    fun describe(): String = when (this) {
-        is LoadingState -> "Loading"
-        is SuccessState -> "Success"
-        else -> ""                       // new states are swallowed, showing a blank page in production
-    }
-}
-
-class LoadingState : UiState()
-class SuccessState : UiState()
-class NewlyAddedState : UiState()        // after adding it, describe returns an empty string with no compile error
+sealed class Result
+data class Ok(val value: String) : Result()
+data class Err(val message: String) : Result()
 ```
 
-Positive example 1: `sealed interface` + a `when` expression without `else`; adding a new subtype immediately fails to compile.
+These rules keep the set of direct subtypes finite and visible to the compiler. A library consumer cannot add a new direct subtype in another module. Each subtype may still carry different properties. That is the main difference from an enum, whose entries share one class shape.
+
+## Exhaustiveness with when
+
+When `when` is used as an expression over a sealed type, every direct subtype must appear, or the expression needs an `else` branch. If a new subtype is added later, the compiler reports every `when` expression that no longer covers the hierarchy.
 
 ```kotlin
-sealed interface UiState {
-    data object Loading : UiState                       // field-less states use data object
-    data class Success(val items: List<String>) : UiState
-    data class Error(val message: String, val cause: Throwable? = null) : UiState
-}
-
-// expression position, no else: adding a subtype makes the compiler report a non-exhaustive when here
-fun UiState.describe(): String = when (this) {
-    UiState.Loading -> "Loading"
-    is UiState.Success -> "Success, ${items.size} items"
-    is UiState.Error -> "Failed: $message"
+fun message(result: Result): String = when (result) {
+    is Ok -> result.value
+    is Err -> result.message
 }
 ```
 
-Positive example 2: render directly from the return value of `when`, converging the "state → UI" mapping into one place and avoiding scattered state checks.
+An `else` branch silences that check. Prefer listing every subtype when compile-time coverage matters. A `when` used as a statement does not always require exhaustiveness, but an exhaustive expression is the usual way to consume a sealed result.
 
-```kotlin
-sealed interface CheckResult {
-    data object Ok : CheckResult
-    data class Warn(val code: Int, val msg: String) : CheckResult
-    data class Fatal(val msg: String) : CheckResult
-}
+Smart casts apply in each `is` branch, so subtype properties are available without an extra cast.
 
-// each branch gets the subclass's own fields, which enum cannot do
-fun render(result: CheckResult): String = when (result) {
-    CheckResult.Ok -> ""
-    is CheckResult.Warn -> "[W$code] $msg"
-    is CheckResult.Fatal -> "[E] $msg"
-}
+## Kotlin 1.5 and 1.7
 
-// when some logic needs to be "partially shared", extract it into a function instead of adding else to when
-fun isBlocking(result: CheckResult): Boolean = when (result) {
-    CheckResult.Ok -> false
-    is CheckResult.Warn -> result.code >= 500
-    is CheckResult.Fatal -> true
-}
-```
+Kotlin 1.5 made two important changes. Sealed interfaces were added, so a type can join a closed hierarchy without inheriting a sealed class. The location rule was also relaxed: direct subtypes may live in any file of the same package and module. Before 1.5, direct subclasses of a sealed class had to be in the same file.
 
-Positive example 3: nested sealed types express two levels of state while still preserving exhaustiveness.
+Kotlin 1.7 changed constructor visibility. Constructors of a sealed class are `protected` by default. Before 1.7 they were `private`. Protected constructors still prevent construction from outside the hierarchy, and they allow subclasses to call the sealed constructor in the ordinary way.
 
-```kotlin
-sealed interface PageState {
-    data object Loading : PageState
-    sealed interface Loaded : PageState {          // the nested level is itself sealed
-        data class Empty(val query: String) : Loaded
-        data class Content(val items: List<String>) : Loaded
-    }
-    data class Failed(val reason: String) : PageState
-}
+Code that targets older language versions must keep subtypes in one file and cannot use sealed interfaces. Current code can spread subtypes across a package and can seal an interface.
 
-fun label(state: PageState): String = when (state) {
-    PageState.Loading -> "Loading"
-    is PageState.Loaded.Empty -> "No results: ${state.query}"
-    is PageState.Loaded.Content -> "${state.items.size} items"
-    is PageState.Failed -> "Failed: ${state.reason}"
-}
-```
+## Choosing among sealed types, enums, and abstract classes
 
-## 5. Common Pitfalls
+| Kind | Set of cases | Data per case | `when` exhaustiveness |
+| --- | --- | --- | --- |
+| Enum | Fixed named constants | Same properties on every entry | Yes |
+| Sealed class or interface | Fixed direct subtypes | Each subtype may differ | Yes |
+| Abstract class | Open unless designed otherwise | Each subclass may differ | No, unless `else` is used |
 
-| Misconception | Fact |
-| --- | --- |
-| Writing `else` is safer | `else` prevents new subtypes from raising errors and silently swallows states; remove it |
-| Sealed subclasses can be placed in another module | They must be in the same module and package (before 1.5, also the same file); cross-module fails to compile |
-| Sealed classes can be instantiated | No; the constructor can only be `private` or `protected` |
-| A `when` statement compiles without `else` | Since 1.7, non-exhaustive statements over sealed, enums, and `Boolean` error (in 1.6 it was only a warning) |
-| sealed and enum are interchangeable | enum constants all have the same structure; sealed subclasses can each carry different fields and can implement multiple interfaces |
-| A plain `object` is enough for field-less subtypes | A regular `object`'s `toString` outputs the instance address, which is hard to read in logs; prefer `data object` from 1.9 |
+Use an enum when every case is a constant with the same shape, such as a direction or a status code. Use a sealed class or interface when each case carries different data, such as success versus failure. Use an ordinary abstract class when new subclasses must remain possible in other modules.
 
-## 6. Self-Test Checklist
-
-- [ ] I can state sealed's inheritance location restrictions and what Kotlin 1.5 relaxed compared with 1.0.
-- [ ] I can explain the difference between `when` expressions and `when` statements for exhaustiveness checks, and the change from 1.6 → 1.7.
-- [ ] I can give at least three criteria for choosing sealed rather than enum or open class.
-- [ ] I can explain why `else` should not be written in a sealed `when`, and what happens to new subtypes after removing `else`.
-
-## Further Reading
-
-- Back to section index [Kotlin Language Basics](/docs/kotlin)
-- Back to home overview [Knowledge Base](/)
+Prefer a sealed interface when a subtype must also inherit another class. Prefer a sealed class when the hierarchy shares stored state. Avoid an `else` branch on a sealed `when` expression if you want the compiler to report a missing case.

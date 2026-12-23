@@ -5,160 +5,49 @@ sidebar_label: "Visibility Modifiers"
 description: "Explains the actual scope of the four visibility modifiers within a class, in subclasses, within a module, and outside a module, plus the implementation details of internal name mangling."
 ---
 
-# Visibility Modifiers
+A **visibility modifier** decides which source declarations may refer to a class, function, or property. Kotlin has four modifiers: `private`, `protected`, `internal`, and `public`. The default is `public`. A **module** is a set of Kotlin files compiled together, such as one Gradle source set.
 
-> Home entry: **Visibility Modifiers — the scope of private, protected, internal (within a module), and public**
+## Scope of the four modifiers
 
-## 1. Core Takeaways
+For members of a class, the four modifiers mean:
 
-1. Kotlin has four visibilities: `private`, `protected`, `internal`, and `public` (the default). It **does not have Java's package-private**; `internal` means "visible within a module", where a module is one Gradle module or one compilation unit.
-2. `protected` is completely different from Java: it is **visible only to subclasses, and other classes in the same package cannot see it**; also `protected` cannot modify top-level declarations and cannot be used for `object` members.
-3. `internal` is implemented on the JVM through **name mangling** (`foo` becomes `foo$module_name`), so it is only a compile-time soft constraint that reflection and Java code can bypass.
+- `private`: visible only inside that class, including nested declarations of the class.
+- `protected`: visible inside that class and in subclasses. It is not visible to unrelated classes in the same module.
+- `internal`: visible to any declaration in the same module.
+- `public`: visible wherever the declaring class is visible.
 
-## 2. How It Works
+Top-level declarations follow a related rule. `private` at the top level means visible inside the same file. `protected` is not allowed at the top level. `internal` and `public` keep the module and universal meanings.
 
-### Visibility Scope Comparison
+```kotlin
+class Session {
+    private val token = "abc"
+    protected fun refresh() {}
+    internal fun debugId(): String = token
+    fun isOpen(): Boolean = true
+}
+```
 
-| Modifier | Same class | Subclasses | Same module | Cross-module |
+## Within a class, subclasses, a module, and outside
+
+The table records class-member access. "Subclass" means a subclass in the same module. "Same module" means another class in the module that is not a subclass. "Outside" means another module. A subclass in another module can use `protected` and `public` members, and cannot use `private` or `internal` members.
+
+| Modifier | Same class | Subclass | Same module, not a subclass | Other module |
 | --- | --- | --- | --- | --- |
-| `private` (class member) | Visible | Not visible | Not visible | Not visible |
-| `private` (top-level) | This file only | Not visible | Not visible | Not visible |
-| `protected` | Visible | Visible | Visible only through subclasses | Visible only through subclasses |
-| `internal` | Visible | Visible | Visible | Not visible |
-| `public` | Visible | Visible | Visible | Visible |
+| `private` | Yes | No | No | No |
+| `protected` | Yes | Yes | No | No |
+| `internal` | Yes | Yes | Yes | No |
+| `public` | Yes | Yes | Yes | Yes, if the class is visible |
 
-Note that `private` on a top-level declaration means **file-level**, not package-level: accessible within the same file, but another file in the same package cannot access it.
+A subclass can override a `protected` or `public` member. It cannot see a `private` member of the parent. An `internal` member is visible to a subclass in the same module and hidden from a subclass in another module. An override may keep the original visibility or widen it; it may not narrow it. Prefer matching the original visibility.
 
-### How internal Is Implemented
+## Internal name mangling
 
-The JVM has no module-level visibility, so the Kotlin compiler:
+The JVM has no `internal` access level. Kotlin therefore compiles `internal` declarations as `public` bytecode and records the Kotlin visibility in metadata. Other Kotlin modules read that metadata and refuse to call the original names.
 
-- Mangles the names of `internal` **functions**: `fun load()` compiles to a symbol like `load$app_release()`;
-- Similarly mangles the class names of `internal` **classes**;
-- For `internal` **properties**, mangles the getter/setter names, while the field itself usually remains `private`.
+Function and property names are **mangled**: the compiler appends the module name so that two modules can declare internal members with the same signature. An internal function `debugId` in a module named `notes` may appear in bytecode as `debugId$notes`. Class names are not rewritten in the same way. An `internal` class remains a public JVM class whose Kotlin metadata marks it internal.
 
-This has two consequences: first, Java callers must write out the mangled names verbatim (which is nearly unusable); second, **different compilation units of the same module must use the same module name**, otherwise you get the bizarre error "my colleague can call it, but I cannot". In Gradle the module name defaults to `archivesName` and can be overridden with the `-module-name` compiler parameter.
+Java code does not read Kotlin visibility metadata. Java can call a mangled internal member if it uses the bytecode name. `internal` is therefore a Kotlin compiler boundary, not a JVM security boundary. Keep secrets and authorization checks out of visibility modifiers.
 
-### Why There Is No Package-Private
+The module name comes from the compiler setting, often the Gradle module name. Two modules compiled with the same module name can see each other's mangled internals if they also share a classpath. Give each module a distinct name.
 
-Package-private (Java's default) relies on the assumption that "package boundaries are stable", but in Kotlin multiplatform and incremental compilation scenarios, packages are not effective encapsulation units. Kotlin uses `internal` to lift the boundary to the "module": coarser granularity but more controllable — packages can be refactored freely inside a module without breaking the external contract.
-
-### Selection Strategy
-
-| Scenario | Recommended | Reason |
-| --- | --- | --- |
-| Helper methods used only inside a type | `private` | Minimal exposure; changes affect no callers |
-| Hooks that subclasses need to override or read | `protected` | Open only to the inheritance hierarchy |
-| Implementation classes shared between modules in a multi-module project | `internal` | Invisible to the app module, avoiding misuse |
-| APIs of an external SDK | `public` | Explicitly annotated, handled carefully with `@PublishedApi` |
-
-## 3. Execution Flow Diagram
-
-```mermaid
-flowchart TD
-    A["Adding a declaration and choosing its visibility"] --> B{"Used only in the current file?"}
-    B -- "Yes" --> C["private"]
-    B -- "No" --> D{"Used only inside the current class?"}
-    D -- "Yes" --> E["private class member"]
-    D -- "No" --> F{"Do subclasses need to override it?"}
-    F -- "Yes" --> G["protected"]
-    F -- "No" --> H{"Only needs to be visible in this module?"}
-    H -- "Yes" --> I["internal"]
-    H -- "No" --> J["public, and treat it as an external contract"]
-```
-
-## 4. Code: From Problematic to Correct
-
-Anti-pattern: every member is written as `public`, turning implementation details into a de facto API.
-
-```kotlin
-// Anti-pattern: internal cache and helper methods are fully exposed, so external code can bypass validation and modify state
-class UserStore {
-    val cache = mutableMapOf<String, String>()  // External code can call clear() directly
-    var loading = false                          // External code can set it at will
-
-    fun put(key: String, value: String) {
-        cache[key] = value
-    }
-
-    fun clearInternal() {                       // Leaks into external code and is mistaken for an API
-        cache.clear()
-        loading = false
-    }
-}
-```
-
-Good Pattern 1: confine state with `private` and expose only the necessary entry points.
-
-```kotlin
-class UserStore {
-    // Internal state is private; the outside can only read and write through controlled methods
-    private val cache = mutableMapOf<String, String>()
-    private var loading = false
-
-    // Expose only a read-only view; the type itself prevents external modification
-    val keys: Set<String> get() = cache.keys
-
-    fun put(key: String, value: String) {
-        require(key.isNotBlank()) { "key must not be blank" }
-        cache[key] = value
-    }
-
-    // Helper logic is private, so refactoring needs no concern for callers
-    private fun resetLoading() {
-        loading = false
-    }
-}
-```
-
-Good Pattern 2: use `internal` to isolate implementations that are "shared within the module, hidden outside the module".
-
-```kotlin
-// Used only inside the app module, not exposed externally
-internal class ApiEnvelopeParser {
-    internal fun parse(raw: String): Map<String, String> =
-        raw.split('&').associate {
-            val idx = it.indexOf('=')
-            it.substring(0, idx) to it.substring(idx + 1)
-        }
-}
-
-// The public entry point stays public, keeping internal implementation details from leaking
-class ApiClient internal constructor(
-    private val parser: ApiEnvelopeParser,
-) {
-    fun get(path: String): Map<String, String> = parser.parse(path)
-}
-
-// protected is open only to subclasses; other classes in the same package cannot access it either
-abstract class BasePresenter {
-    protected abstract fun onBind()
-    protected val tag: String = "presenter"
-}
-
-class MainPresenter : BasePresenter() {
-    override fun onBind() = println(tag)  // Subclasses can access it
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| `protected` equals Java's package-private plus subclass visibility | Kotlin's `protected` does not include package visibility; non-subclasses in the same package cannot see it |
-| `internal` is a strong runtime constraint | It is only a compile-time constraint; reflection and Java code can access it via the mangled names |
-| Top-level `private` is package-visible | It is **file-level** visible; another file in the same package cannot access it |
-| `internal` always interoperates across modules | It is only valid within the same compilation module; different Gradle modules are different modules |
-| `private` can modify interface methods | No; interface members cannot be declared `private` (since Kotlin 1.4 only private implementation methods inside an interface are allowed, not abstract members) |
-| Constructors cannot have visibility | They can; `internal constructor(...)` and `private constructor(...)` are common factory-pattern forms |
-
-## 6. Self-Check Checklist
-
-- [ ] Can draw the visibility table of the four modifiers across the four columns "in class / subclasses / same module / cross-module".
-- [ ] Can explain how `internal` is implemented in bytecode and why it cannot stop reflection.
-- [ ] Can explain why Kotlin has no Java package visibility and how the `internal` boundary is defined.
-- [ ] Can give a concrete example where a member mistakenly marked `public` lets external code bypass validation.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Use `private` for details that only the class needs. Use `protected` only for members designed for subclasses. Use `internal` for module-wide APIs that should not leave the module. Use `public` for the supported external API. Avoid `internal` as a substitute for encapsulation inside a single class.

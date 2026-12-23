@@ -5,161 +5,59 @@ sidebar_label: "if / when Expressions"
 description: "This guide explains the result type of if and when used as expressions, the four kinds of when branch conditions, the subjectless when form for multi-condition checks, and how exhaustiveness checking differs across Kotlin versions."
 ---
 
-# if / when Expressions
+In Kotlin, `if` and `when` can be **expressions**: each construct produces a value that can be stored, returned, or passed onward. The compiler then checks that every reachable branch yields a compatible type. Used as statements, they still control flow, but they need not produce a value.
 
-> Home entry: **if / when Expressions — they produce values; `when` supports a subjectless form as multi-way conditionals**
+## Result type of `if` and `when` expressions
 
-## 1. Core Conclusions
+An `if` used as an expression must include `else`. The result type is the common supertype of the two branches. If one branch is `String` and the other is `String`, the result is `String`. If the branches share only `Any`, the result is `Any`.
 
-1. Kotlin's `if` is an **expression**, so `val x = if (c) a else b` is valid; that is why the language has no Java-style ternary operator `? :`. Without an `else`, the result type of `if` is `Unit`.
-2. `when` is both a statement and an expression: in assignment, `return`, or argument positions it **must be exhaustive** (either has an `else` or covers all subtypes). As a pure statement, since Kotlin 1.7 a non-exhaustive `when` over `sealed`, enums, `Boolean`, or `Unit` is an error (in 1.6 it was only a warning).
-3. The subjectless form `when { cond1 -> ...; else -> ... }` treats each branch as a boolean expression, evaluated in written order and stopping at the first match. It is a good replacement for long `if-else if` chains, offering better readability and the enforced check that `else` is never forgotten.
+```kotlin
+val status = if (score >= 60) "pass" else "retry"
+val band = when (score) {
+    in 90..100 -> "excellent"
+    60, 70, 80 -> "pass"
+    else -> "retry"
+}
+```
 
-## 2. How It Works
+A `when` used as an expression must cover every possible input, either with exhaustive branches or with `else`. The result type is the common supertype of all branch results. If a branch throws or calls `error`, that branch has type `Nothing`, which is compatible with every other result type.
 
-### 2.1 Expression Position vs. Statement Position
+## Four kinds of `when` branch conditions
 
-| Position | Example | Must be exhaustive? | Result type |
-| --- | --- | --- | --- |
-| Assignment | `val x = when (v) { ... }` | Yes | The common upper bound of all branches |
-| Function body (expression body) | `fun f() = if (c) 1 else 2` | Yes | Same as above |
-| As an argument | `println(when (v) { ... })` | Yes | Same as above |
-| Standalone statement | `when (v) { ... }` | Error on sealed / enum / Boolean since 1.7 | `Unit` |
-| `if` without else | `if (c) doX()` | Not applicable | `Unit` |
+A `when` with a subject tests that subject against each branch. Four condition forms are available:
 
-The result type of a branch is the **common upper bound**: `when { ... -> 1; ... -> "s" }` yields `Any`. If a branch is `null` or `throw`, the upper bound becomes nullable or that branch is ignored (`Nothing` is a subtype of every type).
-
-### 2.2 The Four Kinds of when Branch Conditions
-
-| Branch form | Example syntax | Notes |
+| Kind | Example | Meaning |
 | --- | --- | --- |
-| Constant | `0, 1 ->` | Combine multiple values with commas; matches any of them |
-| Arbitrary expression | `someExpr ->` | Each branch can be a function call, evaluated in order |
-| Range / collection containment | `in 1..10 ->`, `in valid ->` | Syntactically it is `contains`; ranges use the `in` prefix |
-| Type check | `is String ->` | Works with smart casts; `!is` is also available |
+| Equality | `1 -> "one"` | The subject equals this value |
+| Several values | `2, 3 -> "few"` | The subject equals any listed value |
+| Range or membership | `in 4..10 -> "mid"` | The subject is in the range or collection; `!in` negates the test |
+| Type | `is String -> subject.length` | The subject is an instance of the type; `!is` negates the test |
 
-The subject of `when` can also be a declaration: `when (val n = parse(input)) { ... }` (since Kotlin 1.3). `n` is visible inside the branches, saving a temporary variable and enabling smart casts.
+After a successful `is` check, the compiler smart-casts the subject in that branch. Branches are tried in order, so a more specific test must appear before a broader one.
 
-### 2.3 Evaluation Order and Side Effects
+## Subjectless `when` for several conditions
 
-`when` matches branches from top to bottom and **stops at the first match**; there is no C-style fallthrough. Therefore:
-
-- A subject expression with side effects is evaluated only once (`when (nextToken())` calls it a single time).
-- Branch conditions are expressions too, and not all of them are necessarily evaluated: later conditions are evaluated only if earlier branches did not match.
-- `else` must be the last line, otherwise compilation fails.
-
-### 2.4 Adding else Silences Exhaustiveness Checking
-
-When writing `when` over a `sealed` type, the right thing to do is **not to write `else`**: that way, when a new subtype is added, the compiler reports "when expression must be exhaustive" at every `when`, forcing you to handle the new branch. Once you casually add `else -> Unit`, this protection is completely lost and new states are silently swallowed — a common root cause of lost UI state in Android.
-
-## 3. Execution Flow Diagram
-
-```mermaid
-flowchart TD
-    A["Enter if or when"] --> B{"Is it if?"}
-    B -- "Yes" --> C{"Is the condition true?"}
-    C -- "True" --> D["Take the value of the then branch"]
-    C -- "False" --> E{"Does an else branch exist?"}
-    E -- "Yes" --> F["Take the value of else"]
-    E -- "No" --> G["The overall type is Unit"]
-    B -- "No" --> H["Evaluate the subject of when"]
-    H --> I["Match branch conditions in written order"]
-    I --> J{"Does any branch match?"}
-    J -- "Yes" --> K["Take that branch's value and stop matching"]
-    J -- "No" --> L{"Is there an else branch?"}
-    L -- "Yes" --> M["Take the value of else"]
-    L -- "No" --> N{"In an expression position?"}
-    N -- "Yes" --> O["Compile error: when must be exhaustive"]
-    N -- "No" --> P["Errors on sealed and enum since 1.7"]
-```
-
-## 4. Code: From Problematic to Correct
-
-Bad example: nested multi-level `if-else`, using `var` to hold the result, and casually adding `else` to a sealed type.
+A **subjectless** `when` omits the value in parentheses. Each branch is a Boolean condition. This form replaces a chain of `if` / `else if` when several independent checks must be ordered:
 
 ```kotlin
-sealed interface OrderState {
-    object Created : OrderState
-    data class Paid(val amount: Double) : OrderState
-    data class Failed(val reason: String) : OrderState
-}
-
-fun describeBad(state: OrderState): String {
-    var text = ""
-    // Bad example 1: checks the same value repeatedly, with nesting growing as branches increase
-    if (state is OrderState.Paid) {
-        if (state.amount > 0) {
-            text = "Paid ${state.amount}"
-        } else {
-            text = "Invalid amount"
-        }
-    } else if (state is OrderState.Failed) {
-        text = "Failed ${state.reason}"
-    } else if (state is OrderState.Created) {
-        text = "Created"
-    } else {
-        // Bad example 2: else swallows exhaustiveness checking; new subtypes silently return an empty string
-        text = ""
-    }
-    return text
+val label = when {
+    score < 0 -> "invalid"
+    score >= 90 -> "excellent"
+    score >= 60 -> "pass"
+    else -> "retry"
 }
 ```
 
-Good example 1: use a `when` expression without `else`, letting the compiler guarantee exhaustiveness.
+The first true condition wins. Place narrow or exceptional checks first. Include `else` when the `when` is used as an expression and the conditions do not already cover every case.
 
-```kotlin
-fun describe(state: OrderState): String = when (state) {
-    OrderState.Created -> "Created"                       // object subtypes use their name directly
-    is OrderState.Paid -> if (state.amount > 0) "Paid ${state.amount}" else "Invalid amount"
-    is OrderState.Failed -> "Failed ${state.reason}"
-    // No else: when a new OrderState subtype is added, the compiler reports non-exhaustiveness here
-}
-```
+## Exhaustiveness across Kotlin versions
 
-Good example 2: a subjectless `when` as a multi-condition guard is cleaner than an `if-else if` chain and forces a fallback.
+An **exhaustive** `when` handles every possible value of the subject. Enums and sealed hierarchies support this check. When a new enum constant or sealed subtype is added, the compiler can flag `when` expressions that lack a branch.
 
-```kotlin
-fun shippingFee(total: Double, vip: Boolean, remote: Boolean): Double = when {
-    total >= 99.0 -> 0.0                                  // free shipping above the threshold; matched first
-    vip && !remote -> 0.0                                 // VIP and not remote
-    remote -> 15.0
-    else -> 8.0                                           // for a subjectless when used as an expression, else is mandatory
-}
-```
+Kotlin versions differ in how strictly they apply that check to `when` used as a statement:
 
-Good example 3: combine `try` with `when` to express parse failures as values rather than exception flow.
+- Before Kotlin 1.7, a `when` expression on an enum or sealed type had to be exhaustive, while a `when` statement could omit branches.
+- Kotlin 1.6 reported a warning for a non-exhaustive `when` statement on those types.
+- From Kotlin 1.7 onward, a `when` statement on an enum or sealed type must also be exhaustive, or the compiler reports an error.
 
-```kotlin
-fun parseLevel(raw: String?): Int {
-    // The when subject can include a declaration; n is available and smart-cast inside branches
-    return when (val n = raw?.trim()?.toIntOrNull()) {
-        null -> 0
-        in Int.MIN_VALUE..0 -> 0                          // negative numbers and 0 map to 0
-        in 1..5 -> n
-        else -> 5                                          // cap out-of-range values
-    }
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Kotlin has a ternary operator | No, `? :` is not valid; use `if (c) a else b` |
-| `when` is a statement and cannot produce a value | It is also an expression: assign it, pass it as an argument, or `return` it directly |
-| Adding `else` to a `when` over a sealed type is safer | The opposite: `else` stops errors when new subtypes are added, so states are silently swallowed |
-| A subjectless `when` can omit `else` | As an expression, `else` is mandatory or compilation fails |
-| Constants in branches may repeat | Duplicate constants cause errors or unreachable warnings; reversing parent/child branch order silently takes the wrong branch |
-| Branches fall through automatically | Kotlin has no fallthrough and stops at the first match; sharing logic requires combining conditions explicitly or extracting a function |
-
-## 6. Self-Check Checklist
-
-- [ ] Can state the result type of `if` without `else`, and why it cannot be assigned to a non-`Unit` variable.
-- [ ] Can write one example for each of the four `when` branch forms, and point out which one enables smart casts.
-- [ ] Can explain why `when` over a `sealed` type should not include `else`.
-- [ ] Know the behavior change for non-exhaustive `when` statements since Kotlin 1.7 and which types it affects.
-
-## Further Reading
-
-- Back to section index [Kotlin Language Basics](/docs/kotlin)
-- Back to home overview [Knowledge Base](/)
+An `else` branch satisfies exhaustiveness for open types and for values the compiler cannot list. Adding `else` to a closed enum or sealed `when` silences the compiler when a new case appears. Prefer listing every case so later additions remain visible. For a statement that truly needs a fallback, keep `else` and handle the unknown case explicitly.

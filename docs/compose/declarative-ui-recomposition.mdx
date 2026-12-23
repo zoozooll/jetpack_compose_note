@@ -5,165 +5,44 @@ sidebar_label: "Declarative UI & Recomposition"
 description: "Starting from Compose's three-phase pipeline, explains what recomposition is, when it happens, how far it reaches, and why recomposition itself is not expensive."
 ---
 
-# Declarative UI & Recomposition
+Compose builds a screen from a description rather than from a sequence of view mutations. That description is produced by composable functions and then turned into pixels by a three-phase pipeline. Recomposition is the composition phase running again after observed state changes. Understanding when that rerun starts, how far it spreads, and why the rerun itself is cheap is the basis of Compose performance work.
 
-> Homepage entry: **Declarative UI & Recomposition — State changes trigger recomposition; recomposition is local and skippable**
+## The three-phase pipeline
 
-## 1. Key Takeaways
+Each frame that needs an update walks three phases in order. Composition executes composable functions and records what should appear. Layout measures children against incoming constraints and places them. Drawing issues the paint commands for the placed tree.
 
-1. Declarative UI means "**describing what the interface looks like for a given state**", rather than "**modifying the interface step by step**". When state changes, the framework re-executes the affected function fragments, diffs the result, and updates the real UI tree.
-2. A full render has three phases: **Composition → Layout → Draw**. A state change does not necessarily go through all three phases; many changes only trigger one segment of them.
-3. Recomposition is **local and skippable**: a state change only restarts "the code blocks that read that state", and the parts that did not read it are skipped. This is why Compose dares to "re-execute functions" on every state change.
+A later phase can run without repeating an earlier one. A color change that is read only during drawing can skip composition and layout. A size change can skip composition and still run layout and drawing. Recomposition is therefore only the first phase, not a synonym for “redraw the screen.”
 
-## 2. What Exactly Is the Difference Between Imperative and Declarative
+## What recomposition is and when it happens
 
-| Dimension | Imperative (View + `findViewById`) | Declarative (Compose) |
-| --- | --- | --- |
-| Source of the UI | Holds a mutable View tree and manually changes properties | Functions return a UI description; the framework maps it to the real tree |
-| State and UI | Two-way sync, easy to miss updates | One-way: state → UI; the UI does not mutate state back |
-| Update granularity | You manually specify which View to change | The framework infers it from the "read relationships" |
-| Cost of re-executing functions | Unimaginable | Acceptable, because only the necessary fragments re-run |
-| Typical bug | State and View get out of sync | State placed in the wrong spot causes excessive recomposition |
+Recomposition is a subsequent execution of composable functions that already ran during the initial composition. The runtime compares the new output with the tree stored from the previous run and applies the differences. Functions that did not need to run are left untouched.
 
-## 3. The Three-Phase Pipeline and Where Recomposition Fires
+The first composition creates the tree. Every later composition pass is a recomposition. The goal of that pass is to produce an updated description, not to mutate widgets by hand.
 
-```mermaid
-flowchart TD
-    S["State change (write to mutableStateOf)"] --> A["Compose runtime receives an invalidation notification"]
-    A --> B["Composition phase<br/>Re-execute invalidated composables and produce a new UI description"]
-    B --> C{"Did the structure or size change?"}
-    C -- "Changed (e.g. node added, size changed)" --> D["Layout phase<br/>measure + place, computing position and size"]
-    C -- "Only draw parameters changed (e.g. color)" --> F["Skip layout"]
-    D --> E["Draw phase<br/>Actually write to RenderNode"]
-    F --> E
-    E --> G["UI update complete"]
-```
+Recomposition is scheduled when snapshot state that a composable read is written with a value that is not equal under that state’s policy. The runtime marks the scopes that observed the read as invalid and asks them to run again on the next frame.
 
-Each of the three phases reads a different kind of State, which is the foundation of Compose performance optimization:
-
-| Phase | Typical state read | Effect when it changes only in this phase |
-| --- | --- | --- |
-| Composition | The string of `Text`, an `if` branch condition, list data | Must re-execute the composable |
-| Layout | Lambda of `Modifier.offset`, `animateContentSize` | Skips composition, only re-measures and re-places |
-| Draw | The color of `Modifier.background`, draw parameters inside `Canvas` | Redraw only, the fastest path |
-
-So putting animation parameters inside layout- or draw-related lambdas is more performant than putting them in the composition phase.
-
-## 4. Code: The Locality of Recomposition
-
-### The correct way: state is only read where it is needed
+A write that stores an equal value does not invalidate readers. A parent running again does not by itself force every child to run: a child can skip when its inputs are unchanged and the compiler marked the function skippable. Composition can also be requested by the host when the window is first attached.
 
 ```kotlin
 @Composable
-fun CounterScreen() {
-    var count by remember { mutableStateOf(0) }
-
-    Column {
-        Text("Click count stats")          // Does not read count, gets skipped on recomposition
-
-        CounterText(count)            // The parameter changed, so it needs to recompose
-
-        Button(onClick = { count++ }) {  // count is only read inside the lambda; the button itself does not recompose
-            Text("Add one")
-        }
-    }
-}
-
-@Composable
-fun CounterText(count: Int) {
-    Text("Current count: $count")
-}
-```
-
-When `count` changes, only the **recomposition scope** containing `CounterText` re-executes; `Text("Click count stats")` and `Button` are skipped.
-
-```mermaid
-flowchart LR
-    subgraph P["Recomposition scope of CounterScreen"]
-        direction TB
-        T1["Title Text<br/>Does not read count → skippable"]
-        T2["CounterText<br/>Reads count → recomposes"]
-        T3["Button<br/>Only reads count on click → skippable"]
-    end
-    S["count++"] --> T2
-```
-
-### Counter-example 1: Lifting the state read to the parent
-
-```kotlin
-@Composable
-fun CounterScreenBad() {
-    var count by remember { mutableStateOf(0) }
-
-    // Read count at the top level of the parent composable
-    Log.d("Counter", "count = $count")
-
-    Column {
-        Text("Click count stats")
-        CounterText(count)
-        Button(onClick = { count++ }) { Text("Add one") }
-    }
-}
-```
-
-Because the parent reads `count`, the entire recomposition scope of `CounterScreenBad` is invalidated — including the completely unrelated title `Text`. **The rule: whoever needs the value should read it within its own scope**, pushing read points as far down as possible.
-
-### Counter-example 2: Forgetting `remember`, so the state gets reset
-
-```kotlin
-@Composable
-fun CounterWrong() {
-    // Every recomposition recreates a MutableState initialized to 0, so after a click the count is always 1
-    var count = mutableStateOf(0)
-
-    Button(onClick = { count.value++ }) {
-        Text("Count: ${count.value}")
-    }
-}
-
-@Composable
-fun CounterRight() {
-    // remember keeps this MutableState as the same instance across recompositions
-    var count by remember { mutableStateOf(0) }
-
+fun Counter() {
+    var count by remember { mutableIntStateOf(0) }
     Button(onClick = { count++ }) {
         Text("Count: $count")
     }
 }
 ```
 
-### Counter-example 3: Passing an unstable parameter, so the child cannot be skipped
+The click writes `count`. `Counter` read `count`, so that scope is invalidated and runs again.
 
-```kotlin
-// List in a data class is an interface type; the compiler cannot guarantee it is immutable → treated as Unstable
-data class UiState(val names: List<String>)
+## How far recomposition reaches
 
-// Use a named immutable collection instead, or confirm stability in the Compose compiler report
-@Immutable
-data class UiStateStable(val names: ImmutableList<String>)
-```
+Invalidation is scoped. A restartable composable function is a recomposition scope: the runtime can restart that function without restarting the whole tree. The scopes that actually read the changed state are the ones that become invalid.
 
-Recomposition skipping depends on parameter **stability**: if parameters are stable, the child is skipped when the inputs do not change; if unstable, it recomposes every time. The Compose compiler report lists all unstable parameters.
+From those scopes, execution proceeds downward until a child can skip. Reach is therefore the invalidated scopes plus the children that cannot skip, not every node in the composition. Reading state high in the tree widens that reach; reading it close to the UI that displays it keeps the reach small.
 
-## 5. Common Misconceptions
+## Why recomposition itself is not expensive
 
-| Misconception | Reality |
-| --- | --- |
-| "Recomposition is expensive, so call composables as little as possible" | Recomposition is the norm, and the skipped parts cost almost nothing; what is truly expensive is full recomposition caused by unstable parameters |
-| "Changing a color always causes recomposition" | Reads that only affect the draw phase do not trigger composition |
-| "Putting state in a ViewModel guarantees no excessive recomposition" | Granularity depends on where the state is read, not on where the state lives |
-| "Adding `key` to a composable optimizes performance" | `key` changes identity, used for list reuse and state ownership; it is not a performance switch |
-| "Compose uses virtual DOM diffing" | Compose has no virtual DOM; it relies on recomposition scopes and the slot table |
+Composable functions are meant to run often. The expensive work is measuring, placing, drawing, allocating, and performing I/O. A composition pass that only compares inputs and emits the same description is designed to be cheap.
 
-## 6. Self-Check Checklist
-
-- [ ] You can draw the three phases Composition → Layout → Draw and describe the typical effect of reading state in each phase.
-- [ ] You can explain why "re-executing functions on state changes" is acceptable in practice.
-- [ ] You can spot "state read too high up" in code and push the read point down.
-- [ ] You know how parameter stability affects whether a child can be skipped, and how to locate unstable parameters with the compiler report.
-
-## Further Reading
-
-- Adjacent entries (detail pages to be added): `@Composable` function conventions, State and `mutableStateOf`, state hoisting, recomposition stability
-- Back to the section index [Jetpack Compose](/docs/compose)
-- Back to the homepage overview [Knowledge Base](/)
+Skipping, `remember`, and independent layout and draw phases keep cost proportional to what changed. Heavy work belongs outside the composable body: in a coroutine, in layout or draw lambdas, or behind a remembered calculation. Treating every recomposition as a full-screen rebuild leads to unnecessary caching and to state reads placed too high in the tree.

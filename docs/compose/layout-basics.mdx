@@ -5,191 +5,50 @@ sidebar_label: "Layout Basics"
 description: "Row and Column handle main-axis arrangement, Box handles stacking, Spacer reserves space; Arrangement distributes main-axis gaps, Alignment controls cross-axis alignment."
 ---
 
-# Layout Basics
+`Row` and `Column` place children along a main axis. `Box` stacks children in the same area. `Spacer` reserves empty space. `Arrangement` distributes leftover space on the main axis, and `Alignment` places children on the cross axis.
 
-> Overview entry: **Layout Basics — Row / Column / Box / Spacer, Arrangement, Alignment**
+## Row, Column, Box, and Spacer
 
-## 1. Key Takeaways
+`Row` lays children out left to right. Its main-axis parameter is `horizontalArrangement`, and its cross-axis parameter is `verticalAlignment`. `Column` lays children out top to bottom. Its main-axis parameter is `verticalArrangement`, and its cross-axis parameter is `horizontalAlignment`. Both containers measure children, then place them in order along that axis.
 
-1. `Row`, `Column`, and `Box` are all layout containers with a single "measure + place" implementation: `Row` arranges along the horizontal main axis, `Column` along the vertical main axis, and `Box` stacks children at the same position. `Spacer` is not a layout container; it's just a sized empty `Layout` used to reserve space.
-2. Two concepts must be kept apart: **Arrangement handles gap distribution along the main axis** (`Start`, `Center`, `End`, `SpaceBetween`, `spacedBy`), and **Alignment handles alignment on the cross axis** (`Alignment.CenterVertically`, `Alignment.Top`, `Alignment.CenterHorizontally`). Mixing these two up is the number one cause of crooked layouts.
-3. `Modifier.weight()` is only available inside `RowScope` / `ColumnScope`. It first measures children **without weight**, then distributes the remaining space by weight. Therefore combining `weight` with `fillMaxWidth` or `fillMaxSize` causes problems like "squeezed to 0 width" or "overflowing the bounds".
+`Box` has no main axis. Children occupy the same rectangle and later children draw above earlier ones. Set a default with `contentAlignment`, or override one child with `Modifier.align`. Use `Box` for badges, overlays, and loading masks.
 
-## 2. How It Works
+`Spacer` is an empty layout that only occupies size. Give it `Modifier.width`, `Modifier.height`, or `Modifier.size` for a fixed gap. Inside a `Row` or `Column`, `Spacer(Modifier.weight(1f))` absorbs leftover space and pushes siblings apart.
 
-### 2.1 Positioning the four containers
+`Modifier.weight` exists only in `RowScope` and `ColumnScope`. The parent first measures children that have no weight, then splits the remaining space by weight. A weighted `Text` therefore receives a bounded width, which is what lets `TextOverflow.Ellipsis` take effect. Pairing `weight` with `fillMaxWidth` in the same `Row` asks for the full parent width and can push later children off the edge.
 
-| Container | Main axis | Cross-axis alignment parameter | Main-axis distribution parameter | Typical use |
-| --- | --- | --- | --- | --- |
-| `Row` | Horizontal | `verticalAlignment` | `horizontalArrangement` | Icon + text, button groups |
-| `Column` | Vertical | `horizontalAlignment` | `verticalArrangement` | Forms, card content |
-| `Box` | None (stacking) | `contentAlignment` or child `Modifier.align` | None | Overlay badges, loading masks, floating buttons |
-| `Spacer` | — | — | — | Fixed gaps, expanding space with `weight` |
+## Arrangement and Alignment
 
-Wrapping when content exceeds one row/column is outside these three; you need `FlowRow` / `FlowColumn` (`androidx.compose.foundation.layout`, stable since Compose Foundation 1.4).
+`Arrangement` decides how children sit on the main axis when extra space remains. `Arrangement.Start` and `Arrangement.Top` pack children at the start. `Arrangement.Center` centers the group. `Arrangement.End` and `Arrangement.Bottom` pack children at the end. `Arrangement.SpaceBetween` pins the first and last children to the edges and splits the leftover space between them. `Arrangement.SpaceAround` and `Arrangement.SpaceEvenly` also insert space at the ends, with different end-gap sizes. `Arrangement.spacedBy(8.dp)` inserts a fixed gap and does not push children to the edges.
 
-### 2.2 Arrangement values
-
-| Value | Effect | Common misuse |
-| --- | --- | --- |
-| `Arrangement.Start` / `Top` | Flush to the main-axis start, leftover space stays at the end | Used in a `Column` when vertical centering was wanted |
-| `Arrangement.Center` | Centered as a whole, no gaps at either end | — |
-| `Arrangement.End` / `Bottom` | Flush to the main-axis end | — |
-| `Arrangement.SpaceBetween` | First and last flush to the edges, gaps split evenly in between | No visible effect with a single child |
-| `Arrangement.SpaceAround` | Equal space on both sides of each item | Confused with `SpaceEvenly` |
-| `Arrangement.SpaceEvenly` | Gaps split evenly, including both ends | — |
-| `Arrangement.spacedBy(8.dp)` | Fixed gap, doesn't push to the ends | Stacking with `Modifier.padding` doubles the gap |
-
-### 2.3 Measurement order: weight is key
-
-`Row` measures in multiple passes:
-
-```text
-Pass 1: measure all children "without weight", accumulate their fixed widths
-Pass 2: remaining = available width - fixed widths - gaps, distribute by weight ratio to weighted children
-Pass 3: compute the start offset from Arrangement, then place each child
-```
-
-So weighted children receive **remaining space**, not "a percentage of the total width". This also explains why a `Text` with `Modifier.weight(1f)` in a `Row` shows an ellipsis automatically — it gets a bounded constraint width.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Parent provides available width maxWidth"] --> B["Row first measures children without weight"]
-    B --> C["Accumulate fixed widths and spacedBy gaps"]
-    C --> D{"Any weighted children"}
-    D -- "No" --> E["Hand remaining space to Arrangement"]
-    D -- "Yes" --> F["Compute remaining, distribute by weight ratio"]
-    F --> G["Weighted children measure within allocated width, fill true forces fill"]
-    G --> H["Compute start offset from Arrangement, cross-axis position from verticalAlignment"]
-    E --> H
-    H --> I["Place all children, layout complete"]
-```
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-The counterexamples demonstrate three typical misalignments: forcing centering with `Spacer`, using both `contentAlignment` and `Modifier.align` in a `Box`, and mixing `weight` with `fillMaxWidth` in a `Row`.
+`Alignment` decides the cross-axis position. In a `Row`, use `Alignment.CenterVertically`, `Alignment.Top`, or `Alignment.Bottom`. In a `Column`, use `Alignment.CenterHorizontally`, `Alignment.Start`, or `Alignment.End`. Mixing the two ideas is a common layout error: centering a `Column` vertically is `verticalArrangement = Arrangement.Center`, while centering its children horizontally is `horizontalAlignment = Alignment.CenterHorizontally`.
 
 ```kotlin
-// Counterexample 1: faking vertical centering with a fixed-height Spacer, breaks on other screen heights
-@Composable
-fun BadCenter() {
-    Column {
-        Spacer(modifier = Modifier.height(200.dp))   // Hardcoded, offset when screen height changes
-        Text("Title")
-    }
-}
-
-// Counterexample 2: specifying both contentAlignment and Modifier.align, the latter overrides the parent but conflicts are hard to predict
-@Composable
-fun BadOverlay() {
-    Box(contentAlignment = Alignment.Center) {
-        Text("Background")
-        // align overrides the Box's contentAlignment, mixing two sources is hard to maintain
-        Text("Foreground", modifier = Modifier.align(Alignment.BottomEnd))
-    }
-}
-
-// Counterexample 3: weight and fillMaxWidth together, the former is ignored and the latter blows out the row
-@Composable
-fun BadRow() {
-    Row(modifier = Modifier.fillMaxWidth()) {
-        Text("Left title", modifier = Modifier.weight(1f).fillMaxWidth())
-        Text("Right")   // Pushed off screen
-    }
-}
-```
-
-Correct example 1: split responsibilities properly between `Arrangement` and `Alignment`, leaving centering to container parameters instead of spacers.
-
-```kotlin
-// Correct example 1: Arrangement for the main axis, Alignment for the cross axis
 @Composable
 fun CenteredCard() {
     Column(
         modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.Center,        // Main axis: vertical centering
-        horizontalAlignment = Alignment.CenterHorizontally, // Cross axis: horizontal centering
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text("Title", style = MaterialTheme.typography.titleLarge)
-        Spacer(modifier = Modifier.height(8.dp))         // Only for fixed gaps
+        Spacer(modifier = Modifier.height(8.dp))
         Text("Subtitle")
     }
 }
-```
 
-Correct example 2 demonstrates three high-frequency layout patterns: local positioning with child `Modifier.align` in a `Box`, pushing content apart with `Spacer + weight`, and giving text a bounded width so ellipsis works.
-
-```kotlin
-// Correct example 2: parent sets only the default alignment, individual children override with align
-@Composable
-fun BadgeRow() {
-    Box(
-        modifier = Modifier.size(72.dp),
-        contentAlignment = Alignment.Center,             // Default centered
-    ) {
-        Icon(imageVector = Icons.Default.Notifications, contentDescription = null)
-        // Badge positioned separately at top end, clear semantics
-        Badge(modifier = Modifier.align(Alignment.TopEnd)) { Text("3") }
-    }
-}
-
-// Example B: weight pushes content apart instead of using fixed Spacers
 @Composable
 fun TitleBar() {
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),   // Uniform gaps, avoids stacking
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text("Notes", style = MaterialTheme.typography.titleMedium)
-        // weight lets the middle gap absorb remaining space, right side naturally hugs the edge
         Spacer(modifier = Modifier.weight(1f))
         TextButton(onClick = { }) { Text("All") }
     }
 }
-
-// Example C: weight provides flexible width, so Text can ellipsize when space is tight
-@Composable
-fun NoteListItem(note: Note, onClick: () -> Unit) {
-    Row(
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(imageVector = Icons.Default.Article, contentDescription = null)
-        Spacer(modifier = Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {        // Gets the remaining width
-            Text(
-                text = note.title,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,       // Only takes effect with a bounded width
-            )
-            Text(text = note.summary, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        }
-        Icon(imageVector = Icons.Default.ChevronRight, contentDescription = null)
-    }
-}
 ```
 
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| "`Arrangement` and `Alignment` can be filled in arbitrarily" | The former handles main-axis gaps, the latter cross-axis alignment; choosing the wrong direction won't error, it just looks odd |
-| "`weight` is a width percentage" | It divides **remaining space**; non-weighted children are measured first, and the wider they are, the less weighted children get |
-| "`weight` with `fillMaxWidth` is safer" | `fillMaxWidth` grabs the parent's full width, conflicts with weight, and pushes siblings out |
-| "`Spacer` can replace `Arrangement`" | Fixed-size placeholders inevitably mismatch across screens; only use `Spacer + weight` when you need flexible expansion |
-| "`Column` scrolls automatically when content overflows" | It doesn't; you must add `Modifier.verticalScroll` or switch to `LazyColumn` |
-| "`Box` children lay out in order downward" | `Box` stacks; later children draw on top of earlier ones. Use `Row` / `Column` for sequential layout |
-
-## 6. Self-Check Checklist
-
-- [ ] Can name the main axis and alignment parameter of `Row`, `Column`, and `Box`, and write a correctly vertically and horizontally centered `Column`.
-- [ ] Can explain `weight`'s measurement order, and why `TextOverflow.Ellipsis` only works inside weighted children.
-- [ ] Can distinguish the effects of `SpaceBetween`, `SpaceAround`, `SpaceEvenly`, and `spacedBy`.
-- [ ] Can recognize "centering or pushing to the edge with fixed `Spacer`s" and rewrite it with `Arrangement` or `weight`.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Use `Arrangement` and `Alignment` for centering. Keep `Spacer` for fixed gaps or for `weight`-based expansion. A `Column` does not scroll by itself; add `Modifier.verticalScroll` or switch to `LazyColumn` when content exceeds the viewport.

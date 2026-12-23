@@ -5,74 +5,53 @@ sidebar_label: "Type Inference & Explicit Types"
 description: "Basic rules of Kotlin type inference, and when you must write types explicitly."
 ---
 
-# Type Inference & Explicit Types
+Kotlin is statically typed: every value has a fixed type that the compiler checks before the program runs. **Type inference** is the compiler's ability to deduce that type from an initializer, from how a value is used, or from an expected type at the call site. Inference does not make Kotlin dynamically typed, and it does not widen a type later when a different kind of value is assigned.
 
-## TL;DR
+## Basic rules of inference
 
-The Kotlin compiler **infers** the type on the left from the expression on the right, so `val x = 42` works without writing `Int`. But **public APIs must declare return types explicitly**, and you should pin nullability at Java interop boundaries.
-
-## Basic inference rules
-
-- **Literals**: `val x = 1` → `Int`, `val x = 1L` → `Long`, `val x = 1.0` → `Double`
-- **Lambdas**: `val f = { 1 }` → `() -> Int`
-- **if/else**: `val x = if (c) 1 else null` → `Int?` (nullable when a branch contains null)
-- **Empty collections**: `mutableListOf()` compiles to an error; write `mutableListOf<String>()`
-- **throw**: `val x = throw Exception()` → `Nothing` (a subtype of every type)
-- **Java returns**: `val name = javaObj.name` → `String!` (platform type, no compiler null check)
-
-## Expected type takes precedence
-
-When a type is written on the left, the right-hand side is **compiled as that type**, not inferred first and then cast.
+For a local `val` or `var` that is initialized immediately, the compiler usually takes the type of the initializer. Integer literals become `Int`, string literals become `String`, and boolean literals become `Boolean`. After that, the inferred type is locked. A `var` inferred as `Int` may receive another `Int`, but not a `String`.
 
 ```kotlin
-val a = 1          // Int, bytecode: iconst_1, no boxing
-val b: Long = 1    // Long, bytecode: ldc2_w 1L
-val c: Any = 1     // Any, bytecode: Integer.valueOf(1), boxing occurs
+val count = 3          // Int
+val name = "Mina"      // String
+var total = 10
+total = 11             // Valid
+// total = "11"        // Compile error
 ```
 
-So a "wide" annotation (`Any`, `Number`) on a variable introduces boxing.
+The **expected type** also participates. When a function parameter, return type, or declared property type is already known, the compiler uses that context to infer lambda parameters and generic type arguments. In `listOf(1, 2).map { it.toString() }`, the list supplies `Int` for `it`, and `map` produces `List<String>`.
 
-## Platform types: the Java interop pitfall
-
-When a Java method has no nullness annotation, its return value is a **platform type** `String!`. The compiler lets you use it as both non-null and nullable — if it is actually null, you get an NPE at runtime.
+A function with an expression body can often omit its return type because the expression has a type. Function **parameters** cannot be inferred from a call; they must be written. A block body that returns a value normally needs an explicit return type.
 
 ```kotlin
-val name = javaObj.name          // String!, name.length compiles, may crash at runtime
-val name: String? = javaObj.name // restores null checks immediately; name.length is a compile error
-```
+fun double(value: Int) = value * 2
 
-**Declaring a type explicitly at Java boundaries is not a style choice — it is the only way to get compiler null checks back.**
-
-## When must you write types explicitly?
-
-| Scenario | Write it? | Reason |
-|---|---|---|
-| Local variables | Can omit | Initializer is on the same line; changes stay local |
-| `public` function return type | **Must** | Signature is a contract; it must not silently change |
-| `public` properties | Recommended | Avoids broken binary compatibility |
-| Recursive functions | **Must** | Otherwise it cannot be inferred |
-| Java API return values | **Must** | Narrows the platform type, restores null checks |
-| Empty collections | **Must** | No type parameter → compile error |
-| Mixed-value maps | Recommended | Otherwise widens to `Map<String, Any>` |
-
-## Code examples
-
-```kotlin
-// ❌ Bad: omits return type, empty collection has no type param, map widens to Any
-class UserRepository(private val api: UserApi) {
-    fun getUser(id: String) = api.getUser(id)
-    val cache = mutableMapOf()
-    fun toMap(user: User) = mapOf("id" to user.id, "age" to user.age)
-}
-
-// ✅ Good: public APIs declare return types, Java nullability narrowed, collection typed
-class UserRepository(private val api: UserApi) {
-    fun getUser(id: String): User? {
-        val user: User? = api.getUser(id) // narrow platform type
-        return user
-    }
-    private val cache: MutableMap<String, User> = mutableMapOf()
-    fun toMap(user: User): Map<String, Any> =
-        mapOf("id" to user.id, "age" to user.age)
+fun label(value: Int): String {
+    return "Value: $value"
 }
 ```
+
+## When you must write types explicitly
+
+Write a type when the compiler does not have enough information, or when the type you want is not the type the initializer suggests.
+
+| Situation | Why inference is not enough |
+| --- | --- |
+| Uninitialized `var` or property | There is no initializer to inspect |
+| Empty collection such as `mutableListOf()` | There is no element from which to infer the element type |
+| Wider type than the initializer | `3` is `Int`, but you may need `Number` |
+| Nullable value | `null` alone does not tell the compiler which nullable type is intended |
+| Public API return type | An explicit type documents and stabilizes the contract |
+
+```kotlin
+var message: String
+message = "Ready"
+
+val names = emptyList<String>()
+val identifier: Number = 3
+var selectedName: String? = null
+```
+
+You must also write types when you need a more specific type than inference would choose, for example a particular interface rather than a concrete class. For short local values with an obvious initializer, omitting a redundant type is usually clearer. For members that form a public contract, writing the type is the safer default.
+
+The compiler still checks every inferred or declared type at compile time. If an expression does not match, Kotlin reports an error before the program runs.

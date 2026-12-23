@@ -5,162 +5,45 @@ sidebar_label: "DNS & Custom Dns"
 description: "Starts from the Dns interface signature and moves to HTTPDNS and DNS over HTTPS, explaining how custom resolution coexists correctly with TLS and SNI."
 ---
 
-# DNS & Custom Dns
+OkHttp resolves host names through the `Dns` interface before it opens a socket. The default is `Dns.SYSTEM`, which calls `InetAddress.getAllByName`. A custom implementation can return addresses from HTTPDNS or DNS over HTTPS, while TLS and SNI still use the original URL host.
 
-> Home entry: **DNS & Custom Dns — the Dns interface, HTTPDNS, and DNS over HTTPS resolution**
+## The Dns interface signature
 
-## 1. Core Takeaways
-
-1. `OkHttpClient.Builder.dns(dns)` replaces **the step that resolves a domain name to IP addresses**. The default implementation is `Dns.SYSTEM`, which internally is just `InetAddress.getAllByName(hostname)`, i.e. completely delegated to the system resolver (plus system-level caching on Android).
-2. A custom DNS **changes only the source of IPs, not the request semantics**: the `Request` URL, the `Host` header, TLS SNI, and certificate domain verification still use the original domain name, so HTTPDNS does not break HTTPS validation; conversely, if you manually splice an IP into the URL, SNI and cookie domains all go wrong.
-3. The resolution result is a `List<InetAddress>`: returning **multiple IPs** lets OkHttp retry across multiple routes; returning **an empty list** directly throws `UnknownHostException`; the returned addresses should carry their own TTL cache, otherwise every `Call` resolves again.
-
-## 2. How It Works
-
-The interface has only one method:
+`Dns.lookup(hostname: String)` returns `List<InetAddress>` and may throw `UnknownHostException`. Implementations must be safe for concurrent use. OkHttp tries the addresses in list order and moves to the next address when a connect fails. `OkHttpClient.Builder.dns(Dns)` installs the implementation. Literal IP addresses in the URL skip `lookup`.
 
 ```kotlin
-interface Dns {
-  @Throws(UnknownHostException::class)
-  fun lookup(hostname: String): List<InetAddress>
-
-  companion object {
-    @JvmField val SYSTEM: Dns   // Default implementation, delegates to InetAddress.getAllByName
-  }
-}
-```
-
-`lookup` is called when establishing a connection, inside `RouteSelector`: it first resolves the host name into a list of IPs, then combines them one by one into `Route`s (IP + port + proxy + TLS configuration). Therefore:
-
-- **Resolution results are reused within a single `Call`**; when a connection fails and the next IP is tried, `lookup` is not triggered again; only a new `Call` resolves again. If you want "re-resolve on expiry", you must implement TTL caching yourself.
-- Resolution happens on OkHttp's connection thread (the Dispatcher thread pool for async requests), so **don't do heavy blocking work in there** beyond the synchronous network request.
-
-There is a subtle detail in how `InetAddress` is constructed:
-
-| Construction method | Triggers reverse lookup? | Notes |
-| --- | --- | --- |
-| `InetAddress.getByName("1.2.3.4")` | No, but hostname becomes `1.2.3.4` | Simple, but loses the original domain information |
-| `InetAddress.getByAddress(hostname, bytes)` | **No** | Recommended: hostname stays the business domain, making logs readable |
-| `InetAddress.getByAddress(bytes)` | May trigger a PTR query | Not recommended; can be slowed down by carrier DNS |
-
-Comparison of four resolution approaches:
-
-| Approach | Resolver | Hijack resistance | Extra dependency | Suitable for |
-| --- | --- | --- | --- | --- |
-| `Dns.SYSTEM` | System resolver | Weak | None | Default; sufficient for the vast majority of apps |
-| Custom `Dns` + local TTL cache | System + your own cache | Weak | None | When you need to control resolution frequency and logging |
-| HTTPDNS | Self-hosted / cloud vendor HTTP API | **Strong** | Requires a vendor SDK or API | Domain hijacking, demanding CDN scheduling |
-| DNS over HTTPS | Encrypted DNS service | **Strong** | `com.squareup.okhttp3:okhttp-dnsoverhttps` | Privacy and integrity needs; common with overseas services |
-
-## 3. Execution Flow
-
-```mermaid
-sequenceDiagram
-    participant C as Call
-    participant RS as RouteSelector
-    participant D as Custom Dns
-    participant Cache as TTL Cache
-    participant API as HTTPDNS or DoH Service
-    participant S as Target Server
-
-    C->>RS: newCall requests api.example.com
-    RS->>D: lookup api.example.com
-    D->>Cache: Check whether the entry is unexpired
-    alt Cache hit
-        Cache-->>D: Return IP list
-    else Cache expired
-        D->>API: Send resolution request
-        API-->>D: IP list and TTL
-        D->>Cache: Write entry with expiry time
-    end
-    D-->>RS: List of InetAddress
-    RS->>RS: Combine into Route and establish connection
-    RS->>S: TLS handshake uses original domain for SNI
-    S-->>RS: Certificate domain matches api.example.com
-```
-
-## 4. Code: From the Problematic Approach to the Correct Approach
-
-Counter-example: splicing the resolved IP into the URL's host position looks like it "bypasses DNS", but in fact breaks TLS, cookies, and the Host header entirely.
-
-```kotlin
-// Counter-example: manually splicing the IP into the URL
-val ip = httpDns.resolve("api.example.com")          // 1.2.3.4
-val request = Request.Builder()
-    .url("https://$ip/user/profile")                 // Serious problem: SNI becomes the IP
-    .header("Host", "api.example.com")               // Adding the Host header still doesn't save certificate verification
-    .build()
-// Result: SSLPeerUnverifiedException, plus broken cookie domains, hotlink protection, and CDN origin routing
-```
-
-Correct example 1: a custom `Dns` with TTL caching and multiple IPs, keeping the original domain unchanged.
-
-```kotlin
-// Correct example 1: replace only the source of IPs; the domain stays api.example.com
-class HttpDns(private val resolver: HttpDnsApi) : Dns {
-
-    private data class Entry(val addresses: List<InetAddress>, val expireAt: Long)
-
-    private val cache = ConcurrentHashMap<String, Entry>()
-
+class PreferIpv4Dns : Dns {
     override fun lookup(hostname: String): List<InetAddress> {
-        val now = System.currentTimeMillis()
-        cache[hostname]?.let { if (it.expireAt > now) return it.addresses }
-
-        val result = resolver.resolve(hostname)          // Returns IP list + TTL in seconds
-            ?: throw UnknownHostException("HTTPDNS returned no result: $hostname")
-
-        val addresses = result.ips.map { ip ->
-            // Use the original domain as the hostname to avoid reverse lookups and keep logs readable
-            InetAddress.getByAddress(hostname, InetAddress.getByName(ip).address)
+        return Dns.SYSTEM.lookup(hostname).sortedBy { address ->
+            if (address is java.net.Inet4Address) 0 else 1
         }
-        if (addresses.isEmpty()) throw UnknownHostException(hostname)
-
-        cache[hostname] = Entry(addresses, now + result.ttlSeconds * 1000)
-        return addresses
     }
 }
-
-val client = OkHttpClient.Builder()
-    .dns(HttpDns(httpDnsApi))
-    .build()
 ```
 
-Correct example 2: use the official `okhttp-dnsoverhttps` for encrypted DNS; the dependency is `com.squareup.okhttp3:okhttp-dnsoverhttps`.
+Return every usable address the service provided. An empty list is treated as a failed lookup.
+
+## HTTPDNS and DNS over HTTPS
+
+HTTPDNS asks an HTTP API for addresses, which helps when the device DNS is slow, filtered, or returns a distant CDN node. Parse the response into `InetAddress` values and return them from `lookup`. Keep a short in-memory cache keyed by host, and fall back to `Dns.SYSTEM` when the HTTP resolver fails.
+
+OkHttp's `okhttp-dnsoverhttps` artifact provides `DnsOverHttps`, which implements `Dns` with DNS-over-HTTPS queries. Build it with a bootstrap `OkHttpClient`, the resolver URL, and optional `bootstrapDnsHosts` so the resolver host itself can be reached without a circular lookup.
 
 ```kotlin
-// Correct example 2: DoH resolution using the binary POST application/dns-message format
-val bootstrapClient = OkHttpClient.Builder().build()   // Client used to reach the DoH service itself
-
-val dohDns = DnsOverHttps.Builder()
-    .client(bootstrapClient)
-    .url("https://dns.google/dns-query".toHttpUrl())   // Cloudflare's 1.1.1.1 is also supported
-    .includeIPv6(false)
+val bootstrap = OkHttpClient()
+val doh = DnsOverHttps.Builder()
+    .client(bootstrap)
+    .url("https://dns.google/dns-query".toHttpUrl())
+    .bootstrapDnsHosts(InetAddress.getByName("8.8.8.8"))
     .build()
 
-val client = OkHttpClient.Builder()
-    .dns(dohDns)
-    .build()
+val client = bootstrap.newBuilder().dns(doh).build()
 ```
 
-## 5. Common Pitfalls
+In OkHttp 4.x this module is still marked experimental; pin the OkHttp version and retest after upgrades.
 
-| Misconception | Reality |
-| --- | --- |
-| Thinking a custom DNS affects the Host header or certificate verification | It does not. As long as the URL domain is unchanged, `Host`, SNI, and certificate verification still use the domain—this is exactly the value of the `Dns` interface |
-| Returning an empty list from resolution | OkHttp immediately throws `UnknownHostException`, which the caller sees as a hard failure; when resolution yields nothing you must throw explicitly or fall back to `Dns.SYSTEM` |
-| Returning `InetAddress.getByName(ip)` directly | The resulting address has an IP string as its hostname, making log troubleshooting hard; `getByAddress(hostname, bytes)` is clearer |
-| Skipping TTL caching | Every new `Call` resolves again, so the HTTPDNS API gets called very frequently and may be rate-limited |
-| Assuming `retryOnConnectionFailure` re-resolves DNS | The same batch of IPs is reused within one `Call`; only a new `Call` triggers `lookup` again |
-| Using the default client to reach the DoH domain | The DoH service's own domain still needs resolution, creating a bootstrapping dependency; use a separate bootstrap client or a DoH URL that connects to an IP directly |
+## Coexistence with TLS and SNI
 
-## 6. Self-Check List
+Custom DNS changes only the IP address used for TCP. The HTTP `Host` header, TLS Server Name Indication, hostname verification, and certificate pins still use the request URL's host name. Connect to `203.0.113.10` for `api.example.com`, and the handshake still presents SNI `api.example.com` and still requires a certificate valid for that name.
 
-- [ ] Can write the signature `Dns.lookup(hostname: String): List<InetAddress>` and explain the implementation of the default `Dns.SYSTEM`.
-- [ ] Can explain why a custom DNS does not break SNI or certificate domain verification.
-- [ ] Can implement a `Dns` with TTL caching, multiple IPs, and `UnknownHostException` on failure.
-- [ ] Know that `okhttp-dnsoverhttps` exists and can configure DoH with `DnsOverHttps.Builder`.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Do not rewrite the URL to an IP address to force a route. An IP URL changes SNI and hostname checks, and many servers then present the wrong certificate. Keep the original host in the `Request`, and let `Dns` supply the address list.

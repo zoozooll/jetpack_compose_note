@@ -5,179 +5,55 @@ sidebar_label: "Cold Flows"
 description: "Starting from the cold nature of Flow — every collection re-executes the flow — this guide explains the flow builder's context constraints, the lazy evaluation of map / filter / debounce, and the cancellation semantics of collect and collectLatest."
 ---
 
-# Cold Flows
+A `Flow` is **cold** by default: the upstream work starts only when a collector subscribes, and each collection runs that work again from the beginning. Two collectors therefore repeat the builder, including any side effects inside it. Nothing is shared unless the flow is later converted with `shareIn` or `stateIn`.
 
-> Home entry: **Cold Flows — `flow {}`, map / filter / debounce, collect / collectLatest**
+## Cold collection re-executes the flow
 
-## 1. Core Conclusions
-
-1. Flow is **cold**: the code inside `flow { }` does not execute a single line until a terminal operator (`collect`, `first`, `toList`) is called; each additional collector causes upstream to execute one more time.
-2. Intermediate operators (`map`, `filter`, `debounce`, `flowOn`) only build a **description chain** and perform no execution; they return a new `Flow` and are themselves lazy.
-3. When a new element arrives, `collectLatest` **cancels the processing block of the previous element**; what gets cancelled is the lambda passed to `collect`, not upstream. Therefore the block must contain cancellable suspending code, and `try/finally` should be used to prevent resource leaks.
-
-## 2. How It Works
-
-### 1. Cold Means "No Shared State"
+Calling `collect` starts the `flow` builder for that collector. A second `collect` starts a second execution. Values are not replayed from a cache.
 
 ```kotlin
-val tick = flow {
-    println("start executing")     // printed on every collect
+val numbers = flow {
+    println("start")
     emit(1)
+    emit(2)
 }
-tick.collect { }
-tick.collect { }            // prints twice
+numbers.collect { println(it) } // prints start, then 1, then 2
+numbers.collect { println(it) } // runs the builder again
 ```
 
-The `Flow` interface has only one method, `collect(collector: FlowCollector<T>)`. `flow { }` returns a `SafeFlow` whose `collect` is where `block.invoke(this)` actually happens. So the "execution timing" is entirely determined by the terminal operator, which is also why it naturally supports backpressure (production and consumption run serially within the same coroutine).
+Treat a cold flow as a recipe. Collection is the moment the recipe runs.
 
-### 2. Context Constraints: Why You Cannot launch Inside flow
+## Context constraints of the `flow` builder
 
-The implementation of `flow { }` has a `SafeCollector` that checks on every `emit` whether the current coroutine context matches the context at collection time (comparing `currentCoroutineContext()` with `collectContext`). Calling `emit` inside `launch` throws because the context differs:
+The `flow` builder **preserves context**: `emit` must run in the same coroutine context that started the builder. Calling `withContext` inside `flow` and then emitting from the inner context throws `IllegalStateException`.
 
-```
-IllegalStateException: Flow invariant is violated: Emission from another coroutine is detected.
-```
-
-The right approach is `channelFlow { }` (supports concurrent `send`) or `callbackFlow { }` (bridges callbacks into a Flow and must call `awaitClose`).
-
-### 3. Categories of Intermediate Operators
-
-| Category | Operators | Triggers execution? | Notes |
-| --- | --- | --- | --- |
-| Transform | `map`, `transform`, `withIndex` | No | One-to-one transformations |
-| Filter | `filter`, `filterNot`, `distinctUntilChanged`, `take` | No | `take(n)` cancels upstream after collecting n items |
-| Flatten | `flatMapConcat`, `flatMapMerge`, `flatMapLatest` | No | `flatMapLatest` cancels the previous inner flow as soon as a new value arrives |
-| Time | `debounce`, `sample`, `delay` | No | Requires `@OptIn(FlowPreview::class)` |
-| Context | `flowOn` | No | Only changes the dispatcher of **upstream**, never downstream |
-| Exception | `catch`, `retry`, `retryWhen` | No | `catch` only catches upstream exceptions, not exceptions in the downstream `collect` block |
-| Terminal | `collect`, `first`, `single`, `toList`, `fold`, `count` | Yes | Returns a non-Flow result and triggers execution of the whole chain |
-
-### 4. Semantic Differences Between collect and collectLatest
-
-`collect { value -> ... }` is **serial**: the next element is processed only after the previous one finishes, and slow processing blocks upstream `emit` in turn (this is Flow's natural backpressure).
-
-When each new element arrives, `collectLatest { value -> ... }` calls `cancel` on the child coroutine running the previous lambda, then immediately starts processing the new one. It does **not** cancel upstream emissions, so upstream keeps calling `emit` and only the old processing is discarded. The cost: if the processing block is not cancellable (for example, a pure CPU infinite loop or blocking IO that ignores interrupts), `collectLatest` cannot truly abort it.
-
-The typical use of `debounce(300)` is a search box: by default `debounce` only emits the last value **after the timeout expires** (`debounce(0)` is equivalent to pass-through); `sample(300)` samples at a fixed period, which has different semantics.
-
-## 3. Execution Flow Diagram
-
-```mermaid
-sequenceDiagram
-    participant C as "Collector collect"
-    participant M as "Intermediate operator chain"
-    participant F as "flow builder"
-    C->>M: "Subscribe and request the first element"
-    M->>F: "Request data from upstream"
-    F->>F: "Execute the code inside the flow block"
-    F-->>M: "emit element"
-    M->>M: "Process one by one with map / filter / debounce"
-    M-->>C: "Deliver the processed element"
-    C->>C: "Execute the collect lambda"
-    Note over C,F: "Each additional collect call walks the entire chain above again"
-    C->>F: "On the next collect, the flow block executes again"
-```
-
-## 4. Code: From Problematic to Correct
-
-### Bad Example 1: emitting After launch Inside the flow Builder
+To run upstream work on another dispatcher, keep `emit` in the builder and apply `flowOn`. `flowOn` changes the context of the operators above it and leaves collection in the collector's context.
 
 ```kotlin
-// Bad: emitting from another coroutine breaks Flow's context invariant
-fun badFlow(): Flow<Int> = flow {
-    launch {
-        emit(1) // runtime error: Flow invariant is violated
-    }
+val items = flow {
+    emit(loadFromDisk())
+}.flowOn(Dispatchers.IO)
+```
+
+Emit from the builder itself, or from a helper that the builder calls in the same context. Use `channelFlow` only when values must be sent from concurrent coroutines.
+
+## Lazy `map`, `filter`, and `debounce`
+
+`map`, `filter`, and `debounce` are intermediate operators. They return a new `Flow` and do not run the upstream. `map` describes a transform, `filter` describes a predicate, and `debounce` describes a quiet period after the latest value. None of those steps execute until a terminal operator such as `collect` starts the chain.
+
+Because evaluation is lazy, building a long pipeline is cheap. The cost appears at collection, and a cold pipeline repeats that cost for every collector.
+
+## Cancellation of `collect` and `collectLatest`
+
+Flow collection is cancellable at suspension points. If the coroutine that called `collect` is cancelled, collection stops and the collector receives `CancellationException`. `collect` runs the action to completion for each value before taking the next one, so cancellation waits until the current action reaches a cancellable point.
+
+`collectLatest` starts the action for a value and, when a newer value arrives, cancels the previous action. The previous action must be cancellable; a tight CPU loop that never suspends will not stop promptly. After cancellation, `collectLatest` runs the action for the latest value.
+
+```kotlin
+queries.collectLatest { query ->
+    val result = search(query) // cancelled if a newer query arrives
+    render(result)
 }
 ```
 
-### Bad Example 2: Treating Flow as a "Fetch-Once Cache"
-
-```kotlin
-// Bad: a new Flow is created on every getter access, so collecting in two UI places fires two requests
-val userFlow: Flow<User>
-    get() = flow { emit(api.loadUser()) }
-```
-
-### Good Example 1: Handling Concurrent Emissions with channelFlow or callbackFlow
-
-```kotlin
-// channelFlow allows send inside internal launch blocks, ideal for fetching from multiple sources concurrently
-fun loadMerged(): Flow<Item> = channelFlow {
-    launch { send(localCache()) }
-    launch { send(remoteApi()) }
-    // the channel closes automatically when all child coroutines finish
-}
-```
-
-```kotlin
-// callbackFlow bridges a callback API into a Flow; awaitClose is mandatory, otherwise collection throws when it ends
-fun locationUpdates(client: Client): Flow<Location> = callbackFlow {
-    val listener = object : Client.Listener {
-        override fun onLocation(l: Location) {
-            trySend(l) // non-suspending version, safe on the callback thread
-        }
-    }
-    client.addListener(listener)
-    awaitClose { client.removeListener(listener) } // clean up when the collector cancels
-}
-```
-
-### Good Example 2: Search Box Debounce + Keep Only the Latest Request
-
-```kotlin
-@OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
-fun search(queryFlow: Flow<String>): Flow<Result> = queryFlow
-    .debounce(300)                  // consecutive input within 300ms emits only the last value
-    .map { it.trim() }
-    .filter { it.length >= 2 }      // do not request for input that is too short
-    .distinctUntilChanged()         // do not re-request the same keyword
-    .flatMapLatest { key ->         // cancel the previous request as soon as a new keyword arrives
-        flow { emit(repo.search(key)) }
-            .flowOn(Dispatchers.IO) // affects only upstream, not the collector's thread
-    }
-```
-
-### Good Example 3: Using collectLatest for "Old Results Are Stale"
-
-```kotlin
-// When each new element arrives, the previous render is cancelled so a slow render cannot overwrite newer results
-viewModelScope.launch {
-    stateFlow
-        .map { it.filter }
-        .collectLatest { filter ->
-            // repo.query is a suspending function here and can be cancelled
-            val list = repo.query(filter)
-            render(list) // if a new filter arrives in the meantime, this line will not execute
-        }
-}
-```
-
-### Good Example 4: Terminal Operator That Takes Only the First Value
-
-```kotlin
-// first cancels upstream immediately after getting the first element, ideal for a one-shot check
-val isReady: Boolean = healthFlow().first() == Status.READY
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Flow is shared like `LiveData` | Flow is cold; every `collect` executes upstream independently; sharing requires `stateIn` / `shareIn` |
-| `flowOn` can change the downstream thread | `flowOn` only applies to the operators and builder **upstream** of it; downstream stays on the collector's thread |
-| `catch { }` catches all exceptions | It only catches upstream exceptions; exceptions in the downstream `collect` block need `try/catch` or `onEach { try }` |
-| `collectLatest` cancels the upstream request | It only cancels the previous processing block; upstream keeps calling `emit`; use `flatMapLatest` to cancel upstream |
-| Calling emit after launch inside `flow { }` is fine | It throws `IllegalStateException: Flow invariant is violated`; use `channelFlow` instead |
-| `debounce` needs no extra configuration | It is a `FlowPreview` API and requires `@OptIn(FlowPreview::class)`; since 1.6 its signature also allows a trailing lambda for judgment |
-
-## 6. Self-Check Checklist
-
-- [ ] Can explain what "cold" means in terms of bytecode execution timing, and what happens with two `collect` calls.
-- [ ] Can explain why concurrent `emit` inside `flow { }` fails, and the use cases for `channelFlow` / `callbackFlow`.
-- [ ] Can distinguish what `collect`, `collectLatest`, and `flatMapLatest` each cancel.
-- [ ] Can describe the direction of `flowOn` and why placing `flowOn` downstream has no effect.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Use `collect` when every value must be processed. Use `collectLatest` when only the newest action should finish. Cancel the collecting coroutine when the screen or scope that owns the work is gone.

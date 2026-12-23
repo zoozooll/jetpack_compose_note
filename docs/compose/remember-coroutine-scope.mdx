@@ -5,176 +5,38 @@ sidebar_label: "rememberCoroutineScope"
 description: "Callbacks are not a composition context and cannot call suspend functions directly; rememberCoroutineScope provides a scope that is automatically cancelled when the component leaves composition."
 ---
 
-# rememberCoroutineScope
+Composable functions can call other composables and can start composition-aware effects. Event callbacks cannot. A click handler is ordinary Kotlin, not a composition context, so it cannot invoke a suspend function directly. `rememberCoroutineScope` creates a `CoroutineScope` that follows the composition: callbacks can launch work on that scope, and the runtime cancels the scope when the composable leaves the tree.
 
-> Home entry: **rememberCoroutineScope — launch coroutines from callbacks, automatically cancelled when the component leaves composition**
+## Callbacks are not a composition context
 
-## 1. Core Conclusions
+`onClick`, `onValueChange`, and similar lambdas run later, in response to input. They are not executing inside composition, so they cannot call `@Composable` functions and they cannot call suspend functions without a coroutine builder.
 
-1. Callbacks such as `onClick` and `onValueChange` are **ordinary functions**: they cannot call `suspend` functions directly, nor call `LaunchedEffect`. `rememberCoroutineScope()` returns a `CoroutineScope` specifically to fill that gap.
-2. This scope's `Job` hangs under the current composition's `applyCoroutineContext`, so **when the component leaves composition the entire coroutine tree is cancelled**. It therefore never leaks by design: when the UI is gone, the coroutines are gone too.
-3. It should only be used for work that is "**driven by user events, and whose lifetime should not exceed the current screen**". Use `LaunchedEffect` to load data, and use `viewModelScope` for work that outlives the screen and must survive navigation.
+Starting unstructured work with `GlobalScope` or with a scope that outlives the screen can update state after the UI is gone. The callback needs a scope whose lifetime matches the composable that owns the callback.
 
-## 2. How It Works
+## `rememberCoroutineScope` provides a scope
 
-### 2.1 What It Is Actually Bound To
+`rememberCoroutineScope` remembers a `CoroutineScope` bound to the current call site. The default dispatcher is the apply dispatcher of the composition, which is the main thread for UI work. The returned scope can be captured by callbacks and used with `launch`.
 
-```text
-rememberCoroutineScope()
-  → creates CoroutineScope(composition.applyCoroutineContext + Job(parent = composition Job))
-  → cached via remember, returning the same instance across recompositions
-  → when the composition is disposed, the parent Job is cancelled → the whole scope is cancelled
-```
-
-Note two things: first, it is **not** recreated on every recomposition (otherwise a running coroutine would be cancelled after a click); second, it inherits the composition context's dispatcher, which is the main thread by default, so writing to `MutableState` directly inside the coroutine is safe.
-
-### 2.2 How to Choose Among the Four Scopes
-
-| Scope | Lifetime | Work It Fits | Cost of Misuse |
-| --- | --- | --- | --- |
-| Coroutine inside `LaunchedEffect` | Lifetime of that effect's key | Work that starts automatically on entering the screen, such as initial loading | Using it for click events misses the trigger condition |
-| `rememberCoroutineScope()` | Current composition position | One-off tasks driven by events such as clicks and swipes | Using it for long tasks means they are interrupted when switching pages |
-| `viewModelScope` | ViewModel | Business requests, tasks that must survive navigation | Using it for pure UI animation mixes logic into the ViewModel |
-| `GlobalScope` | Process | Should almost never be used | Leaks, cannot be cancelled, hard to test |
-
-### 2.3 Common Combination: Scrolling and Animation
-
-Smooth list scrolling `LazyListState.animateScrollToItem(index)`, `ScrollState.animateScrollTo(0)`, and `Animatable.animateTo()` are all suspend functions, and their most natural call site is exactly the `onClick` of a "back to top" button. That is the most frequent use of `rememberCoroutineScope()`.
-
-However, distinguish this case: `LazyListState` itself has a **non-suspend** shortcut such as `scrollToItem`. If you do not need animation, using the non-suspend version directly is simpler.
-
-## 3. Execution Flow
-
-```mermaid
-sequenceDiagram
-    participant U as User
-    participant C as Composable
-    participant S as rememberCoroutineScope
-    participant K as Composition Job
-    U->>C: Tap back to top
-    C->>S: scope.launch starts a coroutine
-    S->>K: Attaches as a child Job under the composition tree
-    S->>S: Runs the suspend animateScrollToItem
-    U->>C: Navigates away, composition is disposed
-    K->>S: Parent Job is cancelled, child coroutines cancelled too
-    S-->>C: Pending work terminates immediately, no leak
-```
-
-## 4. Code: From Bad to Good
-
-The bad examples are three typical patterns that "look like they work but actually leak or crash".
+Use this API when the work is triggered by an event. Use `LaunchedEffect` when the work should start because the composable entered composition or because a key changed.
 
 ```kotlin
-// Bad example 1: using GlobalScope in onClick; it keeps running after the UI is destroyed and has no cancellation point
 @Composable
-fun BadScroll(listState: LazyListState) {
-    Button(onClick = {
-        GlobalScope.launch {                 // cannot be cancelled, leaks
-            listState.animateScrollToItem(0)
-        }
-    }) { Text("Back to top") }
-}
-
-// Bad example 2: remembering a bare scope yourself; it is never cancelled
-@Composable
-fun BadScope() {
-    // This Job has no parent; the coroutine keeps running after the UI is destroyed
-    val scope = remember { CoroutineScope(Dispatchers.IO) }
-    Button(onClick = { scope.launch { delay(3_000); log("still reporting") } }) { Text("Report") }
-}
-
-// Bad example 3: calling scope.launch during composition, which is an effect written in the wrong place
-@Composable
-fun BadComposeTime() {
+fun SaveButton(onSave: suspend () -> Unit) {
     val scope = rememberCoroutineScope()
-    // Launches a new coroutine on every recomposition, and has nothing to do with effect semantics
-    scope.launch { load() }
-    Text("Loading")
-}
-```
-
-Good example 1: the standard usage—start inside an event callback, cancel with the screen.
-
-```kotlin
-// Good example 1: click triggers an animated scroll, automatically cancelled when leaving the screen
-@Composable
-fun NoteList(items: List<Note>) {
-    val listState = rememberLazyListState()
-    // The scope is cancelled with the current composition; the coroutine launched on click will not leak
-    val scope = rememberCoroutineScope()
-
-    Box {
-        LazyColumn(state = listState) {
-            items(items, key = { it.id }) { note -> Text(note.title) }
+    Button(
+        onClick = {
+            scope.launch { onSave() }
         }
-        FloatingActionButton(
-            onClick = {
-                scope.launch {
-                    // Suspend function: smooth scrolling, no extra ScrollState state needed
-                    listState.animateScrollToItem(0)
-                }
-            },
-            modifier = Modifier.align(Alignment.BottomEnd),
-        ) { Text("↑") }
+    ) {
+        Text("Save")
     }
 }
 ```
 
-Good example 2 shows how an event-driven UI side effect condenses into a single coroutine, and contrasts it with the version that should be handed to the ViewModel's scope.
+## Cancelled when the component leaves composition
 
-```kotlin
-// Good example 2: animation and state updates live in the same coroutine, and exceptions are handled here too
-@Composable
-fun RetryBanner(onRetry: suspend () -> Unit) {
-    val scope = rememberCoroutineScope()
-    var error by remember { mutableStateOf<String?>(null) }
+When the composable that called `rememberCoroutineScope` leaves composition, the remembered scope is cancelled. Child coroutines launched on that scope receive cancellation. In-flight work should cooperate with cancellation, for example by using cancellable suspend calls.
 
-    Button(onClick = {
-        // Clear local state before launching to avoid stacking on repeated clicks
-        error = null
-        scope.launch {
-            error = runCatching { onRetry() }
-                .exceptionOrNull()
-                ?.message ?: "Unknown error"
-        }
-    }) { Text("Retry") }
+Cancellation is tied to leaving composition, not to recomposition. A recomposition that keeps the call site in the tree reuses the same scope. If the call site is removed, such as when a conditional branch hides the button, the scope is cancelled and a later return creates a new scope.
 
-    error?.let { Text("Failed: $it") }
-}
-
-// Extension: work that must outlive the screen should use the ViewModel's scope, not an expanded UI scope
-@Composable
-fun SaveButton(viewModel: NoteViewModel = viewModel()) {
-    val scope = rememberCoroutineScope()
-
-    Row {
-        // Just scrolling to the bottom of the list: a UI-layer concern, use the composition scope
-        Button(onClick = { scope.launch { /* pure UI animation */ } }) { Text("Scroll to bottom") }
-
-        // Saving a note: a business request that must survive the current screen, hand it to viewModelScope
-        Button(onClick = { viewModel.save() }) { Text("Save") }
-    }
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| "Using `GlobalScope` in callbacks is the easiest" | Cannot be cancelled, cannot be tested, keeps running after the UI is destroyed—a classic leak |
-| "`rememberCoroutineScope` is recreated on every recomposition" | It is cached by `remember` and is the same instance across recompositions; otherwise a coroutine would be cancelled immediately after a click |
-| "You can use it for initial loading" | Initial loading should be handled by `LaunchedEffect`; calling `launch` in the function body starts again on every recomposition |
-| "Its coroutines run on a background thread, so changing state needs a thread switch" | It inherits the composition context and runs on the main thread by default, so `MutableState` can be written directly |
-| "Switching to the background pauses it" | It only follows the composition's liveness; following foreground/background requires observing `Lifecycle` yourself |
-| "Exceptions are caught automatically" | The scope has no `CoroutineExceptionHandler`; uncaught exceptions crash directly, so handle them with `runCatching` or a supervisor |
-
-## 6. Self-Check List
-
-- [ ] Can explain which Job the scope returned by `rememberCoroutineScope()` is bound to, and when it is cancelled.
-- [ ] Can choose the right scope for "run an animation after a click" versus "send a request after a click", and explain why.
-- [ ] Can identify the leak risks of `GlobalScope.launch` and `remember { CoroutineScope(...) }`, and give alternative code.
-- [ ] Know why you cannot call `scope.launch` directly in a composable function body, and which API to use instead.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Do not launch from a remembered scope after the composable has left. Do not use `rememberCoroutineScope` to load data on first appearance; that belongs in `LaunchedEffect` or in a `ViewModel`.

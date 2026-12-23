@@ -5,207 +5,42 @@ sidebar_label: "Test Tags"
 description: "Explains how testTag relates to the semantics tree, when to use useUnmergedTree, and the complete pattern for locating, interacting and asserting in tests."
 ---
 
-# Test Tags
+`Modifier.testTag` writes a `TestTag` semantics property onto a layout node. The tag is invisible in the UI and unused by TalkBack. Tests call `onNodeWithTag` to find that node in the semantics tree. Tags give each important control a stable identity when visible text is localized, duplicated, or absent.
 
-> Homepage entry: **Test Tags — Modifier.testTag and onNodeWithTag lookup**
+## testTag on the semantics tree
 
-## 1. Key Takeaways
-
-1. `Modifier.testTag("login")` merely adds a `testTag` property to a semantics node; it is not a View ID and **does not participate in screen readers**. Tests look it up in the semantics tree via `onNodeWithTag("login")`, so the tag must be attached to **the node that ends up being merged**.
-2. Lookup uses the **merged semantics tree** by default: the `testTag` of a child `Text` inside a clickable row gets merged into the parent node, so `onNodeWithTag` cannot match it. In that case, either move the tag to the parent node or add `useUnmergedTree = true` to the query.
-3. Tag values must be centralized into constants (such as `object TestTags { const val Login = "login" }`); scattered string literals silently break during refactoring — tests do not report an error, they just "cannot find the node", making diagnosis very expensive.
-
-## 2. How It Works
-
-### Lookup APIs at a Glance
-
-| Matcher | Basis | Notes |
-| --- | --- | --- |
-| `onNodeWithTag(tag, useUnmergedTree = false)` | `testTag` | Most stable, unaffected by copy changes |
-| `onAllNodesWithTag(tag)` | `testTag`, returns all matches | Used for asserting list item counts |
-| `onNodeWithText(text, substring = false, ignoreCase = false)` | Visible text | Copy changes; only suitable for checking display |
-| `onNodeWithContentDescription(label)` | Accessibility description | Matches `contentDescription` |
-| `onNode(matcher, useUnmergedTree)` | Any `SemanticsMatcher` | Use when combining conditions |
-| `hasTestTag(tag) and hasText("…")` | Combined matching | `and` / `or` can be stacked |
-
-### Common Actions and Assertions
-
-| Action | Purpose |
-| --- | --- |
-| `performClick()` | Clicks the node, triggering the `onClick` semantics action |
-| `performTextInput("x")` | Types text into the input field |
-| `performTextReplacement("x")` | Replaces all text |
-| `performScrollTo()` | Scrolls to the node inside a scroll container |
-| `performScrollToNode(matcher)` | Locates and scrolls within a lazy list |
-| `assertIsDisplayed()` | Is displayed and visible |
-| `assertIsNotDisplayed()` | Is not displayed |
-| `assertExists()` / `assertDoesNotExist()` | Existence |
-| `assertTextEquals("…")` | Text exactly equal |
-| `assertIsEnabled()` / `assertIsNotEnabled()` | Enabled state |
-| `assertCountEquals(n)` | Used with `onAllNodes` to assert a count |
-
-### Merged vs. Unmerged Tree
-
-| Query method | Nodes seen | When to use |
-| --- | --- | --- |
-| `useMergedTree = true` (default) | Only merged focusable nodes | Simulating real user actions |
-| `useUnmergedTree = true` | Each semantics node visible individually | Asserting decorative child nodes and inner icons |
-
-The rule of thumb is simple: **use the merged tree to test "what the user can do", and the unmerged tree to test "what details the UI rendered".**
-
-There is also a special switch: `Modifier.semantics { testTagsAsResourceId = true }` (requires `@OptIn(ExperimentalComposeUiApi::class)`), which exposes `testTag` as a `resource-id` for cross-process lookup by UI Automator / Espresso. This switch should be placed on the **root node** and inherited downward, and is only used in hybrid test setups.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Test calls onNodeWithTag"] --> B{"useUnmergedTree parameter"}
-    B -- "false (default)" --> C["Search the merged semantics tree"]
-    B -- "true" --> D["Search the unmerged raw semantics tree"]
-    C --> E{"How many matching nodes are found"}
-    D --> E
-    E -- "0" --> F["Throw AssertionError: node not found"]
-    E -- "more than 1" --> G["Throw exception: matches are not unique"]
-    E -- "exactly 1" --> H["Return SemanticsNodeInteraction"]
-    F --> I{"Is the tag on a child node that got merged"}
-    I -- "Yes" --> J["Move the tag to the parent node or enable useUnmergedTree"]
-    I -- "No" --> K["Check whether conditional rendering or lazy loading has not shown it yet"]
-    H --> L["Run perform* actions"]
-    L --> M["Trigger semantics actions such as onClick or text input"]
-    M --> N["Advance recomposition and the main clock"]
-    N --> O["Run assert* assertions"]
-```
-
-## 4. Code: From Problematic to Correct
-
-The anti-pattern attaches `testTag` to a child node that gets merged and uses literals instead of constants.
+`testTag` is a modifier, so order follows the modifier chain. Place it on the node that owns the action or the value you will assert. On a `TextField`, tag the field. On a custom row, tag the row if the row is the click target.
 
 ```kotlin
-// Anti-pattern: the tag is on a child of a clickable row, so the default merged tree cannot find it
-@Composable
-fun BadLoginScreen(onLogin: () -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { onLogin() }        // clickable merges child semantics
-            .padding(16.dp)
-    ) {
-        Text("Log in", modifier = Modifier.testTag("login"))  // merged into the Row
-    }
+Button(
+    onClick = onSave,
+    modifier = Modifier.testTag("save_button")
+) {
+    Text("Save")
 }
 ```
+
+The tag becomes part of the semantics node for that layout. If a parent merges descendants, the child's tag may be copied onto the merged parent or remain only on the unmerged child, depending on the merge. Design tags so the node you query is the node you intend to click.
+
+Use short, unique strings within a screen: `"save_button"`, `"title_field"`, `"note_list"`. Prefix with a screen name when the same widget appears in several destinations that a single test composes together.
+
+## When to use useUnmergedTree
+
+Finders search the merged semantics tree by default. Merging is what makes a `Button` one node. It can also hide an inner tag. `onNodeWithTag("icon", useUnmergedTree = true)` walks the unmerged tree and finds the inner node.
+
+Use the unmerged tree when the tag sits on a child of a merging parent, such as an `Icon` inside a clickable row, or a `Text` inside a `TextField`. Use the merged tree when you tagged the control the user activates. If `onNodeWithTag` reports that the node was not found, print the tree and check whether a merge swallowed the tag.
+
+## Locate, interact, and assert
+
+The complete pattern is: tag in production or debug UI, find by tag, act, then assert.
 
 ```kotlin
-// Anti-pattern test: assertion fails with "Failed to find node with tag login"
-@Test
-fun badLoginTest() {
-    composeTestRule.setContent { BadLoginScreen(onLogin = {}) }
-    composeTestRule.onNodeWithTag("login").performClick()   // matches 0 nodes
-}
+composeTestRule.onNodeWithTag("title_field").performTextInput("Inbox")
+composeTestRule.onNodeWithTag("save_button").assertIsEnabled()
+composeTestRule.onNodeWithTag("save_button").performClick()
+composeTestRule.onNodeWithTag("saved_banner").assertIsDisplayed()
 ```
 
-Good example 1 manages tags centrally, attaches tags to interactive nodes, and operates on the merged tree in tests.
+`performClick` and `performTextInput` require the node to exist and to expose the matching action. After the action, assert a tag that represents the outcome, or assert text if the visible string is the requirement. For off-screen items, scroll the tagged list with `performScrollToNode(hasTestTag("note_42"))`, then find the item.
 
-```kotlin
-// Good example 1: tags defined centrally; tests and implementation share the same constants
-object TestTags {
-    const val LoginButton = "login_button"
-    const val AccountField = "account_field"
-    const val MessageList = "message_list"
-    fun messageItem(id: String) = "message_item_$id"
-}
-
-@Composable
-fun LoginScreen(onLogin: () -> Unit) {
-    var account by rememberSaveable { mutableStateOf("") }
-
-    Column(modifier = Modifier.padding(16.dp)) {
-        BasicTextField(
-            value = account,
-            onValueChange = { account = it },
-            singleLine = true,
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag(TestTags.AccountField)
-        )
-        Button(
-            onClick = onLogin,
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag(TestTags.LoginButton)   // attached to the node that actually responds to user actions
-        ) {
-            Text("Log in")
-        }
-    }
-}
-```
-
-```kotlin
-// Good example 1 test: the merged tree is enough to locate and interact
-@Test
-fun loginFlow() {
-    composeTestRule.setContent { LoginScreen(onLogin = { clicked = true }) }
-
-    composeTestRule.onNodeWithTag(TestTags.AccountField).performTextInput("alice")
-    composeTestRule.onNodeWithTag(TestTags.LoginButton).assertIsDisplayed().performClick()
-
-    assertTrue(clicked)
-}
-```
-
-Good example 2 demonstrates using the unmerged tree, locating items in a lazy list, and waiting for asynchronous content.
-
-```kotlin
-// Good example 2a: asserting decorative details of child nodes requires the unmerged tree
-@Test
-fun messageItemShowsUnreadBadge() {
-    composeTestRule.setContent { MessageRow(message = fakeMessage, unread = true) }
-
-    // The parent has merged semantics, so the child icon can only be found in the unmerged tree
-    composeTestRule
-        .onNodeWithTag(TestTags.messageItem("42"), useUnmergedTree = true)
-        .assertExists()
-
-    composeTestRule.onNodeWithTag(TestTags.MessageList).performScrollToNode(
-        hasTestTag(TestTags.messageItem("42"))
-    )
-    composeTestRule.onNodeWithTag(TestTags.messageItem("42")).performClick()
-}
-
-// Good example 2b: wait for asynchronous data before asserting the count
-@Test
-fun listLoadsFromNetwork() {
-    composeTestRule.setContent { MessageListScreen(viewModel) }
-
-    composeTestRule.waitUntil(timeoutMillis = 3_000) {
-        composeTestRule
-            .onAllNodesWithTag(TestTags.MessageList)
-            .fetchSemanticsNodes()
-            .isNotEmpty()
-    }
-
-    composeTestRule.onAllNodesWithTag(TestTags.messageItem("42")).assertCountEquals(1)
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Fact |
-| --- | --- |
-| `testTag` is equivalent to a View ID | It is only a semantics property; it does not participate in screen readers and does not appear in accessibility info |
-| A tag can be found no matter which node it is attached to | Once a parent enables semantics merging, child tags are absorbed and cannot be found by default queries |
-| `useUnmergedTree = true` is better for every scenario | It bypasses the real interaction path, so "the user cannot tap it" problems go undetected in tests |
-| Writing literals directly in tests is faster | After refactoring, strings mismatch and tests only report "node not found", never "tag renamed" |
-| `performClick` can click any node | The node must have an `onClick` semantics action; decorative-only nodes report no available action |
-| Adding `waitForIdle` when an assertion fails fixes it | Asynchronous data requires polling a condition with `waitUntil`; `waitForIdle` only waits for composition and animations to be idle |
-
-## 6. Self-Check List
-
-- [ ] Can explain how `testTag` relates to the semantics tree and why it does not affect screen readers.
-- [ ] Can decide whether a tag belongs on the parent or child node, and knows when `useUnmergedTree = true` is needed.
-- [ ] Can centralize test tags into a constants object and write a complete test that locates, interacts and asserts by tag.
-- [ ] Can use `performScrollToNode` to locate items in lazy lists and `waitUntil` to wait for asynchronous content.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Keep tags out of user-visible strings. Do not encode tags as `contentDescription`; that would speak the tag to accessibility users. `testTag` is the dedicated channel for tests, and `contentDescription` remains the channel for accessibility names.

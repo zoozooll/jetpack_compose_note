@@ -5,186 +5,38 @@ sidebar_label: "Navigation Compose"
 description: "Explains the relationship between NavHost and NavBackStackEntry, the trade-offs between string routes and type-safe routes, and deep links and back stack control."
 ---
 
-# Navigation Compose
+Navigation Compose keeps a back stack of destinations and swaps the current destination's UI inside `NavHost`. Each entry on that stack is a `NavBackStackEntry`. The entry owns the destination's `Lifecycle`, `SavedStateHandle`, and `ViewModelStore`. Screens read arguments from the entry and send events to `NavController`. The route format decides how those arguments are declared and checked.
 
-> Home entry: **Navigation Compose — NavHost, navController, argument passing, deep links, type-safe routes**
+## NavHost and NavBackStackEntry
 
-## 1. Core Conclusions
-
-1. `NavHost` is the "renderer for the destination at the top of the current back stack". `navController.navigate()` only pushes a destination onto the back stack. **The essence of page switching is re-resolution and recomposition caused by back stack changes**, so you should not manually maintain boolean state for "which page is shown" after navigating.
-2. Argument passing has two generations: string routes `"detail/{id}"` + `navArgument("id") { type = NavType.IntType }`, and type-safe routes since 2.8: `@Serializable data class Detail(val id: Int)` + `composable<Detail>`. New projects should go straight to type-safe routes, **catching misspelled arguments and wrong types at compile time**.
-3. Back stack behavior is entirely controlled by the `navigate` configuration block: `popUpTo(route)` decides where to pop to before pushing, `launchSingleTop` prevents pushing the same destination twice, and `restoreState` works with `saveState` to restore list scroll positions. Navigating home after login without `popUpTo` leaves the login page in the back stack, so the back button returns to it.
-
-## 2. How It Works
-
-### Comparing the Two Generations of Routes
-
-| Aspect | String routes | Type-safe routes (2.8+) |
-| --- | --- | --- |
-| Destination declaration | `composable("detail/{id}")` | `composable<Detail> { }` |
-| Argument declaration | `arguments = listOf(navArgument("id") { type = NavType.IntType })` | Inferred directly from the `@Serializable` data class fields |
-| Passing arguments | `navigate("detail/$id")` | `navigate(Detail(id))` |
-| Reading arguments | `entry.arguments?.getInt("id")` | `entry.toRoute<Detail>()` |
-| Deep links | `navDeepLink { uriPattern = "app://detail/{id}" }` | `navDeepLink<Detail>(basePath = "app://detail")` |
-| Error timing | Runtime (a typo means the destination isn't found) | Compile time (both type and fields are checked) |
-| Extra dependencies | None | `kotlinx-serialization` plugin + `navigation-compose 2.8.0+` |
-
-On older versions without `toRoute`, you can only read arguments from the `arguments` Bundle. In that case **the argument type must exactly match the `NavType`**; declaring `IntType` but passing a string throws `IllegalArgumentException` immediately.
-
-### Key navigate Configuration
-
-| Configuration | Effect | Typical use |
-| --- | --- | --- |
-| `popUpTo(route)` | Pops to the specified destination before pushing | Returning home after login: `popUpTo("login") { inclusive = true }` |
-| `inclusive = true` | Pops the target destination too | Clear the login page so the back button can't return to it |
-| `launchSingleTop = true` | Reuses the destination if it is already on top | Repeated taps on the same tab in bottom navigation |
-| `saveState` / `restoreState` | Saves / restores destination state | Preserve scroll positions when switching bottom navigation tabs |
-| `navOptions { }` | Legacy configuration entry point | Superseded by the DSL above |
-
-### State and Scope
-
-| Object | Source | Lifecycle |
-| --- | --- | --- |
-| `NavController` | `rememberNavController()` | Tied to the host Activity / Fragment |
-| `NavBackStackEntry` | `currentBackStackEntryAsState()` | From when the destination is pushed until it is popped |
-| Destination-scoped `ViewModel` | `viewModel()` called inside `composable` | Same lifecycle as the `NavBackStackEntry` |
-| Graph-scoped `ViewModel` | `viewModel(navController.getBackStackEntry("root"))` | Same lifecycle as the whole navigation graph |
-
-The correct way for "page A and page B to share the same `ViewModel`" is to hoist the scope to their common parent graph node, not to hoist the `ViewModel` to the Activity—the latter survives for the entire app lifecycle and carries a high leak risk.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Call navController.navigate with a destination"] --> B["Resolve the destination by route or serialized type"]
-    B --> C{"Does the route match a declared destination"}
-    C -- "No match" --> D["Throw IllegalArgumentException: destination not found"]
-    C -- "Match" --> E["Apply popUpTo and launchSingleTop to adjust the back stack"]
-    E --> F["Create a new NavBackStackEntry and push it onto the back stack"]
-    F --> G["NavHost observes currentBackStackEntryAsState"]
-    G --> H["Recompose and render the new destination's composable"]
-    H --> I{"Does the new destination declare deepLinks"}
-    I -- "Yes" --> J["External URIs can hit the same destination and inject arguments"]
-    I -- "No" --> K["Only in-app navigation is supported"]
-    J --> L["Read arguments inside the destination via toRoute or arguments"]
-    K --> L
-    L --> M["Back key triggers pop back to the top of the stack"]
-    M --> N{"Is the back stack empty"}
-    N -- "Yes" --> O["Host Activity finishes"]
-    N -- "No" --> P["Return to the previous destination and recompose"]
-```
-
-## 4. Code: From Problematic to Correct
-
-The bad example concatenates arguments into a string, lacks `popUpTo`, and reads arguments from the wrong entry.
+Create a controller with `rememberNavController()`. Pass it to `NavHost` with a start destination. Each `composable` destination receives its `NavBackStackEntry` as the lambda receiver or as a parameter, depending on the API you call.
 
 ```kotlin
-// Bad: manually concatenated route, mismatched declared type, back key returns to login
-@Composable
-fun BadNavHost(navController: NavHostController) {
-    NavHost(navController = navController, startDestination = "home") {
-        composable("profile/{userId}") {  // No arguments declared, so the type cannot be validated
-            val id = it.arguments?.getInt("userId")   // A string was passed in, so reading an Int returns null
-            ProfileScreen(userId = id ?: 0)
-        }
+val navController = rememberNavController()
+NavHost(navController = navController, startDestination = "notes") {
+    composable("notes") {
+        NotesScreen(onOpen = { id -> navController.navigate("note/$id") })
     }
-}
-
-@Composable
-fun BadLogin(navController: NavHostController) {
-    Button(onClick = {
-        // String concatenation is error-prone, and without popUpTo the login page stays in the back stack
-        navController.navigate("profile/" + currentUserId)
-    }) { Text("Log in") }
-}
-```
-
-Good example 1 uses type-safe routes for declaration, navigation, and argument reading.
-
-```kotlin
-// Good 1: the serializable data class is the route contract, and arguments are checked at compile time
-@Serializable
-data class Profile(val userId: Long, val fromPush: Boolean = false)
-
-@Serializable
-object Home
-
-@Composable
-fun AppNavHost(navController: NavHostController = rememberNavController()) {
-    NavHost(navController = navController, startDestination = Home) {
-        composable<Home> {
-            HomeScreen(onOpenProfile = { id ->
-                navController.navigate(Profile(userId = id))   // No string concatenation
-            })
-        }
-
-        composable<Profile> { entry ->
-            val route: Profile = entry.toRoute()               // Type-safe argument reading
-            ProfileScreen(
-                userId = route.userId,
-                onBack = { navController.popBackStack() }
-            )
-        }
+    composable(
+        route = "note/{id}",
+        arguments = listOf(navArgument("id") { type = NavType.StringType })
+    ) { entry ->
+        val id = entry.arguments?.getString("id")
+        NoteScreen(id = checkNotNull(id))
     }
 }
 ```
 
-Good example 2 covers clearing the stack after login, preserving state in bottom navigation, deep links, and sharing a `ViewModel` across pages.
+`NavBackStackEntry` becomes `STARTED` or `RESUMED` according to its place on the stack. A `ViewModel` obtained with `viewModel()` inside a destination is scoped to that entry and cleared when the entry is popped. `SavedStateHandle` on that ViewModel can read the same arguments.
 
-```kotlin
-// Good 2a: clear the back stack after a successful login so the back key cannot return to login
-fun NavHostController.navigateToHomeAfterLogin() {
-    navigate(Home) {
-        popUpTo(route = Login) { inclusive = true }   // Pop the login page too
-        launchSingleTop = true
-    }
-}
+## String routes and type-safe routes
 
-// Good 2b: preserve each tab's scroll position when switching bottom navigation tabs
-fun NavHostController.switchTab(tab: Any) {
-    navigate(tab) {
-        popUpTo(graph.findStartDestination().id) { saveState = true }
-        launchSingleTop = true
-        restoreState = true
-    }
-}
+String routes are simple and easy to log. Arguments are path or query placeholders. Mistyped keys fail at runtime. Encoding rules matter for values that contain `/` or `?`.
 
-// Good 2c: declare a deep link so an external URI hits the same destination
-// Preview versions before 2.8.0 need @OptIn(ExperimentalSafeArgsApi::class)
-composable<Profile>(
-    deepLinks = listOf(
-        navDeepLink<Profile>(basePath = "https://example.com/profile")
-    )
-) { entry ->
-    ProfileScreen(userId = entry.toRoute<Profile>().userId, onBack = {})
-}
+Type-safe routes, available when the project uses the Kotlin serialization plugin, represent destinations as `@Serializable` types. `NavHost` registers `composable<NoteRoute>`. Navigation calls `navController.navigate(NoteRoute(id))`. The destination reads arguments with `entry.toRoute<NoteRoute>()`. The compiler checks the argument types. Prefer type-safe routes in new Kotlin code. Keep string routes when you must interoperate with existing deep-link patterns that are already published as URI strings.
 
-// Good 2d: two destinations share a ViewModel, with the scope attached to the parent graph node
-composable<Profile> { entry ->
-    val parentEntry = remember(entry) { navController.getBackStackEntry(ProfileGraph) }
-    val sharedViewModel: ProfileViewModel = viewModel(parentEntry)  // Same lifecycle as the parent graph
-    ProfileScreen(viewModel = sharedViewModel)
-}
-```
+## Deep links and back stack control
 
-## 5. Common Pitfalls
+Declare `deepLinks` on a destination with `navDeepLink { uriPattern = "https://example.com/note/{id}" }`. Add the matching intent filter on the activity. A matching URI opens the app and places that destination on the stack according to the intent.
 
-| Myth | Fact |
-| --- | --- |
-| `navigate` replaces the current page | By default it pushes onto the stack; you need `popUpTo` to clean up old pages, otherwise the back stack grows without bound |
-| String routes are convenient and type safety is just "more elegant" | All string route errors surface at runtime, and a type mismatch crashes immediately |
-| Calling `viewModel()` inside `composable` gives a global singleton | Its scope is the current `NavBackStackEntry` and it is destroyed when popped |
-| Deep links require a separate set of pages | Once `deepLinks` is declared, it reuses the same `composable` as in-app navigation |
-| Bottom navigation doesn't need `saveState` | Without it, switching tabs loses scroll positions and input content |
-| `popBackStack()` can be called unconditionally | When the back stack is empty it returns `false` and does nothing, so handle that branch |
-
-## 6. Self-Check Checklist
-
-- [ ] You can explain the division of labor between `NavHost` and `NavController`, and why navigation is equivalent to a back stack change.
-- [ ] You can write the complete type-safe route trio: a `@Serializable` destination, `composable<T>`, and `toRoute<T>()`.
-- [ ] You can correctly configure `popUpTo` + `inclusive` + `launchSingleTop` to clear the stack after login.
-- [ ] You know the scope boundary of a destination-scoped `ViewModel` and how to share one `ViewModel` between two pages.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+`navigate` pushes a destination. `popBackStack` pops. `navigate(route) { popUpTo(start) { inclusive = false }; launchSingleTop = true }` is the usual pattern for top-level tabs, so the stack does not grow without bound. `popUpTo` with `inclusive = true` removes the named destination as well. Read `navController.currentBackStackEntryAsState()` when the UI, such as a bottom bar, must follow the current destination. Do not keep a second, parallel stack in Compose state.

@@ -5,203 +5,47 @@ sidebar_label: "State Saving"
 description: "Clarifies the different lifetime scopes of the four state mechanisms, how to write a custom Saver, and where state actually lives across process-death restoration."
 ---
 
-# State Saving
+Compose and Android keep UI-related values in several stores with different lifetimes. Choosing the wrong store loses input on rotation or keeps a large object in a `Bundle`. The four mechanisms used on a typical screen are `remember`, `rememberSaveable`, `ViewModel`, and `SavedStateHandle`. A custom `Saver` teaches `rememberSaveable` how to write a type that a `Bundle` cannot hold directly. After process death, only data that was written to saved state or to persistent storage can return.
 
-> Homepage entry: **State Saving — SavedStateHandle, custom Saver, process-death restoration**
+## Lifetime scopes of the four state mechanisms
 
-## 1. Key Takeaways
+| Mechanism | Recomposition | Configuration change | Process death |
+| --- | --- | --- | --- |
+| `remember` | Survives | Lost | Lost |
+| `rememberSaveable` | Survives | Restored from saved state | Restored from saved state |
+| `ViewModel` | Survives | Survives while the store lives | Lost unless saved |
+| `SavedStateHandle` | Survives | Survives | Restored from saved state |
 
-1. The four saving mechanisms correspond to four lifetime scopes: `remember` lasts only until leaving composition; `rememberSaveable` survives configuration changes and process-death restoration; `ViewModel` lasts until the host is destroyed (it does not survive process death); `ViewModel` + `SavedStateHandle` survives process-death restoration. Pick the wrong one and you get "input lost after screen rotation" or "page reset after returning from the background".
-2. `rememberSaveable` can automatically save only a limited set of types: primitives, `String`, `Parcelable`, `Serializable`, and arrays/collections of these. Custom classes must provide a `Saver`, otherwise a runtime `IllegalArgumentException: … cannot be saved using the current SaveableStateRegistry` is thrown.
-3. `SavedStateHandle` is not a universal store: it is ultimately written into a `Bundle`, subject to the size limit of `onSaveInstanceState` (about 500KB); large bitmaps, long lists and JSON strings will trigger `TransactionTooLargeException`. It should only store "the minimal identifiers needed to restore the screen"; the data itself should be re-fetched from Room / DataStore / the network.
+`remember` is for values that can be rebuilt, such as a derived formatter. `rememberSaveable` is for small UI state such as a query or a selected tab. A `ViewModel` holds screen state that should survive rotation without being packed into a `Bundle`. `SavedStateHandle` is the `ViewModel` API for values that must also survive process death, such as a navigation argument or a user-entered draft key.
 
-## 2. How It Works
+## How to write a custom `Saver`
 
-### Lifetime Scopes of the Four Mechanisms
-
-| Mechanism | Configuration change (rotation) | Return after process death | Leaving the nav stack | Typical use |
-| --- | --- | --- | --- | --- |
-| `remember` | Lost | Lost | Lost | Animation progress, temporary UI flags |
-| `rememberSaveable` | Retained | Retained | Lost | Input field content, selected tab, expanded state |
-| `ViewModel` | Retained | Lost | Retained (destination-scoped) | Screen data, request results, list state |
-| `ViewModel` + `SavedStateHandle` | Retained | Retained | Retained | Minimal identifiers and filter conditions needed to restore the screen |
-
-Key point: `rememberSaveable`'s "retention" is implemented through the host Activity's `onSaveInstanceState`, so **only scopes wrapped by `SaveableStateRegistry` are saved** — each destination in a `NavHost` comes with its own scope, and so does each item in a `LazyColumn`, so don't hide state inside custom containers that have no scope.
-
-### Three Ways to Write a Saver
-
-| API | Signature highlights | When to use |
-| --- | --- | --- |
-| `Saver<T, Saveable>` | `Saver(save = { value -> saveableType }, restore = { saved -> T? })` | Needs precise control, single type |
-| `listSaver<T, Saveable>` | `save = { value -> listOf(...) }`, `restore = { list -> ... }` | Few fields, wants to save space (stored as a List by default) |
-| `mapSaver<T, Saveable>` | `save = { value -> mapOf("k" to v) }` | Many fields, named lookup for easier evolution |
-
-`restore` returns `T?`; returning `null` means "cannot restore", in which case it falls back to the initial value from `init` without crashing. This is a safety valve for version upgrades and added or removed fields.
-
-### Common Entry Point Signatures
+A `Saver` converts a value to a type that saved state accepts, and restores the value later. Implement `save` and `restore`, or use `listSaver` or `mapSaver` for structured values. Pass the saver to `rememberSaveable`.
 
 ```kotlin
-@Composable
-fun <T : Any> rememberSaveable(
-    vararg inputs: Any?,
-    saver: Saver<T, out Any> = autoSaver(),
-    key: String? = null,
-    init: () -> T
-): T
+data class Draft(val title: String, val body: String)
+
+val DraftSaver = listSaver<Draft, String>(
+    save = { listOf(it.title, it.body) },
+    restore = { Draft(title = it[0], body = it[1]) }
+)
 
 @Composable
-fun <T> rememberSaveable(
-    vararg inputs: Any?,
-    stateSaver: Saver<T, out Any>,
-    key: String? = null,
-    init: () -> MutableState<T>
-): MutableState<T>
-```
-
-The second overload is dedicated to `mutableStateOf`; use it when storing state of a custom type.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["State changes, written to rememberSaveable or SavedStateHandle"] --> B["Host goes to background, system calls onSaveInstanceState"]
-    B --> C["SaveableStateRegistry iterates over registered saveable entries"]
-    C --> D{"Can this type be saved automatically"}
-    D -- "Yes" --> E["Write directly into the Bundle"]
-    D -- "No" --> F{"Is a custom Saver provided"}
-    F -- "Yes" --> G["Call Saver.save to convert to a saveable type, then write"]
-    F -- "No" --> H["Throw an exception: state cannot be saved"]
-    E --> I["The Bundle is stashed by the system along with process state"]
-    G --> I
-    I --> J["Process is reclaimed"]
-    J --> K["User returns to the app, system recreates Activity and passes back the Bundle"]
-    K --> L["Match registered entries by key"]
-    L --> M{"Does restore return null"}
-    M -- "Yes" --> N["Fall back to the initial value from init"]
-    M -- "No" --> O["Call Saver.restore to restore the object"]
-    O --> P["Composition phase reads the restored value"]
-```
-
-## 4. Code: From Problematic to Correct
-
-The anti-pattern stuffs a custom class directly into `rememberSaveable` and also puts a large list into `SavedStateHandle`.
-
-```kotlin
-// Anti-pattern: a custom class without a Saver crashes at runtime
-data class FilterState(val keyword: String, val tags: List<String>)
-
-@Composable
-fun BadFilterScreen(viewModel: SearchViewModel) {
-    // IllegalArgumentException: FilterState cannot be saved
-    val filter = rememberSaveable { mutableStateOf(FilterState("", emptyList())) }
-
-    // Putting the whole page of search results into the Bundle may throw TransactionTooLargeException on background restore
-    viewModel.savedStateHandle["results"] = viewModel.allResults
-
-    TextField(
-        // Saving input with remember clears the content after screen rotation
-        value = remember { mutableStateOf(filter.value.keyword) }.value,
-        onValueChange = { filter.value = filter.value.copy(keyword = it) }
+fun DraftEditor() {
+    var draft by rememberSaveable(stateSaver = DraftSaver) {
+        mutableStateOf(Draft(title = "", body = ""))
+    }
+    OutlinedTextField(
+        value = draft.title,
+        onValueChange = { draft = draft.copy(title = it) }
     )
 }
 ```
 
-The first good example adds saving for the custom class with `listSaver` and uses the `stateSaver` overload to save a `MutableState`.
+Keep the saved form small. Do not put bitmaps, database entities, or entire network responses into a saver.
 
-```kotlin
-// Good example 1: listSaver flattens the object into a saveable list, with a fallback in restore
-private val FilterStateSaver = listSaver<FilterState, Any>(
-    save = { state -> listOf(state.keyword, state.tags) },
-    restore = { saved ->
-        val keyword = saved.getOrNull(0) as? String ?: return@listSaver null
-        @Suppress("UNCHECKED_CAST")
-        val tags = saved.getOrNull(1) as? List<String> ?: emptyList()
-        FilterState(keyword = keyword, tags = tags)
-    }
-)
+## Where state lives across process-death restoration
 
-@Composable
-fun FilterPanel(onApply: (FilterState) -> Unit) {
-    // The stateSaver overload's T is the value type, so pass FilterState's Saver
-    val filter = rememberSaveable(stateSaver = FilterStateSaver) {
-        mutableStateOf(FilterState("", emptyList()))
-    }
+When the system kills the process, memory is gone. `remember` values and ordinary `ViewModel` fields disappear with the process. On relaunch, the activity receives a `Bundle` from the saved state registry. `rememberSaveable` reads its entries from that registry. `SavedStateHandle` reads the same class of saved state inside the new `ViewModel`.
 
-    // Simple types use automatic saving; key distinguishes state of the same type
-    var selectedTab by rememberSaveable(key = "filter_tab") { mutableIntStateOf(0) }
-
-    Column {
-        TextField(
-            value = filter.value.keyword,
-            onValueChange = { filter.value = filter.value.copy(keyword = it) }
-        )
-        SegmentedTabs(selected = selectedTab, onSelect = { selectedTab = it })
-        Button(onClick = { onApply(filter.value) }) { Text("Apply") }
-    }
-}
-```
-
-The second good example hands only the minimal data needed for restoration to `SavedStateHandle` and provides a factory for injection.
-
-```kotlin
-// Good example 2: only store "identifiers needed to restore the screen"; refetch list data
-class SearchViewModel(
-    private val repository: SearchRepository,
-    private val savedStateHandle: SavedStateHandle
-) : ViewModel() {
-
-    // getStateFlow naturally supports restoration after process death
-    val keyword: StateFlow<String> = savedStateHandle.getStateFlow(KEY_KEYWORD, "")
-
-    private val _results = MutableStateFlow<List<Result>>(emptyList())
-    val results: StateFlow<List<Result>> = _results.asStateFlow()
-
-    fun onKeywordChange(text: String) {
-        savedStateHandle[KEY_KEYWORD] = text     // only store the string
-        search(text)
-    }
-
-    fun restoreAndSearch() {
-        // After restoration, actively re-request; data is not stuffed into the Bundle
-        search(keyword.value)
-    }
-
-    private fun search(text: String) {
-        viewModelScope.launch { _results.value = repository.search(text) }
-    }
-
-    companion object {
-        private const val KEY_KEYWORD = "keyword"
-
-        // Obtain SavedStateHandle via CreationExtras
-        val Factory = viewModelFactory {
-            initializer {
-                val handle = createSavedStateHandle()
-                SearchViewModel(SearchRepository.instance, handle)
-            }
-        }
-    }
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Fact |
-| --- | --- |
-| A custom class placed in `rememberSaveable` can also be saved | Only types that are `Parcelable` / `Serializable` are saved automatically; everything else must provide a `Saver` |
-| `SavedStateHandle` is suitable for caching large lists | It writes into a `Bundle`; exceeding the limit throws `TransactionTooLargeException`, so large objects belong in a database or memory |
-| `ViewModel` survives process death | When the process is reclaimed, the `ViewModel` disappears with it; only what is in `SavedStateHandle` can be restored |
-| `rememberSaveable` always restores across process death | It depends on the host's `SaveableStateRegistry`; outside a scope (e.g. inside a custom container) it is not saved |
-| `Saver.restore` must return a non-null value | Returning `null` is a valid fallback that reverts to the `init` initial value, which is very useful during version upgrades |
-| When saving `MutableState`, save the object itself directly | Save `state.value` and rebuild the wrapper with `mutableStateOf(...)` on restore |
-
-## 6. Self-Check List
-
-- [ ] Can distinguish the lifetime scopes of the four saving mechanisms along the three dimensions "rotation / process death / leaving the nav stack".
-- [ ] Can write `listSaver` and `mapSaver`, and explain the fallback meaning of `restore` returning `null`.
-- [ ] Knows the capacity limit of `SavedStateHandle` and why list data should not be stuffed into a `Bundle`.
-- [ ] Can use `createSavedStateHandle()` to inject `SavedStateHandle` in a `viewModelFactory`.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Anything that must survive process death and is too large for saved state belongs in persistent storage such as a database or `DataStore`. After restoration, the `ViewModel` reloads that data and exposes it as UI state. Saved state then only needs the identifiers and small fields required to resume the screen.

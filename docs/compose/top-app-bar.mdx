@@ -5,195 +5,41 @@ sidebar_label: "TopAppBar & Navigation"
 description: "Explains the three TopAppBarScrollBehavior strategies, where to attach nestedScroll, and the implementation details of the large top bar collapse effect."
 ---
 
-# TopAppBar & Navigation
+Material 3 top bars can stay pinned or move with content. The motion is not automatic. A `TopAppBarScrollBehavior` observes nested-scroll deltas, updates bar height and offset, and exposes a `nestedScrollConnection`. The scrolling child must sit under a parent that attaches that connection with `Modifier.nestedScroll`. Without that attachment, the bar never sees the scroll.
 
-> Homepage entry: **TopAppBar & Navigation — TopAppBarScrollBehavior, LargeTopAppBar collapse effect**
+## Three TopAppBarScrollBehavior strategies
 
-## 1. Key Takeaways
+`TopAppBarDefaults` provides three factories:
 
-1. Top bar collapsing is not `TopAppBar` sensing scroll on its own; it relies on a `NestedScrollConnection` forwarding the list's scroll displacement to `TopAppBarState.heightOffset`. Therefore `Modifier.nestedScroll(scrollBehavior.nestedScrollConnection)` **must be attached to `Scaffold`**; attaching it to `LazyColumn` only produces partial effects or none at all.
-2. Three strategies decide "when to collapse": `pinnedScrollBehavior()` never collapses; `enterAlwaysScrollBehavior()` expands as soon as content scrolls down; `exitUntilCollapsedScrollBehavior()` allows collapsing to the minimum height and stopping there. The large-title scenario can only use the third one.
-3. `LargeTopAppBar` / `MediumTopAppBar` define the collapse range through `expandedHeight` and `collapsedHeight`, and the title transitions from a large style to a small style; read collapse progress with `scrollBehavior.state.collapsedFraction`, and **only read it inside `derivedStateOf` or a draw lambda**, otherwise every scroll frame triggers composition.
+- `pinnedScrollBehavior` keeps the bar on screen. Content scrolls underneath. The bar can still change container color through `scrolledContainerColor` after the list leaves the top.
+- `enterAlwaysScrollBehavior` hides the bar as the user scrolls down and brings it back as soon as the user scrolls up, even in the middle of the list.
+- `exitUntilCollapsedScrollBehavior` is the collapsing strategy for `MediumTopAppBar` and `LargeTopAppBar`. The bar shrinks until it reaches the collapsed height, then stays at that height while the user continues downward.
 
-## 2. How It Works
-
-### Four Top Bar Variants
-
-| Component | Expanded height | Title style | When to use |
-| --- | --- | --- | --- |
-| `TopAppBar` | 64dp | `titleLarge` | Regular pages, detail pages |
-| `CenterAlignedTopAppBar` | 64dp | `titleLarge`, centered | Clean pages that need a centered title |
-| `MediumTopAppBar` | 112dp | `headlineSmall` → collapses to `titleLarge` | Medium collapse motion |
-| `LargeTopAppBar` | 152dp | `headlineMedium` → collapses to `titleLarge` | Large titles on home and list pages |
-
-Heights are not fixed values: both `expandedHeight` and `collapsedHeight` can be overridden via parameters, and the actual height also adds the status bar height provided by `windowInsets`.
-
-### Three ScrollBehaviors
-
-| Strategy | Collapse behavior | Typical pairing |
-| --- | --- | --- |
-| `TopAppBarDefaults.pinnedScrollBehavior()` | Height always stays at the expanded value; only shadow/colors change with scroll | Detail pages that need persistent navigation |
-| `TopAppBarDefaults.enterAlwaysScrollBehavior()` | Expands immediately when content scrolls down; hides down to `collapsedHeight` when scrolling up | Immersive feeds |
-| `TopAppBarDefaults.exitUntilCollapsedScrollBehavior()` | Collapses to the minimum height when scrolling up and stops there; does not hide completely | Large-title home pages |
-
-What all three share is that each needs a `TopAppBarState`; usually you do not pass it explicitly and let `rememberTopAppBarState()` defaults apply. When external control is needed (for example, tapping the status bar to scroll back to the top), you must hold it explicitly.
-
-### Why nestedScroll Must Be Attached to Scaffold
-
-The scroll chain is bottom-up: `LazyColumn` produces `NestedScrollSource.Drag` events and bubbles them up to the parent `NestedScrollConnection`. `Scaffold` is the outermost container; attaching the connection to it lets `TopAppBar` and the list share the same `TopAppBarState`. Attaching it to `LazyColumn` itself means the list consumes its own displacement, and the top bar never gets notified.
-
-Another requirement: `Scaffold`'s `content` must use `innerPadding` correctly, otherwise the content will not adjust after the top bar collapses. For list scenarios, `contentPadding = innerPadding` is recommended.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["User swipes up on the LazyColumn"] --> B["The list produces NestedScrollSource.Drag displacement"]
-    B --> C["Displacement bubbles up to the nestedScrollConnection on Scaffold"]
-    C --> D["scrollBehavior checks the current strategy"]
-    D --> E{"Strategy type"}
-    E -- "pinned" --> F["Height stays unchanged<br/>only colors and shadow update"]
-    E -- "enterAlways" --> G["Collapse to collapsedHeight on swipe up<br/>expand immediately on swipe down"]
-    E -- "exitUntilCollapsed" --> H["Stop at minimum height after collapsing<br/>does not hide completely"]
-    F --> I["Write TopAppBarState.heightOffset"]
-    G --> I
-    H --> I
-    I --> J["The top bar re-lays out at the new height"]
-    J --> K["collapsedFraction changes"]
-    K --> L{"Read location"}
-    L -- "Read raw in composition" --> M["Recomposes every frame, high cost"]
-    L -- "derivedStateOf or draw lambda" --> N["Takes effect only when the threshold changes"]
-```
-
-## 4. Code: From Problematic to Correct
-
-The anti-pattern attaches `nestedScroll` to the list, so the top bar does not move at all; it also reads collapse progress directly in composition.
+Pass the same `scrollBehavior` instance to the bar and keep it remembered across recomposition. `rememberTopAppBarState` holds the height offset and content offset that the behavior mutates.
 
 ```kotlin
-// Anti-pattern: nestedScroll is attached in the wrong place, so the large title never collapses
-@Composable
-fun BadCollapsingHeader(articles: List<Article>) {
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
-
-    Scaffold(
-        topBar = {
-            LargeTopAppBar(
-                title = { Text("Today's Headlines") },
-                scrollBehavior = scrollBehavior
-            )
-        }
-    ) { innerPadding ->
-        LazyColumn(
-            modifier = Modifier
-                .padding(innerPadding)
-                .nestedScroll(scrollBehavior.nestedScrollConnection),  // Wrong location
-            contentPadding = innerPadding
-        ) {
-            items(articles, key = { it.id }) { ArticleRow(it) }
-        }
+val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+Scaffold(
+    modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+    topBar = {
+        LargeTopAppBar(
+            title = { Text("Notes") },
+            scrollBehavior = scrollBehavior
+        )
     }
+) { innerPadding ->
+    LazyColumn(contentPadding = innerPadding) { /* items */ }
 }
 ```
 
-Good example 1 shows the correct wiring: `nestedScroll` is on `Scaffold`, and the list only handles `contentPadding`.
+## Where to attach nestedScroll
 
-```kotlin
-// Good example 1: minimal working configuration for a collapsing top bar
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun CollapsingHeader(articles: List<Article>, onBack: () -> Unit) {
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(
-        rememberTopAppBarState()
-    )
+Attach `Modifier.nestedScroll(scrollBehavior.nestedScrollConnection)` to the `Scaffold`, or to the parent of the scrolling list if you do not use `Scaffold`. The connection must be an ancestor of the nested-scroll source, which is the `LazyColumn`, `Column` with `verticalScroll`, or other scrollable. Attaching `nestedScroll` only on the bar itself does not put the connection on the path from the list to the root, so the bar stays idle.
 
-    Scaffold(
-        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),  // Key point
-        topBar = {
-            LargeTopAppBar(
-                title = { Text("Today's Headlines", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                },
-                actions = {
-                    IconButton(onClick = { }) {
-                        Icon(Icons.Default.Search, contentDescription = "Search")
-                    }
-                },
-                expandedHeight = 152.dp,
-                collapsedHeight = 64.dp,
-                scrollBehavior = scrollBehavior
-            )
-        }
-    ) { innerPadding ->
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = innerPadding     // Content can scroll underneath the top bar
-        ) {
-            items(articles, key = { it.id }) { article ->
-                ArticleRow(article)
-            }
-        }
-    }
-}
-```
+Consume `innerPadding` on the list. The large bar's height changes during collapse; padding from `Scaffold` already accounts for the current bar height when the bar is the `topBar` slot.
 
-Good example 2 drives a visual transition from collapse progress: when collapsed more than halfway, give the top bar a background color, and collapse the progress into a boolean with `derivedStateOf`.
+## Large top bar collapse
 
-```kotlin
-// Good example 2: drive collapse progress with a single derived boolean to avoid per-frame recomposition
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun ScrollAwareHeader(articles: List<Article>) {
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(
-        rememberTopAppBarState()
-    )
-    val isCollapsed by remember {
-        derivedStateOf { scrollBehavior.state.collapsedFraction > 0.5f }
-    }
+`LargeTopAppBar` starts at an expanded height with the title on a lower row. As nested-scroll deltas arrive, `exitUntilCollapsedScrollBehavior` reduces `TopAppBarState.heightOffset` toward `heightOffsetLimit`. The title interpolates toward the collapsed title position. After the bar is fully collapsed, further downward scroll moves the list only. Upward scroll expands the bar again according to the behavior's snap and fling handling.
 
-    Scaffold(
-        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
-        topBar = {
-            TopAppBar(
-                title = { Text(if (isCollapsed) "Today's Headlines" else "Discover") },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = if (isCollapsed) {
-                        MaterialTheme.colorScheme.surface
-                    } else {
-                        Color.Transparent
-                    }
-                ),
-                scrollBehavior = scrollBehavior
-            )
-        }
-    ) { innerPadding ->
-        LazyColumn(contentPadding = innerPadding) {
-            items(articles, key = { it.id }) { ArticleRow(it) }
-        }
-    }
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Fact |
-| --- | --- |
-| Attaching `nestedScroll` to `LazyColumn` is enough | It must be attached to `Scaffold` or a common parent of the top bar and the list, otherwise the top bar receives no displacement |
-| `pinnedScrollBehavior` can also collapse | It only changes color and shadow; the height always stays at the expanded value |
-| Using `TopAppBar` gives a collapsing large title | The large-title effect requires `MediumTopAppBar` / `LargeTopAppBar` paired with a collapsing strategy |
-| Collapse progress can be read directly in composition | `collapsedFraction` changes every frame; reading it raw recomposes the whole page, so use `derivedStateOf` or a draw lambda |
-| Content automatically avoids the top bar after collapsing | It still must be consumed via `innerPadding`; choose either `contentPadding` or `padding` |
-| The top bar height is a fixed 64dp, so insets do not matter | The status bar height is added to the top bar and `innerPadding`; under edge-to-edge you must use the default `windowInsets` |
-
-## 6. Self-Check List
-
-- [ ] Can describe the collapse differences among the three `ScrollBehavior` options, and give a page scenario for each.
-- [ ] Can explain why `nestedScroll` must be attached to `Scaffold`, and draw the displacement bubbling path.
-- [ ] Can write the complete configuration of `LargeTopAppBar` + `exitUntilCollapsedScrollBehavior`.
-- [ ] Knows how `collapsedFraction` should be read to avoid per-frame recomposition.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Use `pinnedScrollBehavior` with `TopAppBar` when the title must remain visible. Use `enterAlwaysScrollBehavior` when vertical space matters more than a persistent title. Use `exitUntilCollapsedScrollBehavior` with `MediumTopAppBar` or `LargeTopAppBar` when the expanded title is part of the page identity and should collapse into a compact bar.

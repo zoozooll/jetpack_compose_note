@@ -5,215 +5,43 @@ sidebar_label: "Unidirectional Data Flow (UDF)"
 description: "Unidirectional data flow fixes \"where state comes from and where events go\" into a single one-way chain, turning the UI into a pure function projection of state."
 ---
 
-# Unidirectional Data Flow (UDF)
+Unidirectional data flow, usually shortened to UDF, is an architecture rule for Compose screens. State travels in one direction, from a holder toward the UI. Events travel in the opposite direction, from the UI toward that holder. The UI does not own the source of truth and does not write state except by sending an event. The screen then becomes a projection of the current state.
 
-> Overview entry: **Unidirectional Data Flow (UDF) — ViewModel holds state, UI consumes state and sends events back**
+## Where state comes from and where events go
 
-## 1. Core Conclusions
+State comes from a single holder for a given piece of data. On a typical screen that holder is a `ViewModel` exposing `StateFlow` or Compose `State`. The composable collects that state and passes values down to children.
 
-1. The core of UDF is one closed loop: **UI renders state → the user produces events → events are handed to the ViewModel → the ViewModel computes new state → the UI renders again**. Every link in the chain has exactly one direction, with no write-back in reverse.
-2. The UI layer is **read-only** toward state and **write-only** toward events. It can do only two things: render `UiState`, and wrap user intents into events and hand them off. Any "the UI modifies state directly" pattern is creating a second source of writes.
-3. State should be an **immutable snapshot**: carried by `data class UiState` and exposed by the ViewModel via `StateFlow`. This makes state comparable, cacheable, and replayable, and naturally supports skipping recomposition when nothing changed.
+Events go to the same holder. A click, a text change, or a retry action is a callback. The holder handles the event, updates state, and the new state flows back down. The UI does not update a sibling by reaching sideways, and it does not keep a second copy of the same field unless that copy is a short-lived editing buffer with a defined commit rule.
 
-## 2. How It Works
+## A single one-way chain
 
-### 2.1 Division of labor between the state stream and event stream
-
-| Stream | Direction | Carrier | Change frequency | Who consumes it |
-| --- | --- | --- | --- | --- |
-| State stream | ViewModel → UI | `StateFlow<UiState>` | As business data changes | `collectAsStateWithLifecycle` |
-| Event stream | UI → ViewModel | Function calls / `onEvent(e)` | As the user interacts | `viewModelScope` inside the ViewModel |
-| One-off effects | ViewModel → UI | `SharedFlow` / `Channel` | One-shot | Collected and consumed in `LaunchedEffect` |
-
-One-off effects (showing a Toast, navigation, vibration) shouldn't be stuffed into `UiState`: state gets consumed multiple times and replayed after recreation, leading to "two Toasts after rotating the screen".
-
-### 2.2 Why not bidirectional
-
-Two-way binding (the UI both reads and writes the same state) causes three problems:
-
-| Problem | Symptom | UDF's answer |
-| --- | --- | --- |
-| Scattered write sources | The same field is modified in both the UI and the ViewModel, with non-deterministic order | Only the ViewModel can write |
-| State is not replayable | State depends on operation history and can't be restored from a snapshot | State is derived purely functionally from the event sequence |
-| Hard to test | You must launch the UI to verify logic | Send events directly to the ViewModel and assert on state |
-
-### 2.3 Ways to organize events
-
-| Organization | Form | Pros | Cons |
-| --- | --- | --- | --- |
-| Multiple independent callbacks | `onKeywordChange`, `onRefresh`, `onRetry` | Simple, type-safe | Many parameters, interface bloat |
-| Single entry point with a sealed interface | `onEvent(NoteEvent.Refresh)` | Easy to extend, convenient for analytics | Requires exhaustive `when` branches |
-| Passing the ViewModel straight into the UI | `screen(vm)` | Fastest to get started | UI and ViewModel are tightly coupled, can't be previewed or tested |
-
-For small and medium screens, independent callbacks are enough; when there are many events or you need unified analytics, use `onEvent`.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["UiState is exposed by the ViewModel via StateFlow"] --> B["UI collects state and renders"]
-    B --> C["User clicks or types, producing a UiEvent"]
-    C --> D["UI calls onEvent to hand the intent to the ViewModel"]
-    D --> E["ViewModel handles it in viewModelScope"]
-    E --> F["Calls the repository layer or updates internal state"]
-    F --> G["Merges a new UiState snapshot"]
-    G --> A
-```
-
-It's a repeating closed loop, and no link may run in reverse: the UI doesn't write state, and the ViewModel doesn't touch the UI.
-
-## 4. Code: From Problematic to Correct
-
-The counter-example demonstrates two ways to break unidirectionality: the UI calling the data layer directly, and one-off messages stuffed into the state object.
+The chain is holder, then UI, then event, then holder. Each step has one direction. Cycles such as “child writes parent state, parent writes child state” are excluded.
 
 ```kotlin
-// Counter-example 1: calling the repository directly in a composable couples the view to the data layer
 @Composable
-fun BadNoteList(repository: NoteRepository) {
-    var notes by remember { mutableStateOf<List<Note>>(emptyList()) }
-
-    // Every recomposition may trigger a fetch; error handling, concurrency, and caching all leak into the UI
-    LaunchedEffect(Unit) {
-        notes = repository.fetchNotes()     // The UI writes data-layer results directly
-    }
-
-    Column { notes.forEach { Text(it.title) } }
-}
-
-// Counter-example 2: a one-off message stored in UiState is replayed after recreation
-data class BadUiState(
-    val notes: List<Note> = emptyList(),
-    val toastMessage: String? = null,      // State is read multiple times → the Toast may show more than once
-)
-```
-
-Correct example 1: funnel events through a sealed interface, and carry everything the screen needs in an immutable state object.
-
-```kotlin
-// Correct example 1: read-only state, single entry point for events
-data class NoteUiState(
-    val notes: List<Note> = emptyList(),
-    val isLoading: Boolean = false,
-    val error: String? = null,
-)
-
-sealed interface NoteEvent {
-    data object Refresh : NoteEvent
-    data class Delete(val id: Long) : NoteEvent
-    data class KeywordChange(val keyword: String) : NoteEvent
-}
-
-class NoteViewModel(private val repository: NoteRepository) : ViewModel() {
-    private val _uiState = MutableStateFlow(NoteUiState())
-    val uiState: StateFlow<NoteUiState> = _uiState.asStateFlow()   // Read-only to the outside
-
-    private var keyword = ""
-
-    init {
-        refresh()
-    }
-
-    // The only write entry point: the UI can express intent only through it
-    fun onEvent(event: NoteEvent) {
-        when (event) {
-            NoteEvent.Refresh -> refresh()
-            is NoteEvent.Delete -> viewModelScope.launch {
-                repository.delete(event.id)
-                refresh()
-            }
-            is NoteEvent.KeywordChange -> {
-                keyword = event.keyword
-                refresh()
-            }
-        }
-    }
-
-    private fun refresh() {
-        viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true, error = null) }
-            runCatching { repository.search(keyword) }
-                .onSuccess { list -> _uiState.update { it.copy(notes = list, isLoading = false) } }
-                .onFailure { e -> _uiState.update { it.copy(error = e.message, isLoading = false) } }
-        }
-    }
-}
-```
-
-Correct example 2 shows how the UI layer does only two things: render state and forward events; one-off effects travel on a separate channel.
-
-```kotlin
-// Correct example 2: the UI only renders state and forwards events
-@Composable
-fun NoteRoute(viewModel: NoteViewModel = viewModel()) {
-    // State subscription is lifecycle-aware, automatically stopping collection in the background
+fun InboxRoute(viewModel: InboxViewModel) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-
-    NoteScreen(
+    InboxScreen(
         state = uiState,
-        onEvent = viewModel::onEvent,     // The event reference is passed down directly; the UI doesn't know the ViewModel
+        onRefresh = viewModel::refresh,
+        onOpen = viewModel::openMessage
     )
 }
-
-@Composable
-fun NoteScreen(
-    state: NoteUiState,
-    onEvent: (NoteEvent) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Column(modifier = modifier) {
-        when {
-            state.isLoading -> CircularProgressIndicator()
-            state.error != null -> Button(onClick = { onEvent(NoteEvent.Refresh) }) {
-                Text("Retry: ${state.error}")
-            }
-            else -> LazyColumn {
-                items(state.notes, key = { it.id }) { note ->
-                    Text(note.title, modifier = Modifier.clickable {
-                        onEvent(NoteEvent.Delete(note.id))
-                    })
-                }
-            }
-        }
-    }
-}
-
-// Extension: convert one-off effects with a Channel to a Flow, guaranteeing they're consumed exactly once
-class EffectViewModel : ViewModel() {
-    private val _effects = Channel<String>(Channel.BUFFERED)
-    val effects: Flow<String> = _effects.receiveAsFlow()   // Exactly one consumer
-
-    fun onSaved() {
-        viewModelScope.launch { _effects.send("Saved") }
-    }
-}
-
-@Composable
-fun EffectHost(viewModel: EffectViewModel = viewModel(), snackbar: SnackbarHostState) {
-    LaunchedEffect(viewModel) {
-        // Consume one by one, not stored in UiState, so they aren't replayed after recreation
-        viewModel.effects.collect { message -> snackbar.showSnackbar(message) }
-    }
-}
 ```
 
-## 5. Common Pitfalls
+`InboxScreen` receives `state` and emits events. `InboxViewModel` is the only writer of `uiState`. Collection uses `collectAsStateWithLifecycle` so updates follow the lifecycle of the host.
 
-| Misconception | Reality |
-| --- | --- |
-| "Passing the ViewModel directly to child components is more convenient" | Child components then can't be previewed or tested without the ViewModel; pass state and callbacks instead |
-| "Putting one-off messages in UiState is fine" | State is read multiple times and replayed after recreation; use a one-shot channel such as `Channel` or `SharedFlow` |
-| "Keeping a `remember` copy of state in the UI is simpler" | The copy diverges from the ViewModel state; if you truly need a draft, mark it clearly as temporary state and write it back |
-| "Expose events directly to the UI as suspend functions" | That makes the UI responsible for the coroutine scope and exception handling; the ViewModel's internal `viewModelScope` should own that |
-| "Exposing `MutableStateFlow` is the same as `StateFlow`" | Exposing a mutable reference opens a second write source; always use `asStateFlow()` |
-| "Handling events inside `LaunchedEffect` is fine" | Events are user-triggered and should call `onEvent` directly in the callback; putting them in an effect causes repeated triggers |
+| Step | Direction | Owner |
+| --- | --- | --- |
+| Publish UI state | Down | `ViewModel` |
+| Render | Down | Composable tree |
+| Report event | Up | Callback |
+| Reduce event to new state | Inside holder | `ViewModel` |
 
-## 6. Self-Check Checklist
+## The UI as a pure function projection of state
 
-- [ ] Can draw the UDF closed loop, and point out which link "the UI writing state" breaks.
-- [ ] Can distinguish the three kinds of streams: state stream, event stream, and one-off effect stream, and explain the right carrier for each.
-- [ ] Can decide whether a given message belongs in `UiState` or a `Channel`, and explain why.
-- [ ] Can write a ViewModel with an immutable `UiState` plus a sealed event interface, where the UI layer only receives `state` and `onEvent`.
+A pure projection means the composable’s output is determined by its inputs. Given the same `uiState`, the screen describes the same UI. It does not consult hidden mutable fields to decide what to show.
 
-## Further Reading
+This is the same idea as state hoisting, applied at screen scale. Children stay stateless. The route composable connects the holder to the screen. Side effects that load data are keyed to inputs and live in effect APIs, not in the middle of layout code.
 
-- Back to [Knowledge Base overview](/docs/)
+When UDF is followed, previews can feed a fake `uiState`, tests can assert rendering from a known state, and debugging can start from “what state produced this screen” rather than from a trail of two-way bindings.

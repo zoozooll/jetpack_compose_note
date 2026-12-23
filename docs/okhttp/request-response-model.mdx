@@ -5,164 +5,55 @@ sidebar_label: "Request / Response Model"
 description: "Covers common Request.Builder methods and Header semantic differences, and explains the three RequestBody construction approaches and why ResponseBody must be closed."
 ---
 
-# Request / Response Model
+OkHttp models an HTTP exchange as an immutable `Request` and a `Response` whose body is a one-shot stream. You assemble the request with `Request.Builder`, attach a `RequestBody` when the method carries data, and close the response body so the connection can return to the pool.
 
-> Home entry: **Request / Response Model — Request.Builder, Headers, RequestBody, ResponseBody**
+## Common `Request.Builder` methods
 
-## 1. Core Conclusions
-
-1. `Request` and `Response` are both **immutable value objects**; new instances can only be derived via `newBuilder()`. To change request headers you must create a new Request; you cannot modify it in place.
-2. `header()` **replaces** headers with the same name, while `addHeader()` **appends** headers with the same name. Misusing `addHeader` for single-value headers such as `Authorization` or `Content-Type` produces two values, making the server's parsing result unpredictable.
-3. `ResponseBody` is a **one-shot resource that must be closed**: `string()` and `bytes()` read to completion and close automatically, but `byteStream()` and `charStream()` require you to call `close()` yourself; otherwise the connection is not returned to the connection pool.
-
-## 2. How It Works
-
-`Request.Builder` methods fall into two categories: "structure settings" and "content settings":
-
-| Method | Purpose | Notes |
-| --- | --- | --- |
-| `url(String)` | Sets the target address, parsed internally into `HttpUrl` | An invalid address throws `IllegalArgumentException` before `build()` |
-| `header(name, value)` | Replaces a request header with the same name | Must be used for single-value headers |
-| `addHeader(name, value)` | Appends a request header with the same name | Only for multi-value headers (such as `Cookie`) |
-| `headers(Headers)` | Replaces all request headers as a whole | Discards headers set earlier |
-| `get()` / `head()` | Methods without a request body | `GET` with a body throws directly |
-| `post(body)` / `put(body)` / `patch(body)` | Methods with a request body | Passing `null` as body throws `NullPointerException` |
-| `method(name, body)` | Custom method name | You must ensure the method name matches the body yourself |
-| `tag(Any)` | Attaches a business tag | Makes it easy to identify ownership in `dispatcher.queuedCalls()` |
-
-`RequestBody` has three common implementations, all repeatable (`isOneShot()` returns `false`):
-
-| Construction Approach | Content Type | Typical Use |
-| --- | --- | --- |
-| `"json".toRequestBody(mediaType)` | Text | JSON, plain text |
-| `FormBody.Builder().add(k, v)` | `application/x-www-form-urlencoded` | Traditional form submission |
-| `MultipartBody.Builder().addFormDataPart(...)` | `multipart/form-data` | File uploads, mixed text and images |
-
-`RequestBody.create(MediaType, String)` has been marked deprecated since OkHttp 4.x; in Kotlin you should use the extension function `toRequestBody()`, and for `ResponseBody` the corresponding one is `toResponseBody()`.
-
-`Response`'s core fields are `code`, `message`, `headers`, `body`, `protocol`, and `isSuccessful` (`200..299`). What really goes wrong is reading the body:
-
-| Read Method | Closes Body? | Use Case |
-| --- | --- | --- |
-| `string()` | Yes | Small text, mapped directly to JSON |
-| `bytes()` | Yes | Small binary payloads |
-| `byteStream()` | No, must close manually | Large files written to disk, read while writing |
-| `charStream()` | No, must close manually | Streamed text decoded by character |
-| `peekBody(n)` | No, only reads a copy | Previewing during logging or debugging |
-
-Under the hood, `ResponseBody` is a `BufferedSource` whose lifecycle is tied to the socket. If the body is neither fully consumed nor closed, OkHttp cannot tell whether the connection is reusable and can only discard it, which shows up as the idle connection count in the pool never rising and requests getting slower and slower.
-
-## 3. Execution Flow Diagram
-
-```mermaid
-sequenceDiagram
-    participant Biz as "Business code"
-    participant RB as "Request.Builder"
-    participant C as "Call"
-    participant S as "Server"
-    participant R as "Response.Body"
-    Biz->>RB: "Set url, headers, and post body"
-    RB-->>Biz: "build produces an immutable Request"
-    Biz->>C: "execute or enqueue after newCall"
-    C->>S: "Write request line, headers, and body"
-    S-->>C: "Return status line, response headers, and response body stream"
-    C-->>Biz: "Response exposes code and headers"
-    Biz->>R: "Call string to read all content at once"
-    R-->>Biz: "Returns the string and closes automatically"
-    Biz->>R: "Call byteStream to write chunks to a file"
-    R-->>Biz: "After reading, must manually close to return the connection"
-```
-
-## 4. Code: From Problematic to Correct
-
-Bad example: using `addHeader` for a single-value header, not closing the body after reading, and trying to read it a second time.
+`Request.Builder` is the only supported way to create a `Request`. `url()` sets the target. `get()`, `head()`, `post()`, `put()`, `patch()`, and `delete()` set the method; `post()`, `put()`, and `patch()` require a body. `method(name, body)` covers other verbs. `cacheControl()` attaches a `Cache-Control` policy for this call. `tag()` stores an application object that interceptors or `EventListener` can read later. `build()` produces the immutable request.
 
 ```kotlin
-// Bad example: three problems stacked together
 val request = Request.Builder()
-    .url("https://api.example.com/profile")
-    .addHeader("Content-Type", "application/json")   // single-value header should be replaced with header
-    .addHeader("Content-Type", "text/plain")         // now there are two Content-Type headers
-    .post("""{"name":"jet"}""".toRequestBody("application/json".toMediaType()))
+    .url("https://api.example.com/notes")
+    .header("Accept", "application/json")
+    .get()
     .build()
-
-val response = client.newCall(request).execute()
-val text = response.body?.string().orEmpty()
-// The second read gets null; the body has already been consumed and closed
-val again = response.body?.string()
-// No use and no close; the connection leaks directly on the exception branch
 ```
 
-Good example 1: set headers and request body correctly, and use `use` to ensure the response body is closed.
+A `Call` can execute a given `Request` only once. To repeat the same work, build a new request or clone the call.
+
+## Header semantic differences
+
+HTTP header names are case-insensitive. `header(name, value)` **replaces** every existing value for that name. `addHeader(name, value)` **appends** another value and keeps earlier ones, which matters for headers that may repeat, such as `Accept`. `removeHeader(name)` drops every value for that name. `headers(Headers)` replaces the whole header block.
+
+`header("Content-Type", ...)` does not replace the media type of a `RequestBody`. OkHttp writes `Content-Type` and `Content-Length` from the body when the request is sent. Set the media type on the body itself.
+
+## Three `RequestBody` construction approaches
+
+The first approach is a raw payload: a `String`, `ByteArray`, `ByteString`, or `File` plus a `MediaType`. In OkHttp 4.x the Kotlin extensions are `toRequestBody()` and `asRequestBody()`.
 
 ```kotlin
-// Good example 1: overwrite single-value headers with header, only use addHeader for multi-value headers
-val jsonBody = """{"name":"jet"}""".toRequestBody("application/json".toMediaType())
-
-val request = Request.Builder()
-    .url("https://api.example.com/profile")
-    .header("Accept", "application/json")     // replace semantics
-    .header("Content-Type", "application/json")
-    .addHeader("Cookie", "a=1")               // append semantics; only use this way for multi-value headers
-    .tag("profile")                           // makes it easy to locate in the Dispatcher queue
-    .post(jsonBody)
-    .build()
-
-// use ensures close on every branch, so the connection can return to the pool
-client.newCall(request).execute().use { response ->
-    if (!response.isSuccessful) {
-        throw IOException("HTTP ${response.code} ${response.message}")
-    }
-    val text = response.body?.string().orEmpty()   // string closes automatically after reading
-    println(text)
-}
+val json = """{"title":"OkHttp"}""".toRequestBody("application/json".toMediaType())
+val upload = File("notes.bin").asRequestBody("application/octet-stream".toMediaType())
 ```
 
-Good example 2: stream large files with `byteStream()` and close explicitly, while also demonstrating form and multipart upload construction.
+The second approach is `FormBody`, which encodes `application/x-www-form-urlencoded` fields. The third is `MultipartBody`, which encodes `multipart/form-data` parts, including file parts created with `addFormDataPart(name, filename, body)`.
 
 ```kotlin
-// Good example 2, part 1: streaming download, avoiding reading the whole file into memory
-client.newCall(request).execute().use { response ->
-    val body = response.body ?: throw IOException("Empty response body")
-    body.byteStream().use { input ->              // you must close the stream yourself
-        File("output.bin").outputStream().use { output ->
-            input.copyTo(output)                 // read while writing; memory usage stays constant
-        }
-    }
-}
-
-// Good example 2, part 2: form submission
 val form = FormBody.Builder()
-    .add("username", "jet")
-    .add("password", "secret")
+    .add("title", "OkHttp")
     .build()
 
-// Good example 2, part 3: file upload
 val multipart = MultipartBody.Builder()
     .setType(MultipartBody.FORM)
-    .addFormDataPart("title", "avatar")
-    .addFormDataPart("file", "a.png", File("a.png").asRequestBody("image/png".toMediaType()))
+    .addFormDataPart("title", "OkHttp")
+    .addFormDataPart("file", "notes.txt", File("notes.txt").asRequestBody("text/plain".toMediaType()))
     .build()
 ```
 
-## 5. Common Pitfalls
+A custom `RequestBody` subclass is for streaming sources that should not be fully buffered. If `isOneShot()` returns true, OkHttp will not retry that body after a connection failure.
 
-| Misconception | Fact |
-| --- | --- |
-| `addHeader` and `header` can be used interchangeably | `header` replaces same-name headers, `addHeader` appends; misusing append for single-value headers makes the server receive duplicate values |
-| `Request` headers can be modified in place | It is an immutable object; you must derive a new instance with `newBuilder()` |
-| `body.string()` can be called repeatedly | A single read consumes and closes it; a second call returns `null` or throws |
-| The body is reclaimed automatically once `execute()` returns | The connection is only released after reading to completion or calling `close()`; otherwise it is discarded |
-| `RequestBody.create` is the recommended style | Deprecated since 4.x; in Kotlin use the `toRequestBody()` extension |
-| `peekBody` consumes the response body | It only copies the first n bytes for the caller and doesn't affect subsequent reads |
+## Why `ResponseBody` must be closed
 
-## 6. Self-Check List
+`ResponseBody` is a live stream over the socket, not a fully loaded byte array. Until the body is closed, OkHttp treats the connection as busy and cannot put `RealConnection` back into the `ConnectionPool`. Unclosed bodies exhaust the pool and later calls stall.
 
-- [ ] Can state the semantic difference between `header` and `addHeader`, and give a correct scenario for each.
-- [ ] Can write construction code for the three kinds of `RequestBody`: JSON, form, and file upload.
-- [ ] Can list the five read methods of `ResponseBody` and explain which close automatically.
-- [ ] Can explain why not closing a response body lowers connection pool reuse.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+`Response` implements `Closeable`. Prefer `response.use { }` so every path closes the body. `body.string()`, `body.bytes()`, and `body.byteString()` read the whole payload and then close the body. `body.byteStream()`, `body.charStream()`, and `body.source()` leave the stream open; the caller must close the response after reading. Always close the response even when you ignore the body, including error status codes.

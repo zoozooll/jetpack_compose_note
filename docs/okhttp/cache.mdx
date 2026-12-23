@@ -5,163 +5,51 @@ sidebar_label: "HTTP Cache"
 description: "Explains the structure of OkHttp's disk cache, the semantics of each Cache-Control directive, and how CacheStrategy chooses between fresh cache hits and conditional revalidation."
 ---
 
-# HTTP Cache
+OkHttp can keep HTTP responses in a private disk cache. The cache is off until you pass a `Cache` to the client. `CacheInterceptor` then stores eligible responses and serves later calls from disk when the stored entry is still usable. Freshness caching reuses a body without contacting the network. Validation caching sends a conditional request and may reuse the body after `304 Not Modified`.
 
-> Home entry: **HTTP Cache — DiskLruCache, Cache-Control, fresh cache vs. conditional cache**
+## Structure of the disk cache
 
-## 1. Key Takeaways
-
-1. `Cache(File, maxSize)` is OkHttp's only disk cache implementation, backed by `okhttp3.internal.cache.DiskLruCache`: each cache entry maps to two files — `.0` stores response header metadata, `.1` stores the response body — plus a `journal` file that records operations. When capacity is exceeded, entries are evicted in LRU order.
-2. **Only GET responses are cached**, and the status code must be cacheable (200/203/204/300/301/404, etc.), neither the request nor the response may carry `no-store`, and the response must not contain `Vary: *`. POST never enters the cache no matter how you configure `Cache-Control`.
-3. Whether a cache hit occurs is decided by `CacheStrategy`: **still fresh → served directly from cache with no network request**; expired but with `ETag` / `Last-Modified` → conditional revalidation, sending a conditional request and, on `304`, refreshing metadata while reusing the old body.
-
-## 2. How It Works
-
-Minimal working configuration:
+`Cache(directory, maxSize)` stores entries under an application directory and caps total bytes with `maxSize`. Internally OkHttp uses a journaled LRU store in the style of `DiskLruCache`: a journal records create, read, and delete operations, and each entry holds metadata plus the response body.
 
 ```kotlin
-val cache = Cache(
-    directory = File(context.cacheDir, "http_cache"),
-    maxSize = 10L * 1024 * 1024,   // 10 MiB; evicted in LRU order when exceeded
-)
-
+val cache = Cache(File(cacheDir, "http"), 10L * 1024L * 1024L)
 val client = OkHttpClient.Builder()
     .cache(cache)
     .build()
 ```
 
-The computation in `CacheInterceptor` is equivalent to:
+The cache key is derived from the request method and URL, plus `Vary` headers when the response requires them. Only GET responses are stored by default. `cache.evictAll()` deletes every entry. `cache.delete()` closes the cache and removes its files. Share one `Cache` with the singleton client; two caches on the same directory corrupt the journal.
+
+## Semantics of `Cache-Control` directives
+
+Servers and clients both speak `Cache-Control`. Important directives:
+
+- **`max-age`**: freshness lifetime in seconds from the response time.
+- **`s-maxage`**: freshness lifetime for shared caches; OkHttp is a private cache and still reads standard freshness rules.
+- **`no-cache`**: store the response, but revalidate before reuse.
+- **`no-store`**: do not write the response to the cache.
+- **`private`**: only a private cache may store it.
+- **`public`**: shared caches may store it even when it would otherwise be private.
+- **`must-revalidate`**: once stale, do not use the entry without a successful revalidation.
+- **`max-stale`**: request directive; the client accepts a stale entry up to this extra age.
+- **`min-fresh`**: request directive; the entry must remain fresh for at least this many seconds.
+- **`only-if-cached`**: request directive; do not use the network. A miss yields HTTP 504 from OkHttp.
+
+`CacheControl.FORCE_NETWORK` skips the cache for that request. `CacheControl.FORCE_CACHE` is equivalent to `only-if-cached`. `Expires` and `Date` still matter when `max-age` is absent.
+
+## How `CacheStrategy` chooses fresh hits and revalidation
+
+`CacheStrategy` compares the request, the cached response, and the current time. If a cached response exists and is still **fresh**, the strategy returns that cache response and no network request. The call completes without a socket.
+
+If the entry is **stale** but has a validator (`ETag` or `Last-Modified`), the strategy returns a conditional network request, typically with `If-None-Match` or `If-Modified-Since`. A `304` lets OkHttp reuse the cached body. A `200` replaces the entry.
+
+If there is no usable cache entry, the strategy returns the original network request and no cache response. `no-store` responses are not written. Request `no-cache` forces revalidation even when the entry is fresh.
 
 ```kotlin
-val candidate = cache?.get(request)                          // Fetch the candidate response
-val strategy = CacheStrategy.Factory(now, request, candidate).compute()
-val networkRequest = strategy.networkRequest                 // null means no network needed
-val cacheResponse = strategy.cacheResponse                   // null means the cache cannot be used
-```
-
-`Cache-Control` directives and how OkHttp handles them:
-
-| Directive / Header | Semantics | OkHttp behavior |
-| --- | --- | --- |
-| `max-age=60` | Freshness lifetime relative to `Date` | Direct hit within 60 seconds; no request sent |
-| `no-cache` | May be stored but **must be validated every time** | Stored on disk and a conditional request is sent every time |
-| `no-store` | Storage completely forbidden | Not written to cache, and no conditional requests |
-| `private` / `public` | Private-only / usable by shared caches | OkHttp only keeps a private cache, so this is purely semantic |
-| `must-revalidate` | Stale copies are not allowed after expiry | Must validate with the server once expired |
-| `immutable` | Content won't change while valid | No revalidation request is sent while valid |
-| `Expires` | Absolute expiry time | Lower priority than `max-age` |
-| `Vary` | Separate cache entries by specified request headers | The response is never cached when `Vary: *` |
-| `Age` | Seconds this response has already spent in intermediate caches | Taken into account for freshness calculation |
-
-Fresh cache vs. conditional cache:
-
-| Dimension | Fresh cache | Conditional cache |
-| --- | --- | --- |
-| Trigger condition | `max-age` / `Expires` not yet expired | Expired, but has `ETag` or `Last-Modified` |
-| Sends a request? | No; returns the cached response directly | Sends a conditional request; server replies `304` |
-| Cost | 0 network round trips | 1 lightweight round trip (no body) |
-| Controls | `max-age`, `immutable` | `ETag` / `If-None-Match`, `Last-Modified` |
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Issue GET request"] --> B{"Is Cache enabled"}
-    B -->|"No"| C["Go straight to network"]
-    B -->|"Yes"| D["cache.get fetch candidate response"]
-    D --> E["CacheStrategy computes freshness"]
-    E --> F{"Is it still fresh"}
-    F -->|"Yes"| G["Return cached response, networkRequest is null"]
-    F -->|"No"| H{"Can it be revalidated"}
-    H -->|"No"| I["Request network directly, discard old cache"]
-    H -->|"Yes"| J["Attach If-None-Match or If-Modified-Since"]
-    J --> K{"Server returns 304"}
-    K -->|"Yes"| L["cache.update refreshes metadata and returns old body"]
-    K -->|"No"| M["Overwrite cache with new response"]
-    G --> N["Mark response.cacheResponse"]
-```
-
-To tell whether a request hit the cache, read `response.cacheResponse` (non-null means it came from the cache) and `response.networkResponse` (non-null means it went over the network).
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-Anti-pattern: using `FORCE_CACHE` globally everywhere, and putting the cache directory under `filesDir` where multiple processes may share it.
-
-```kotlin
-// Anti-pattern: forcing the cache indiscriminately
-val badClient = OkHttpClient.Builder()
-    .cache(Cache(File(context.filesDir, "http_cache"), 50L * 1024 * 1024))
-    .addInterceptor { chain ->
-        // Every request only reads the cache: new data never arrives after the API updates
-        chain.proceed(
-            chain.request().newBuilder()
-                .cacheControl(CacheControl.FORCE_CACHE)
-                .build()
-        )
-    }
-    .build()
-// Also: filesDir gets backed up and may be shared by multiple processes, which corrupts the DiskLruCache journal
-```
-
-Correct version 1: put the cache directory in `cacheDir` and only apply a cache policy to idempotent GET endpoints.
-
-```kotlin
-// Correct version 1: let the server decide, with client-side fallbacks only for specific endpoints
-val client = OkHttpClient.Builder()
-    .cache(Cache(File(context.cacheDir, "http_cache"), 10L * 1024 * 1024))
-    .addInterceptor { chain ->
-        val request = chain.request()
-        val policy = when {
-            request.method != "GET" -> null          // Nothing to do for non-GET
-            request.url.encodedPath.startsWith("/config") ->
-                CacheControl.Builder().maxAge(5, TimeUnit.MINUTES).build()
-            else -> null                             // Other endpoints respect server response headers
-        }
-        chain.proceed(
-            if (policy == null) request else request.newBuilder().cacheControl(policy).build()
-        )
-    }
+val request = Request.Builder()
+    .url("https://api.example.com/notes")
+    .cacheControl(CacheControl.FORCE_NETWORK)
     .build()
 ```
 
-Correct version 2: force a network round trip on pull-to-refresh, and clear the cache on logout.
-
-```kotlin
-// Correct version 2: manually control refresh and clearing
-fun refresh(call: Call): Response = call.execute()
-
-fun forceRefresh(client: OkHttpClient, request: Request): Response {
-    // FORCE_NETWORK skips reading the cache, but still writes the response back to the cache
-    val forced = request.newBuilder()
-        .cacheControl(CacheControl.FORCE_NETWORK)
-        .build()
-    return client.newCall(forced).execute()
-}
-
-fun clearHttpCache(cache: Cache) {
-    cache.evictAll()      // Clear all entries; must be called when switching accounts
-    cache.close()         // Close when the process exits or the cache is no longer used, releasing the journal file handle
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Thinking POST is cached once `Cache-Control` is added | OkHttp only caches GET; all other methods skip `Cache.put` |
-| Putting the cache directory in `filesDir` | That directory is backed up by the system and semantically means "user data"; caches belong in `cacheDir`, otherwise cloud backups may pick them up |
-| Sharing one cache directory across multiple processes | Two `DiskLruCache` instances operating on the same `journal` corrupt the index; each process must have its own directory |
-| Assuming `no-cache` means "don't cache" | `no-cache` means "may store but must validate every time"; only `no-store` forbids storage |
-| Thinking enabling Cache guarantees hits | When the server sends no `Cache-Control` / `Expires` and the response has no validator, `CacheStrategy` treats it as not cacheable |
-| Forgetting `evictAll()` on logout | After switching accounts, old account data still hits the cache — a data access violation; logout must explicitly clear it |
-
-## 6. Self-Check List
-
-- [ ] Can write the usage of `Cache(directory, maxSize)` and explain what the `.0` and `.1` files each store.
-- [ ] Can distinguish the trigger conditions for fresh cache (`max-age`) vs. conditional cache (`ETag` + `304`).
-- [ ] Know why only GET is cached, and why `Vary: *` prevents caching.
-- [ ] Can use `cacheResponse` / `networkResponse` to determine whether a request hit the cache or went over the network.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Close cached response bodies like any other `Response`. A cache hit still returns a body stream that must be closed.

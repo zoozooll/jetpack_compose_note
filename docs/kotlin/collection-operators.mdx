@@ -5,154 +5,39 @@ sidebar_label: "Collection Operations"
 description: "Organizes common collection operators into five categories — transform, filter, flatten, group, pair — covering return types and composition, and points out the cost of intermediate collections."
 ---
 
-# Collection Operations
+Kotlin collection operators describe common list processing without hand-written loops. Each operator takes a collection and returns a new value. The five categories below — **transform**, **filter**, **flatten**, **group**, and **pair** — cover the operators you will compose most often. Standard collection operators are **eager**: each step runs immediately and usually allocates a new collection.
 
-> Home entry: **Collection Operations — map / filter / flatMap / groupBy / associate / partition / zip / windowed**
+## Five categories, return types, and composition
 
-## 1. Key Takeaways
-
-1. All collection operators are **eagerly evaluated**: every step creates a new `List` / `Map`, so a chain like `list.map{}.filter{}` performs two full traversals and creates two intermediate collections.
-2. The core difference among transform operators is **whether they flatten**: `map` is one-to-one and yields `List<List<T>>`, while `flatMap` flattens the inner level to yield `List<T>`; the `associate` family folds a `List` into a `Map`.
-3. For grouping and splitting, use `groupBy` (one key to many values), `partition` (binary split), and `windowed` (sliding window) instead of hand-written loops with `if`.
-
-## 2. Under the Hood
-
-### Classified by Purpose
-
-| Category | Operator | Return type | Description |
+| Category | Typical operators | Return type | Role |
 | --- | --- | --- | --- |
-| Transform | `map` | `List<R>` | One-to-one mapping; element count unchanged |
-| Transform | `flatMap` | `List<R>` | One-to-one mapping followed by flattening; count may change |
-| Transform | `mapNotNull` | `List<R>` | Drops nulls after mapping; equivalent to combining two steps in one |
-| Filter | `filter` / `filterNot` | `List<T>` | Keep / exclude elements matching the predicate |
-| Filter | `partition` | `Pair<List<T>, List<T>>` | One traversal produces both groups |
-| To Map | `associateBy` | `Map<K, T>` | The element itself is the value |
-| To Map | `associateWith` | `Map<T, V>` | The element itself is the key |
-| To Map | `groupBy` | `Map<K, List<T>>` | One key to many values |
-| Zip | `zip` | `List<Pair<A, B>>` | Pairs by index; length is the shorter of the two |
-| Split | `windowed` | `List<List<T>>` | Sliding window with configurable step and partial windows |
-| Split | `chunked` | `List<List<T>>` | Fixed-size, non-overlapping chunks |
+| Transform | `map`, `mapNotNull`, `mapIndexed` | `List` of results | Produce one output per kept input |
+| Filter | `filter`, `filterNot`, `filterIsInstance` | `List` of the original element type, or a narrowed type | Keep a subset of elements |
+| Flatten | `flatten`, `flatMap` | `List` of inner elements | Turn nested collections into one level |
+| Group | `groupBy`, `associateBy`, `associate` | `Map` | Build a lookup from keys to values |
+| Pair | `zip`, `partition` | `List` of `Pair`, or a `Pair` of lists | Combine two sequences or split one list |
 
-### The Cost of Intermediate Collections
+**Transform.** `map` applies a function to every element and returns a list of the same size. `mapNotNull` drops `null` results, so the output may be shorter.
 
-The overhead of `listOf(1,2,3).map { it * 2 }.filter { it > 2 }.first()` on an `Iterable` is:
+**Filter.** `filter` keeps elements that match a predicate. `filterNot` keeps the others. `filterIsInstance<T>()` keeps values of type `T` and returns `List<T>`.
 
-1. `map` allocates a new `ArrayList` and traverses all elements;
-2. `filter` allocates another `ArrayList` and traverses the previous result;
-3. `first()` only takes the first element, so all the work in the previous two steps is wasted.
+**Flatten.** `flatten` requires a collection of collections and concatenates the inner lists. `flatMap` maps each element to a collection, then concatenates those collections. `flatMap` is the usual choice when each input produces zero or more outputs.
 
-This is the reason `Sequence` exists (see the next article). The rule of thumb is simple: **if you chain 2 or more operations over thousands of elements, consider `asSequence()`**.
+**Group.** `groupBy` returns `Map<K, List<V>>`: each key maps to every matching element. `associateBy` returns `Map<K, V>`: each key maps to one element, and a later duplicate key replaces an earlier one.
 
-### Choosing Between groupBy and associateBy
-
-| Requirement | Which one | Duplicate key behavior |
-| --- | --- | --- |
-| Each key maps to one element | `associateBy { it.id }` | The later value overwrites the earlier one |
-| Each key maps to a group of elements | `groupBy { it.type }` | All values are kept in a `List` |
-| The key is derived from the element, and the value needs computing | `associate { it.id to it.name }` | The later value overwrites the earlier one |
-| Order must be preserved | `groupBy` returns a `LinkedHashMap` that preserves first-occurrence order | — |
-
-## 3. Flowchart
-
-```mermaid
-flowchart TD
-    A["Have a List to process"] --> B{"Need to turn it into a Map?"}
-    B -- "Yes" --> C{"How many elements per key?"}
-    C -- "One" --> D["associateBy / associateWith"]
-    C -- "Many" --> E["groupBy"]
-    B -- "No" --> F{"Need to split into two groups?"}
-    F -- "Yes" --> G["partition: get a Pair in one traversal"]
-    F -- "No" --> H{"Does each element produce multiple results?"}
-    H -- "Yes" --> I["flatMap to flatten into one level"]
-    H -- "No" --> J["map for one-to-one transformation"]
-    I --> K{"Are there further operations like filtering?"}
-    J --> K
-    K -- "Yes, and the data is large" --> L["Use asSequence to avoid intermediate collections"]
-    K -- "No" --> M["Use the resulting List directly"]
-```
-
-## 4. Code: From Problematic to Correct
-
-Bad example: nesting `map` inside `map` yields a nested collection, and you still have to write another loop to flatten it.
+**Pair.** `zip` pairs elements by index and stops at the shorter input, returning `List<Pair<A, B>>`. `partition` returns `Pair<List<T>, List<T>>`: the first list matches the predicate, the second does not.
 
 ```kotlin
-// Bad example: after map you get List<List<Order>>, and must flatten manually
-fun allItems(users: List<User>): List<Item> {
-    val nested: List<List<Order>> = users.map { user ->
-        api.ordersOf(user.id)     // Each user maps to a group of orders
-    }
-    val result = mutableListOf<Item>()
-    for (orders in nested) {      // Hand-written flattening, boilerplate
-        for (order in orders) {
-            result.addAll(order.items)
-        }
-    }
-    return result
-}
+val activeNames = users.filter { it.active }.map { it.name }
+val tags = posts.flatMap { it.tags }
+val byId = users.associateBy { it.id }
+val (ok, bad) = results.partition { it.success }
 ```
 
-Good example 1: use `flatMap` to express flattening, combined with `filter` / `distinctBy` to form a clear pipeline.
+Operators compose left to right. `filter` then `map` first shrinks the list, then transforms the survivors. `map` then `filter` transforms everything, then drops results. Choose the order that matches the data and avoids extra work.
 
-```kotlin
-// Good example: flatMap maps one-to-one and flattens; the chain expresses intent
-fun allItems(users: List<User>): List<Item> =
-    users.flatMap { user -> api.ordersOf(user.id) }
-        .flatMap { order -> order.items }
-        .filter { it.price > 0 }       // Filter out dirty data
-        .distinctBy { it.sku }         // Deduplicate by sku, keeping the first occurrence
+## Cost of intermediate collections
 
-// Each user -> a list of orders -> items of all orders, expressed in one pass
-fun orderCountByUser(users: List<User>): Map<String, Int> =
-    users.groupBy { it.city }          // Group by city
-        .mapValues { (_, group) -> group.sumOf { it.orderCount } }
-```
+Each eager operator that returns a list typically allocates a new list and copies references into it. A pipeline such as `filter`, then `map`, then `flatMap` can allocate several intermediate lists even though the caller keeps only the final result. For ordinary screen-sized data, prefer the clearest pipeline. The allocation cost is usually small compared with I/O or UI work.
 
-Good example 2: `partition` / `zip` / `windowed` for binary splits, pairing, and sliding windows.
-
-```kotlin
-data class Task(val name: String, val done: Boolean)
-
-val tasks: List<Task> = loadTasks()
-
-// partition: split the list into "done" and "to-do" in one traversal
-val (done, todo) = tasks.partition { it.done }
-println("Done: ${done.size}, todo: ${todo.size}")
-
-// zip: pair two equally long lists; if lengths differ, the shorter wins and extra elements are dropped
-val labels = listOf("A", "B", "C")
-val values = listOf(1, 2)
-val pairs: List<Pair<String, Int>> = labels.zip(values)   // [A to 1, B to 2]
-
-// zip can also take a transform function to produce results directly instead of Pair
-val combined = labels.zip(values) { label, v -> "$label=$v" }
-
-// windowed: sliding window, size=3 with step 1, useful for moving averages
-val prices = listOf(10.0, 11.0, 13.0, 12.0, 15.0)
-val movingAvg = prices.windowed(size = 3, step = 1)
-    .map { window -> window.average() }
-
-// chunked: fixed-size chunks, good for batched uploads
-val batches: List<List<Int>> = (1..100).toList().chunked(20)   // 5 batches
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| `map` returns a single flat `List` | If the lambda returns a collection, `map` yields `List<List<T>>`; flattening requires `flatMap` |
-| `associateBy` throws on duplicate keys | It does not; the later value silently overwrites the earlier one. If you need to keep all values, you must use `groupBy` |
-| `zip` pads with nulls to match lengths | It does not: the shorter list wins and extra elements are dropped; pad before `zip` if needed |
-| `windowed` never produces incomplete windows by default | `partialWindows` defaults to `false`, so trailing elements smaller than the window are dropped; pass `true` explicitly when needed |
-| More chained operations means clearer code | Every step creates a new collection; multi-step chains on `Iterable` are costly for large data, so consider switching to `Sequence` |
-| `filter` then `map` is equivalent to `map` then `filter` | Results may differ: filtering first reduces how many times `map` runs, but if `map` changes the type used by the filter, you must swap the order |
-
-## 6. Self-Check Checklist
-
-- [ ] I can accurately distinguish the return types of `map` and `flatMap`, and give a real scenario for each.
-- [ ] I can describe how `associateBy`, `associateWith`, and `groupBy` differ in where their keys and values come from.
-- [ ] I can write snippets using `partition`, `zip`, and `windowed` to solve real problems.
-- [ ] I can explain why multi-step chains should switch to `Sequence` when the data volume is large.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+For large in-memory pipelines, a `Sequence` can evaluate the same operators lazily and avoid some intermediate lists. Sequences add per-element overhead and are not automatically faster. Measure before converting. Terminal operators such as `toList()`, `groupBy`, and `associateBy` still materialize a result, because the caller asked for a collection or map.

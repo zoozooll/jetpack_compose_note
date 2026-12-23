@@ -5,151 +5,55 @@ sidebar_label: "Type Checks & Casts"
 description: "Distinguishes runtime type checks with is, forced casts with as, safe casts with as?, and unchecked casts under generic type erasure, explaining what each one does in bytecode."
 ---
 
-# Type Checks & Casts
+Kotlin separates asking a type question from forcing a type conversion. `is` tests a runtime type. `as` demands a conversion and fails if the demand is wrong. `as?` attempts a conversion and yields `null` on failure. Generic type arguments are erased on the JVM, so some casts cannot be fully checked at runtime.
 
-> Home entry: **Type Checks & Casts — `is` / `!is` checks, `as` / `as?` forced and safe casts, and the risks of unchecked casts**
+## Runtime checks with is
 
-## 1. Core Takeaways
+`is` asks whether a value is an instance of a type. `!is` is the negated form. After a successful check, a smart cast may narrow the value in that branch.
 
-1. `is` / `!is` compiles to `INSTANCEOF`, and a failure simply takes the other branch; they pair naturally with smart casts — **`is` is enough for 90% of casting needs, with no need to write `as`**.
-2. `as` throws `ClassCastException` on failure (compiled to `CHECKCAST`), while `as?` returns `null`. `as` should only appear where "the type is guaranteed by preceding logic"; for external input always use `as?` or `is`.
-3. `as` is unreliable for generics: `list as List<String>` compiles down to just `CHECKCAST java/util/List`, and the element type is not checked at all (unchecked cast). The real error is deferred until **some element is used**, where it is thrown somewhere else — this is heap pollution.
+```kotlin
+fun describe(value: Any): String {
+    return if (value is String) "text" else "other"
+}
+```
 
-## 2. How It Works
+In bytecode, `is` compiles to `INSTANCEOF`. The instruction inspects the runtime class. It does not convert the value. For a primitive type such as `Int`, the compiler uses the corresponding boxed or primitive test rather than a class name from source. `null is String` is `false`. `null is String?` is `true`, because `null` belongs to every nullable type.
 
-### 2.1 Behavior of the Four Forms
+## Forced casts with as
 
-| Form | Behavior on failure | Bytecode | Use case |
+`as` converts a value to the target type. If the value is not an instance of that type, the cast throws `ClassCastException`. If the target type is non-null and the value is `null`, the cast throws a null-pointer exception.
+
+In bytecode, `as` compiles to `CHECKCAST`. The instruction either leaves the value unchanged or throws. There is no `null` result. Use `as` only when a failed cast is a programming error and should stop the current operation.
+
+## Safe casts with as?
+
+`as?` attempts the same conversion. On failure it returns `null` instead of throwing. The result type is therefore nullable, even when the target type is written without `?`.
+
+```kotlin
+val forced = value as String     // throws if value is not a String
+val safe = value as? String      // String?; null if value is not a String
+```
+
+In bytecode, `as?` compiles to `INSTANCEOF`. If the test fails, the result is `null`. If the test succeeds, the compiler emits `CHECKCAST` and uses the converted value. `null as? String` is `null`. Prefer `as?` when a mismatch is a normal outcome and the caller can handle absence.
+
+## Unchecked casts and type erasure
+
+JVM generics use **type erasure**. At runtime, `List<String>` and `List<Int>` are both `List`. The type arguments are not stored on the object. A cast such as `value as List<String>` can check only that `value` is a `List`. It cannot check that every element is a `String`.
+
+The compiler reports an unchecked-cast warning for that conversion. In bytecode the instruction is still `CHECKCAST` to the raw class `List`. A later read of an element as `String` may throw `ClassCastException` far from the original cast.
+
+```kotlin
+@Suppress("UNCHECKED_CAST")
+fun strings(value: Any): List<String> = value as List<String>
+```
+
+Suppress the warning only when some other proof guarantees the element type, such as a private constructor or a checked copy. Prefer checking elements, or using a `reified` type parameter in an `inline` function, when the element type must be tested. `reified` still cannot fully test nested arguments such as `List<String>` in every case, because those arguments remain erased.
+
+| Operator | Runtime question | Failure result | Typical bytecode |
 | --- | --- | --- | --- |
-| `x is T` | Returns `false`, no exception | `INSTANCEOF` | Branching, paired with smart casts |
-| `x !is T` | Condition is true, no exception | Negated `INSTANCEOF` | Guard clauses with early return |
-| `x as T` | Throws `ClassCastException` | `CHECKCAST` | Logically impossible to fail, where failure is a programming error |
-| `x as? T` | Returns `null` | `INSTANCEOF` + `CHECKCAST` | External input, probing for optional capabilities |
+| `is` | Is the value this type? | `false` | `INSTANCEOF` |
+| `as` | Convert, or fail | Exception | `CHECKCAST` |
+| `as?` | Convert, or give up | `null` | `INSTANCEOF`, then `CHECKCAST` |
+| `as List<String>` | Is the value a `List`? | Exception; elements unchecked | `CHECKCAST` to `List` |
 
-`as?` costs one extra `INSTANCEOF` compared with `as`, but in exchange you get a controllable `null` instead of a crash. At boundaries such as parsing JSON, handling `Intent` extras, and reading a `Bundle`, `as?` is the default choice.
-
-### 2.2 Generic Erasure Makes `as` a Lie
-
-`List<String>` and `List<Int>` are both `java.util.List` at runtime. So:
-
-| Form | At compile time | At runtime | Risk |
-| --- | --- | --- | --- |
-| `x is List<String>` | **Compile error** | — | Cannot check for instance of erased type |
-| `x is List<*>` | Passes | Checks whether it is a `List` | Element type is still `Any?` |
-| `x as List<String>` | Passes (unchecked cast warning) | Checks only whether it is a `List` | When an element is an `Int`, a CCE is thrown at the use site |
-| `x.filterIsInstance<String>()` | Passes | Checks element by element | Safe, but costs one traversal |
-
-The danger of `as List<String>` is that **the crash location and the cause are completely disconnected**: the cast line reports nothing, and several calls later `val s: String = list[0]` crashes, with the real culprit absent from the stack trace.
-
-### 2.3 Only reified Can Truly Check Type Parameters
-
-Inside an `inline` function you can declare a type parameter as `reified`; then `is T`, `T::class.java`, and `as T` all work, because the compiler substitutes the real type at the call site into the function body. Besides the standard library's `filterIsInstance<T>()` and `Iterable<T>.toList()`, Gson's `fromJson<T>()` and `startActivity<T>()` are implemented through this mechanism.
-
-### 2.4 Combining `is` with `when`
-
-`when (x) { is A -> ...; is B -> ... }` performs `INSTANCEOF` for each branch, and the order is the priority. If two branches have a parent-child relationship, **you must write the child first**, otherwise child instances can never reach the later branch — no error is reported; it just silently takes the wrong branch.
-
-## 3. Execution Flow Diagram
-
-```mermaid
-flowchart TD
-    A["Given a value that needs a cast"] --> B{"Can the design be changed to avoid casting?"}
-    B -- "Yes" --> C["Express it with an interface or sealed type, leave branching to polymorphism"]
-    B -- "No" --> D{"Is the type guaranteed by preceding logic?"}
-    D -- "Yes" --> E["Check with is and rely on smart cast"]
-    D -- "No" --> F{"What should happen on failure?"}
-    F -- "Return null for the caller to handle" --> G["Use as? for a safe cast"]
-    F -- "Dispatch by type" --> H["Use when with is branches"]
-    E --> I{"Does it involve generic element types?"}
-    H --> I
-    G --> I
-    I -- "Yes" --> J["Switch to a reified function or filterIsInstance to check element by element"]
-    I -- "No" --> K["Check complete, use directly"]
-```
-
-## 4. Code: From Problematic to Correct
-
-Anti-pattern 1: using `as` on external data, where the failure point and the crash point are completely disconnected; Anti-pattern 2: forcing a cast on a generic type, creating an unchecked cast.
-
-```kotlin
-fun parseExtras(bundle: Bundle): UiPayload {
-    // Anti-pattern 1: external data with as; a type mismatch crashes directly, and the crash site is far from the real cause
-    val name = bundle.getSerializable("name") as String
-    val age = bundle.getSerializable("age") as Int
-
-    // Anti-pattern 2: casting to List<String> checks only as far as List; an Int element is not reported here
-    @Suppress("UNCHECKED_CAST")
-    val tags = bundle.getSerializable("tags") as List<String>
-
-    val first = tags[0]          // If the element is actually an Int, the exception is thrown here and the stack points to this line
-    return UiPayload(name, age, first)
-}
-
-fun merge(a: Any, b: Any): Any = a as Map<String, Any>   // Also unchecked, and pointless
-```
-
-Good Pattern 1: using `as?` to turn failures into `null`, and `is` paired with smart casts for branching.
-
-```kotlin
-fun parseExtras(bundle: Bundle): UiPayload? {
-    val name = bundle.getSerializable("name") as? String ?: return null
-    val age = bundle.getSerializable("age") as? Int ?: return null
-
-    // First check down to List, then filter element by element to avoid an unchecked cast
-    val tags = (bundle.getSerializable("tags") as? List<*>)
-        ?.filterIsInstance<String>()
-        .orEmpty()
-
-    return UiPayload(name, age, tags.firstOrNull())
-}
-```
-
-Good Pattern 2: using `when` with `is` for multi-type dispatch; the subtype branch must come before the parent type.
-
-```kotlin
-sealed interface UiPayload {
-    data class Text(val value: String) : UiPayload
-    data class Number(val value: Int) : UiPayload
-}
-
-fun toUiPayload(raw: Any?): UiPayload = when (raw) {
-    // For flexible types, put concrete implementations first, otherwise they are swallowed by a broader branch
-    is Int -> UiPayload.Number(raw)
-    is String -> UiPayload.Text(raw)
-    is CharSequence -> UiPayload.Text(raw.toString())
-    else -> UiPayload.Text("")
-}
-```
-
-Good Pattern 3: when you really need to check a generic parameter, use `reified` to bring the type into runtime.
-
-```kotlin
-// With inline plus reified, T is a checkable real type inside the function body
-inline fun <reified T> Any.castOrNull(): T? = this as? T
-
-fun demo(value: Any): String? = value.castOrNull<String>()
-// Internally equivalent to if (value is String) value else null, with no unchecked warning
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| `as` just tells the compiler the type and has no runtime cost | `CHECKCAST` is a real instruction; a type mismatch throws `ClassCastException` |
-| `as?` and `as` are merely a stylistic difference | The former returns `null` on failure, the latter crashes; boundary code must use the former |
-| `as List<String>` checks the element type | Generics are erased, so it only checks as far as `List`; element errors surface later at the use site |
-| `is List<String>` can be written | It fails to compile with "Cannot check for instance of erased type"; you can only use a star projection and check element by element |
-| Writing the parent type first in `when` is harmless | Branch order is the priority; putting the parent first makes the subtype branch unreachable, with no warning at all |
-| Adding `@Suppress("UNCHECKED_CAST")` makes it safe | That only silences the warning; wrong element types will still throw elsewhere |
-
-## 6. Self-Check Checklist
-
-- [ ] Can state the failure behavior and corresponding bytecode instruction for `is`, `as`, and `as?`.
-- [ ] Can explain why `as List<String>` is an unchecked cast and where the error eventually surfaces.
-- [ ] Knows why `reified` makes `is T` work and what it requires of the function modifiers.
-- [ ] Can point out an example where `when` branch order makes a subtype branch unreachable, and provide the fix.
-
-## Further Reading
-
-- Back to section index [Kotlin Language Basics](/docs/kotlin)
-- Back to home overview [Knowledge Base](/)
+Use `is` to branch. Use `as?` when failure should become `null`. Use `as` when failure is exceptional. Treat an unchecked generic cast as a documented assumption, not as a full runtime proof.

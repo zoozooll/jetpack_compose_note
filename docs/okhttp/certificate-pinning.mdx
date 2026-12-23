@@ -5,159 +5,41 @@ sidebar_label: "Certificate Pinning"
 description: "Explains what OkHttp's CertificatePinner pins, its wildcard rules and rotation risks, and presents an operable multi-pin strategy."
 ---
 
-# Certificate Pinning
+`CertificatePinner` adds a second check after ordinary TLS trust: at least one certificate in the cleaned chain must match a configured pin for that host. Pinning blocks unexpected CAs, including a user-installed intercepting proxy, and it also fails closed when the server rotates to an unpinned key.
 
-> Home entry: **Certificate Pinning — CertificatePinner against man-in-the-middle attacks and certificate rotation risk**
+## What CertificatePinner pins
 
-## 1. Key Takeaways
-
-1. `CertificatePinner` pins the **digest of the certificate's public key (SubjectPublicKeyInfo)**, not the whole certificate; the format is `"sha256/Base64(SPKI)"`. Hashing the wrong object is the most common reason a "pin never matches".
-2. After a successful handshake, OkHttp automatically runs `certificatePinner.check(hostname, handshake.peerCertificates)` inside `RealConnection`. A mismatch throws `SSLPeerUnverifiedException: Certificate pinning failure` — **the exception happens at connection time**, so try/catch in the business layer often misses the expected spot.
-3. The biggest risk of pinning is not being bypassed, but **certificate rotation breaking requests for all users**: pin at least both the current and a backup public key, prefer pinning an intermediate CA, or make the pin-set a remotely delivered config.
-
-## 2. How It Works
-
-Configuration entry point and pinning rules:
+OkHttp pins the certificate's Subject Public Key Info. A pin string is `sha256/` plus the Base64 encoding of the SHA-256 hash of that key. `CertificatePinner.pin(certificate)` computes the same value. After the handshake, OkHttp walks the peer chain and accepts the connection if any pin for the host matches any certificate in that chain. A mismatch throws `SSLPeerUnverifiedException`.
 
 ```kotlin
 val pinner = CertificatePinner.Builder()
     .add("api.example.com", "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
-    .add("**.example.com", "sha256/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=")
-    .build()
-
-val client = OkHttpClient.Builder()
-    .certificatePinner(pinner)   // Defaults to CertificatePinner.DEFAULT, which pins nothing
-    .build()
-```
-
-Hostname patterns are consistent with other OkHttp scenarios:
-
-| Pattern | Matches | Does not match |
-| --- | --- | --- |
-| `api.example.com` | Exactly that domain | Subdomains, other domains |
-| `*.example.com` | A single subdomain level, e.g. `img.example.com` | `example.com`, `a.b.example.com` |
-| `**.example.com` | Any subdomain depth, including `example.com` | Other domains |
-| `*` | No hostname constraint | — |
-
-The pinning level directly determines operational cost:
-
-| Pinned object | MITM resistance | Rotation sensitivity | Notes |
-| --- | --- | --- | --- |
-| Leaf certificate public key | Strongest | Very high; breaks on renewal | Only usable with automated pin delivery |
-| Intermediate CA public key | Strong | Medium; breaks when the CA changes | **Recommended**, used by most large companies |
-| Root CA public key | Moderate | Low | Root certificates rarely change, but other certificates under the same root are trusted |
-| No pinning | None | None | Relies on the system root certificate store |
-
-A pin value is not just the hash of a certificate file. The correct commands (using a PEM certificate as an example):
-
-```bash
-# Take the SPKI in DER, then SHA-256, then Base64
-openssl x509 -in server.pem -pubkey -noout \
-  | openssl pkey -pubin -outform der \
-  | openssl dgst -sha256 -binary \
-  | openssl enc -base64
-```
-
-Prepend `sha256/` to the output and you have the string to put in `add()`.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Complete TLS handshake"] --> B["Get handshake peerCertificates"]
-    B --> C["Look up configured pin set by hostname"]
-    C --> D{"Is there a matching pin rule"}
-    D -->|"No"| E["Skip pinning, continue request"]
-    D -->|"Yes"| F["Compute SPKI SHA-256 for each certificate"]
-    F --> G{"Does any pin match"}
-    G -->|"Yes"| H["Handshake succeeds, send request"]
-    G -->|"No"| I["Throw SSLPeerUnverifiedException"]
-    I --> J["Call fails, business layer receives IOException"]
-```
-
-Note the `D` branch: hosts without configured pin rules are **not checked at all**, so pins only cover the domains you add in `add()`.
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-Anti-pattern: pinning only one leaf certificate and hashing the entire certificate file — two mistakes combined cause a full outage at launch.
-
-```kotlin
-// Anti-pattern: single pin + wrong object
-val badPinner = CertificatePinner.Builder()
-    // 1. Only one leaf certificate is pinned: all user requests fail on the day the certificate is renewed
-    // 2. The value here comes from sha256 of the entire cert.pem, not the SPKI digest, so it never matches
-    .add("api.example.com", "sha256/3+0qFq1kPqk1kPqk1kPqk1kPqk1kPqk1kPqk1kPqk=")
-    .build()
-
-val client = OkHttpClient.Builder()
-    .certificatePinner(badPinner)
-    .build()
-// Result: every request throws SSLPeerUnverifiedException: Certificate pinning failure
-```
-
-Correct version 1: pin both the current and backup public keys, and handle wildcard subdomains uniformly.
-
-```kotlin
-// Correct version 1: dual pins cover the rotation window
-val pinner = CertificatePinner.Builder()
-    // Pin values are generated by the packaging script from the certificate chain to avoid typos
-    .add("api.example.com", BuildConfig.PIN_PRIMARY, BuildConfig.PIN_BACKUP)
-    // Images and static assets share the same intermediate CA certificate; wildcards reduce maintenance
-    .add("**.example.com", BuildConfig.PIN_INTERMEDIATE)
+    .add("api.example.com", "sha256/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=")
     .build()
 
 val client = OkHttpClient.Builder()
     .certificatePinner(pinner)
     .build()
-
-// For troubleshooting: print the actual server public key digest on failure to verify the config
-fun pinOf(certificate: Certificate): String {
-    val spki = certificate.publicKey.encoded          // Already the SPKI in DER form
-    val digest = MessageDigest.getInstance("SHA-256").digest(spki)
-    return "sha256/" + Base64.encodeToString(digest, Base64.NO_WRAP)
-}
 ```
 
-Correct version 2: make the pin set configurable and swap it at runtime with `newBuilder()` so a "bad config doesn't require a release".
+Pin the leaf, an intermediate, or a backup key. Pinning a long-lived intermediate survives leaf renewal when the server keeps the same intermediate key. Coordinate every pin with the team that operates the server certificates.
+
+## Wildcard rules and rotation risks
+
+Pins are per hostname pattern. An exact name such as `api.example.com` matches only that host. `*.example.com` matches exactly one extra label, so it covers `api.example.com` and skips both `example.com` and `a.b.example.com`. `**.example.com` matches any number of labels, including the bare domain. Asterisks are allowed only in the leftmost label.
+
+If several patterns match, any matching pin is enough. Rotation fails when the live chain contains none of the configured pins. A single leaf pin breaks as soon as that key is replaced. Ship the next pin before the server switches keys, and keep the old pin until old app versions are gone.
+
+## An operable multi-pin strategy
+
+Configure at least two pins per host: the current key and a backup key that stays offline until rotation. Prefer `**.example.com` when every subdomain shares the same keys. Discover pins on a trusted network by connecting once and reading `CertificatePinner.pin` from `response.handshake!!.peerCertificates`, or by reading the failure message from a deliberately wrong pin.
 
 ```kotlin
-// Correct version 2: pin set comes from remote config and can be hot-swapped
-class PinProvider(private val remoteConfig: RemoteConfig) {
-
-    fun applyTo(base: OkHttpClient): OkHttpClient {
-        val pins = remoteConfig.pinSet()          // A map of host to list of sha256/...
-        val builder = base.newBuilder()
-
-        // OkHttpClient is immutable: rebuild with newBuilder; you cannot modify an already built client
-        if (pins.isEmpty()) return builder.build()
-
-        val pinner = CertificatePinner.Builder().apply {
-            pins.forEach { (host, values) -> add(host, *values.toTypedArray()) }
-        }.build()
-
-        return builder.certificatePinner(pinner).build()
+client.newCall(request).execute().use { response ->
+    for (certificate in response.handshake!!.peerCertificates) {
+        println(CertificatePinner.pin(certificate))
     }
 }
 ```
 
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Hashing the whole certificate file with SHA-256 | OkHttp compares the SPKI digest; you must extract the public key via `openssl x509 -pubkey` and then hash it |
-| Pinning only the current certificate | Renewing the certificate or switching CA breaks all requests; at least one backup pin is needed to form a rotation window |
-| Thinking pin failures can be caught with `try/catch` around the response | The exception is thrown during connection establishment as an `IOException`; guard both before and after reading the response |
-| Thinking a pin covers all domains | Only domains listed in `add()` are checked; hosts without config are not pinned at all |
-| Using `**` to match the root domain while expecting an exact match | Wildcards have strict level semantics: `*.example.com` does not match `example.com` |
-| Keeping pins enabled in packet-capture builds | The proxy certificate won't match the pinned public key, so capture always fails; debug builds should disable pinning via a build variant |
-
-## 6. Self-Check List
-
-- [ ] Can state that pinning hashes the SPKI and write the `sha256/` + Base64 format.
-- [ ] Know that OkHttp defaults to `CertificatePinner.DEFAULT`, which pins nothing.
-- [ ] Can distinguish the matching scope of `*.example.com` and `**.example.com`.
-- [ ] Can propose a dual-pin + intermediate CA operational plan and explain why not to pin only the leaf certificate.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Treat pinning as an operational contract: document owners, backup keys, and the app-release path that updates pins. Leave pinning off for hosts whose certificate lifecycle you do not control.

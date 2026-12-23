@@ -5,97 +5,26 @@ sidebar_label: "Constraints & Measurement"
 description: "Explains how parent constraints determine child size, the usage boundaries of BoxWithConstraints, and why IntrinsicSize requires an extra measurement pass."
 ---
 
-# Constraints & Measurement
+Every layout node is measured with one `Constraints` object from its parent. The child chooses a size inside those bounds and reports that size back. `BoxWithConstraints` exposes the parent bounds during composition. `IntrinsicSize` asks children for a preferred size before the real measurement, which costs an extra measurement pass.
 
-> Home entry: **Constraints & Measurement — BoxWithConstraints, IntrinsicSize, read-only state during measurement**
+## How parent constraints determine child size
 
-## 1. Core Conclusions
+`Constraints` carries `minWidth`, `maxWidth`, `minHeight`, and `maxHeight`. A parent can only bound a child. The child still decides the size it reports. `Modifier.size(100.dp)` writes `min = max = 100.dp` into the constraints, then clamps that request if the parent maximum is smaller. `Modifier.requiredSize` is the path that ignores those parent bounds.
 
-1. When measured, each node receives only a single `Constraints(minWidth, maxWidth, minHeight, maxHeight)` and **must decide its own size within the constraint range** and report it to the parent; the parent never gets the child's actual size, only the reported value.
-2. `BoxWithConstraints` exposes the parent's `Constraints` as `Dp` values such as `maxWidth` / `maxHeight`, letting you write **responsive layouts**; but internally it is a subcomposition, and every constraint change recomposes its content, which costs more than a plain `Box`.
-3. The **intrinsic measurement** triggered by `IntrinsicSize` causes children to be measured twice: once only asking "what is the minimum you need", and once for the real measurement. It solves problems like "equal-height controls in the same row", but should not be abused in deep lists.
+Incoming constraints flow through the modifier chain. `fillMaxWidth` rewrites the width bounds to the parent maximum. `padding` subtracts space, measures the child, then adds the padding back. The parent never reads the child's internal layout; it only sees the reported size and then places the child.
 
-## 2. How It Works
+Do not write composition state during measurement in order to change size. Reading a snapshot during measurement can invalidate layout. Writing state that composition later uses to change size creates a measure, write, and remeasure loop.
 
-### The four values of Constraints
+## Usage boundaries of BoxWithConstraints
 
-| Field | Meaning | Typical source |
-| --- | --- | --- |
-| `minWidth` | Child cannot be narrower than this width | `Modifier.fillMaxWidth()` sets both min and max to the parent width |
-| `maxWidth` | Child cannot be wider than this width | Available width from the parent |
-| `minHeight` | Lower height bound | `Modifier.fillMaxHeight()` |
-| `maxHeight` | Upper height bound | Available height from the parent |
+`BoxWithConstraints` is a `Box` that also exposes `minWidth`, `maxWidth`, `minHeight`, `maxHeight`, and `constraints` to its content. Those values come from the parent constraints and are useful for responsive branching, such as choosing one, two, or three columns from `maxWidth`.
 
-Key rule: **parents can only constrain, not dictate**. The effect of `Modifier.size(100.dp)` is writing `min = max = 100.dp` into the constraints, but if the parent's `maxWidth = 60.dp`, Compose clamps that constraint to 60 (`size` is not `requiredSize`).
-
-### Three ways to get the "actual size"
-
-| Approach | What you get | When it is read | Cost |
-| --- | --- | --- | --- |
-| `BoxWithConstraints` | The parent's `Constraints` (`maxWidth`, `maxHeight`) | Composition phase | Subcomposition; content recomposes when constraints change |
-| `Modifier.onSizeChanged { IntSize }` | Your real pixel size after measurement | Callback after layout finishes | Requires a state write, adding a frame |
-| `Modifier.layout { measurable, constraints -> }` | Full control over measurement and placement | Layout phase | Manual and easy to get wrong |
-
-### Why "measurement phase is read-only for state"
-
-Official constraint: **do not write state outside the composition phase that will be read during composition**. Reading state during measurement (for example, reading `LocalConfiguration` or a screen-width `State` inside `BoxWithConstraints`) is allowed in itself, because Compose only invalidates measurement; but once that state is written back during measurement (for example, changing a `remember` variable in `onSizeChanged` and then using it to affect size), it forms a "measure → write state → size changes → measure again" loop, which shows up as flicker or `IllegalStateException`.
-
-So the correct approach is: **read constraints during measurement → compute layout parameters during composition**, rather than "write state back during measurement to affect size".
-
-### Two modes of IntrinsicSize
-
-| Syntax | Meaning |
-| --- | --- |
-| `Modifier.height(IntrinsicSize.Min)` | Height equals the child's minimum height at the **narrowest available width** |
-| `Modifier.height(IntrinsicSize.Max)` | Height equals the child's maximum height at the **widest available width** |
-| `Modifier.width(IntrinsicSize.Min)` | Same idea in the width direction |
-
-Typical scenario: a row has multi-line `Text` on the left (which may wrap) and a `Divider` on the right, and you want the divider to be as tall as the text — only `IntrinsicSize.Min` lets the `Row` first ask the text "how short could you be".
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Parent calls measure<br/>passing constraints"] --> B{"Is IntrinsicSize declared?"}
-    B -- "Yes" --> C["Intrinsic measurement: probe once with narrowest or widest constraints<br/>Take size only, no placement"]
-    C --> D["Get intrinsic height and fix it as the Row height"]
-    B -- "No" --> E["Measure children directly"]
-    D --> E
-    E --> F["Children tighten or relax constraints along their own Modifier chains"]
-    F --> G["Children report their sizes"]
-    G --> H["Parent places according to alignment rules"]
-    H --> I{"Is onSizeChanged used to observe size?"}
-    I -- "Yes" --> J["Callback after layout finishes writes state<br/>If it affects size, measurement runs again"]
-    I -- "No" --> K["Frame ends"]
-    J --> K
-```
-
-## 4. Code: From Problematic to Correct
-
-First look at a pattern that causes a measurement loop: writing state in `onSizeChanged`, then using that state to decide `Modifier.width`.
+Internally this composable uses subcomposition. When the incoming constraints change, the content recomposes. That cost is acceptable for a screen-level branch. It is a poor fit inside every item of a long lazy list, where a plain `Box` or a `Layout` that measures children is cheaper.
 
 ```kotlin
-// Counterexample: size -> state -> size, forming a measurement loop that shows up as layout jitter
-@Composable
-fun BadCircularSize() {
-    var measuredWidth by remember { mutableIntStateOf(0) }
-    Box(
-        modifier = Modifier
-            .onSizeChanged { measuredWidth = it.width }   // Write state after layout
-            .width(with(LocalDensity.current) { (measuredWidth / 2).toDp() }) // Then use it to set size
-            .background(Color.LightGray)
-    )
-}
-```
-
-The correct approach is to read constraints during the composition phase and compute layout parameters directly from them, with no write-back.
-
-```kotlin
-// Correct example 1: BoxWithConstraints reads parent constraints only in composition to decide the grid column count
 @Composable
 fun AdaptiveGrid(items: List<String>) {
     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-        // maxWidth comes from parent Constraints and is a stable read-only value
         val columns = when {
             maxWidth < 360.dp -> 1
             maxWidth < 600.dp -> 2
@@ -105,12 +34,7 @@ fun AdaptiveGrid(items: List<String>) {
             items.chunked(columns).forEach { row ->
                 Row(modifier = Modifier.fillMaxWidth()) {
                     row.forEach { label ->
-                        Text(
-                            text = label,
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(8.dp)
-                        )
+                        Text(text = label, modifier = Modifier.weight(1f).padding(8.dp))
                     }
                 }
             }
@@ -119,48 +43,18 @@ fun AdaptiveGrid(items: List<String>) {
 }
 ```
 
-The second correct example solves "a divider as tall as multi-line text", the classic use of `IntrinsicSize.Min`.
+## Why IntrinsicSize needs an extra measurement pass
+
+`Modifier.height(IntrinsicSize.Min)` sets the height to the child's minimum intrinsic height. `IntrinsicSize.Max` uses the maximum intrinsic height. The width variants work the same way. Intrinsic measurement asks each child for a preferred size under a probe constraint, without placing children. The parent then runs the real measurement with the chosen size.
+
+That extra pass is the reason `IntrinsicSize` is useful and expensive. A `Row` with wrapping `Text` on the left and a divider on the right can give the divider `fillMaxHeight` only after the row height is known. Without `height(IntrinsicSize.Min)`, a wrap-content row has no leftover height for `fillMaxHeight` to fill. Use this pattern for a few aligned controls. Avoid it in deep or frequently scrolling lists, where the extra measurement multiplies.
 
 ```kotlin
-// Correct example 2: Row height takes the text's intrinsic minimum height; Divider follows with fillMaxHeight
 @Composable
 fun TextWithDivider(text: String) {
     Row(modifier = Modifier.height(IntrinsicSize.Min)) {
-        Text(
-            text = text,
-            modifier = Modifier
-                .weight(1f)
-                .padding(12.dp)
-        )
-        Divider(
-            modifier = Modifier
-                .fillMaxHeight()
-                .width(1.dp)
-        )
+        Text(text = text, modifier = Modifier.weight(1f).padding(12.dp))
+        VerticalDivider(modifier = Modifier.fillMaxHeight())
     }
 }
 ```
-
-If `height(IntrinsicSize.Min)` were removed here, `Divider`'s `fillMaxHeight()` would have nothing to expand into because the parent height is "wrap content", leaving it at 0 height or a fixed 1dp.
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Parents can decide the child's size | Parents only provide constraints; children decide and report back; only `requiredSize` can break out of constraints |
-| `BoxWithConstraints` performs the same as `Box` | It is a subcomposition; constraint changes recompose the content, so it is not suitable inside list items |
-| Reading state during measurement always crashes | Reading only invalidates measurement; the real problem is writing back during measurement after reading, creating a loop |
-| `IntrinsicSize` is free | It causes children to be measured an extra time, with noticeable cost in deep nesting |
-| `fillMaxHeight()` works under any parent | When the parent height is wrap content there is no height to fill; you need `IntrinsicSize` or a fixed height |
-| `onSizeChanged` gives you dp | It gives `IntSize` pixel values; converting to dp requires `LocalDensity` |
-
-## 6. Self-Check List
-
-- [ ] You can explain the four fields of `Constraints` and how `size` and `requiredSize` differ when affected by parent constraints.
-- [ ] You can write a layout that uses `BoxWithConstraints` to switch column counts based on width.
-- [ ] You can explain why `Modifier.height(IntrinsicSize.Min)` makes a divider as tall as text.
-- [ ] You know the difference between "read-only state during measurement" and "read then write back", and can spot the code patterns of a measurement loop.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)

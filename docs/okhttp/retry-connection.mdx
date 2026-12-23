@@ -5,148 +5,50 @@ sidebar_label: "Retries & Connections"
 description: "Distinguishes connection-layer retries from application-layer retries, explains RouteSelector's multi-IP attempts and RouteDatabase's failure memory, and covers which requests are unsafe to retry."
 ---
 
-# Retries & Connections
+OkHttp retries some failures without application code. Those **connection-layer** retries recover from a bad route or a stale pooled socket. **Application-layer** retries, written in interceptors or call sites, repeat a whole call after an HTTP or business failure. The two layers must not be confused: connection retry is about reaching a server, not about repeating a successful write.
 
-> Home entry: **Retries & Connections — retryOnConnectionFailure, connection-failure routes, and multi-IP attempts**
+## Connection-layer retries versus application-layer retries
 
-## 1. Key Takeaways
+`retryOnConnectionFailure` defaults to **true**. When a connection attempt fails, or a pooled connection is found dead before the request is fully sent, OkHttp may try another route or open a new connection. This happens inside `RetryAndFollowUpInterceptor` and the connection machinery. The application interceptor still sees one `proceed()`.
 
-1. `retryOnConnectionFailure` defaults to `true`. It lets `RetryAndFollowUpInterceptor` switch to the next route and retry on a **connection-layer failure** (DNS failure, connection refused, TLS handshake failure, connection dropped before the request is sent), until the routes in `RouteSelector` are exhausted.
-2. It does **not handle application-layer failures**: HTTP 5xx and 4xx are not retried because of this flag; `408`, `503`, redirects, and `401` belong to the follow-up logic of the same interceptor, with the total number of attempts bounded by the constant `MAX_FOLLOW_UPS = 20`, which is not configurable.
-3. When a single DNS lookup returns multiple IPs, they are **tried one by one**, and `connectTimeout` is timed separately per route; so "multi-IP failover" costs multiplied latency and must be paired with `callTimeout` to cap the worst case.
-
-## 2. How It Works
-
-OkHttp splits "retrying" into two layers with completely different trigger conditions:
-
-| Failure type | Automatically retried? | Reason |
-| --- | --- | --- |
-| DNS resolution failure | Yes | `RouteSelector` moves on to the next address |
-| `ConnectException` (connection refused) | Yes | Treated as an unavailable route and recorded in `RouteDatabase` |
-| `SocketTimeoutException` before the request is sent | Yes | It is a connection-phase failure and safe to retry |
-| `SocketTimeoutException` after the request is sent | No | The request may have reached the server; retrying risks duplicate submission |
-| TLS certificate verification failure | No | Switching routes won't fix a certificate problem; `SSLHandshakeException` is thrown directly |
-| Response `408` / `503` | Yes, via follow-up | `followUpRequest` returns a new request with `Retry-After` |
-| Other `5xx` / `4xx` responses | No | Left to the application layer; OkHttp does not retry for you |
-
-`RouteSelector` picks routes in this order: first following the order returned by `Dns`, then combining the HTTP proxy, `ProxySelector`, and `InetSocketAddress` into candidate routes, and finally filtering out entries recorded as failed in `RouteDatabase`. Note that filtering only affects **ordering and skipping**, not a permanent ban; the record is cleared after the client restarts.
-
-Retrying also has an implicit prerequisite: the request body must be **replayable**. Writes are only allowed again when `RequestBody.isOneShot()` returns `false`; bodies built from a `File` or `String` are naturally replayable, while a custom body wrapping a one-shot `InputStream` that doesn't implement `isOneShot()` may write an empty body or throw on retry.
-
-As for "every multi-IP attempt waits for the full timeout", that is a direct consequence of `connectTimeout` being timed per route. Example: DNS returns 3 IPv6 and IPv4 addresses, the first two are black holes, and `connectTimeout` is set to 10 seconds — the user has to wait more than 20 seconds before getting a response. Production setups usually squeeze `connectTimeout` down to 3-5 seconds and use `callTimeout` as the master limit.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Send request"] --> B["RouteSelector generates candidate routes"]
-    B --> C{"RouteDatabase marks it as failed"}
-    C -->|Failed| D["Skip and take the next route"]
-    C -->|Not failed| E["Try to connect, bounded by connectTimeout"]
-    E --> F{"Connection result"}
-    F -->|Success| G["Write request, read response"]
-    F -->|Failure| H["Record route failure"]
-    H --> I{"Body replayable and routes remain"}
-    I -->|Yes| D
-    I -->|No| J["Throw IOException and finish"]
-    G --> K{"Does response need follow-up"}
-    K -->|408 or 503 or redirect| L["Rebuild request, increment count"]
-    L --> M{"More than 20 times"}
-    M -->|No| B
-    M -->|Yes| N["Throw ProtocolException"]
-    K -->|Normal response| O["Return Response to application layer"]
-    D --> E
-```
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-Counter-example: blindly retrying POST inside an interceptor, with no attempt limit and no idempotency check.
+Application-layer retry is explicit: an interceptor or repository catches `IOException` or a 503 and calls the API again. That layer can apply backoff, idempotency keys, and user-visible policy. It also multiplies with OkHttp's own retries if both are enabled.
 
 ```kotlin
-// Counter-example: retry 3 times on any exception, including an order request that already reached the server
-class BlindRetryInterceptor : Interceptor {
-    override fun intercept(chain: Interceptor.Chain): Response {
-        var lastError: IOException? = null
-        repeat(3) {
-            try {
-                // Retrying after the request has been sent may create duplicate orders
-                return chain.proceed(chain.request())
-            } catch (e: IOException) {
-                lastError = e      // The previous response is not closed, and there is no backoff
-            }
-        }
-        throw lastError!!
-    }
-}
-```
-
-Good example 1: rely on the built-in connection retry, use `callTimeout` to bound the worst-case latency, and explicitly disable built-in retries for scenarios that cannot be replayed.
-
-```kotlin
-// Good example 1: a regular client keeps the default connection-layer retry and uses callTimeout to cap total latency
 val client = OkHttpClient.Builder()
-    .connectTimeout(5, TimeUnit.SECONDS)     // Fail fast on a single IP and switch quickly
-    .callTimeout(20, TimeUnit.SECONDS)       // Total budget for multi-IP attempts
-    .retryOnConnectionFailure(true)          // Default value; written out to express intent
-    .build()
-
-// Payment client: disable connection-layer retries; prefer failure over a double charge
-val paymentClient = client.newBuilder()
-    .retryOnConnectionFailure(false)
+    .retryOnConnectionFailure(true)
     .build()
 ```
 
-Good example 2: apply bounded exponential backoff retries only to idempotent GET requests, and close the previous response before retrying.
+Set `retryOnConnectionFailure(false)` when the caller must observe the first transport failure, for example in a test or in a custom retry loop that wants full control.
+
+## `RouteSelector` multi-IP attempts
+
+A hostname often resolves to several IP addresses, and a client may also have proxy routes. `RouteSelector` enumerates those `Route` candidates: proxy plus address combinations. If connecting to the first address fails, OkHttp tries the next route instead of failing the call immediately.
+
+This is why a single `Call` can open more than one TCP connection before the request is sent. DNS order, IPv6 and IPv4, and proxy configuration all feed the selector. `EventListener.connectFailed` is the practical way to observe each failed attempt.
+
+## `RouteDatabase` failure memory
+
+When a route fails, OkHttp records it in an internal **route database** on the client. Later selections postpone recently failed routes and prefer addresses that have not just failed. The memory is process-local and lives as long as the `OkHttpClient` lives.
+
+That is one reason to keep a singleton client: a new client forgets which IPs failed. The database does not persist across process death, and it is not a substitute for DNS TTL. It only avoids immediately repeating a route that just refused or timed out.
+
+## Requests that are unsafe to retry
+
+Connection retry is safe only when OkHttp knows the request was not processed, or when repeating it cannot cause harm. **GET** and **HEAD** are the usual safe methods.
+
+Retries are unsafe when:
+
+- The method is **POST**, **PATCH**, or another non-idempotent write, and some or all of the body may already have reached the server.
+- `RequestBody.isOneShot()` is true, so the body cannot be written again.
+- The call uses a streaming body that has already been consumed.
 
 ```kotlin
-// Good example 2: application-level retries in an application interceptor, with method, count, and backoff limits
-class SafeRetryInterceptor(
-    private val maxAttempts: Int = 3,
-) : Interceptor {
-    override fun intercept(chain: Interceptor.Chain): Response {
-        val request = chain.request()
-        // Only GET and HEAD are naturally idempotent and allowed to retry
-        val retryable = request.method == "GET" || request.method == "HEAD"
-        var attempt = 0
-        while (true) {
-            attempt++
-            val response = try {
-                chain.proceed(request)
-            } catch (e: IOException) {
-                if (!retryable || attempt >= maxAttempts) throw e
-                Thread.sleep(200L * attempt)   // Linear backoff to avoid hammering the server in an instant
-                continue
-            }
-            // Retry only on 5xx while attempts remain; the previous response must be closed before retrying
-            if (retryable && response.code >= 500 && attempt < maxAttempts) {
-                response.close()
-                Thread.sleep(200L * attempt)
-                continue
-            }
-            return response
-        }
-    }
+val body = object : RequestBody() {
+    override fun contentType() = "application/json".toMediaType()
+    override fun isOneShot() = true
+    override fun writeTo(sink: BufferedSink) { /* stream once */ }
 }
 ```
 
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| `retryOnConnectionFailure(false)` turns off all retries | It only disables connection-layer retries; follow-ups for redirects, `401`, `408`, and `503` still apply |
-| Retrying is always safe | If you retry after the connection drops post-send, a non-idempotent POST may create duplicate orders or double charges |
-| The retry count is configurable | OkHttp does not expose a retry count; the connection retry limit depends on the number of routes, and the follow-up limit is 20 |
-| Multiple IPs count as only one timeout | Each route is timed independently; black-hole IPs multiply the latency |
-| Disabling retries improves the success rate | It actually loses failover across nodes; the right approach is a lower `connectTimeout` with `callTimeout` as a backstop |
-| Retrying in an interceptor doesn't affect built-in retries | The two stack; you must limit attempts yourself and call `response.close()` before retrying |
-
-## 6. Self-Check List
-
-- [ ] Be able to distinguish "connection-layer retries" from "follow-up retries" and give a trigger scenario for each.
-- [ ] Be able to explain why a `SocketTimeoutException` after the request is sent is no longer safe to retry.
-- [ ] Know how to estimate total latency in multi-IP scenarios and which parameter caps the worst case.
-- [ ] Be able to write an interceptor that retries only idempotent methods, has an attempt limit and backoff, and closes the previous response first.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+OkHttp already refuses many of these connection retries. Application code must be stricter: do not blindly replay POST after a timeout, because the server may have committed the write and only the response was lost. Use idempotency keys for writes that must be retried at the application layer.

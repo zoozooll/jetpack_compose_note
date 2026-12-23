@@ -5,179 +5,45 @@ sidebar_label: "Strong Skipping"
 description: "Strong skipping lets Composables with unstable parameters be skipped and automatically memoizes lambdas, but it does not handle stable list keys or remove the need for data class stability design."
 ---
 
-# Strong Skipping
+Strong skipping is a Compose compiler mode that relaxes the old skippability rules. It is enabled by default with the Compose compiler that ships with Kotlin 2.0. Restartable composables can be skipped even when some parameters are unstable, and lambdas passed to composables are memoized automatically. Those changes reduce accidental recomposition. They do not replace stable keys in lazy lists, and they do not remove the need to design stable data classes.
 
-> Homepage entry: **Strong Skipping — strong skipping is on by default in Kotlin 2.0; unstable parameters can be skipped, but stable keys still matter**
+## Skipping composables that have unstable parameters
 
-## 1. Key Takeaways
+In classic mode, one unstable parameter made a composable unskippable. Strong skipping keeps the function skippable. Stable parameters are still compared with `equals`. Unstable parameters are compared with instance equality: the same instance is treated as unchanged.
 
-1. Starting with Kotlin 2.0 (Compose Compiler 2.0.0+), **strong skipping mode is on by default**, and `enableStrongSkippingMode = true` is no longer needed. It brings three changes: Composables with unstable parameters become skippable; unstable parameters are compared with **reference equality**; and **lambdas passed into a Composable are automatically memoized**.
-2. It solves the problem of "the parameter type has no `@Stable` annotation, so the whole block recomposes"; it does **not** solve the problem of "the parameter object is a new instance every time". `List<T>`, mutable collections inside a `data class`, and objects created anew on each recomposition still make skipping fail.
-3. `key` in Lazy lists and strong skipping are two independent mechanisms: `key` determines **state ownership and DOM reuse**, while skipping determines **whether to re-execute**. Turning off strong skipping does not lose keys, and turning on strong skipping does not preserve the scroll position of `rememberSaveable` for you.
+If the parent allocates a new unstable object on every recomposition, instance equality fails and the child still runs. Strong skipping helps when the same instance is passed again. It does not make a freshly copied unstable list look unchanged.
 
-## 2. How It Works
+## Automatic lambda memoization
 
-### 2.1 Skipping Rules
-
-Before recomposing a Composable, the Compose runtime compares its parameters: if all parameters are "equal" to the previous ones and no invalidated state was read, it skips this execution. "Equal" depends on the comparison code the compiler generates for the Composable:
-
-| Mode | Stable parameter comparison | Unstable parameter comparison | Composable with unstable parameters |
-| --- | --- | --- | --- |
-| Weak skipping (old default) | `equals` | `equals` | **No** skipping logic is generated at all; it always recomposes |
-| Strong skipping (2.0 default) | `equals` | `===` (reference equality) | Skipping logic is generated as well |
-
-In the weak skipping era, as long as a single parameter type was not inferred as stable (for example from an unannotated third-party library, a `List`, or a `var` field), the compiler simply did not generate skipping for that function. One "dirty" parameter poisoned the whole subtree, which was the most common source of performance complaints back then.
-
-### 2.2 The Three Changes in Strong Skipping
-
-1. **Relaxed skippability**: unstable parameters no longer disqualify a Composable from being skipped.
-2. **Reference comparison for unstable parameters**: when a reliable `equals` is unavailable, use `===`, which is cheap and does not misjudge.
-3. **Lambda memoization**: inline lambdas such as `onClick = { ... }` are automatically wrapped in `remember`; if the captured values do not change, the instance stays the same. This is the biggest win, because historically "parent recomposition changing child lambdas" was the most common reason skipping failed.
-
-### 2.3 What Actually Determines Stability
-
-| Case | Stable? | How to handle |
-| --- | --- | --- |
-| Primitives such as `String`, `Int`, `Boolean` | Stable | No action needed |
-| A `data class` whose fields are all `val` and whose field types are stable | Stable | Keep it immutable |
-| A `data class` containing `var` fields or unstable fields | Unstable | Change to `val`, or promise with `@Immutable` |
-| `List`, `Map`, `Set` interfaces | Unstable | Use `ImmutableList` from `kotlinx.collections.immutable` |
-| An interface implementation annotated with `@Stable` | Stable | Use for model-layer abstractions |
-| Anonymous objects, instances created every time | Unstable and a new reference every time | Use `remember` or hoist to the ViewModel |
-
-Strong skipping changes the last row from "always recomposes" to "still recomposes because the reference differs" — **the result is the same**; it just no longer condemns the whole function because a type lacks annotation.
-
-### 2.4 Why Stable Keys Still Matter
-
-The key in a Lazy list's `items(list, key = { it.id })` has three irreplaceable roles: first, scroll position and item internal state follow the data item rather than the index; second, additions, removals and reordering avoid state mix-ups; third, `animateItem()`'s move animation relies on the key to identify items. Strong skipping does not touch any of these three things.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Parent recomposes, producing new parameter values"] --> B{"Is the parameter type stable"}
-    B -- "Stable" --> C["Compare parameters one by one with equals"]
-    B -- "Unstable" --> D["Compare one by one with reference equality ==="]
-    C --> E{"All equal and no invalidated state read"}
-    D --> E
-    E -- "Yes" --> F["Skip this execution and reuse the previous UI description"]
-    E -- "No" --> G["Execute the Composable function body"]
-    G --> H["Record this parameter snapshot for the next comparison"]
-    F --> I["Lazy list matches data items by key internally"]
-    H --> I
-    I --> J["When the key is the same, reuse item state and scroll position"]
-```
-
-## 4. Code: From Problematic to Correct
-
-The anti-pattern below still recomposes every time even with strong skipping enabled, because the parameter objects' references change every time.
+Lambdas written at a composable call site are remembered by the compiler under strong skipping. Captured values become keys of that remembered lambda. A parent recomposition that does not change the captures can pass the same lambda instance, so a child that takes the lambda can skip.
 
 ```kotlin
-// Anti-pattern: not even strong skipping can save this — a new list and objects on every recomposition
 @Composable
-fun BadMessageList(messages: List<Message>) {
-    // A new List instance is created on every recomposition, so reference equality always fails
-    val filtered = messages.filter { !it.isDeleted }
-    LazyColumn {
-        items(filtered) { msg ->        // Missing key: additions and removals mix up state
-            MessageRow(msg)
-        }
+fun ItemRow(item: Item, onClick: (Item) -> Unit) {
+    TextButton(onClick = { onClick(item) }) {
+        Text(item.title)
     }
-}
-
-@Composable
-fun BadScreen(viewModel: MessageViewModel) {
-    val messages = viewModel.messages.collectAsState().value
-    // New argument objects are created on every recomposition, and EnabledConfig is unstable too
-    BadMessageList(messages = messages)
 }
 ```
 
-Good example 1: move derived computation out of the recomposition path and add stable keys to the list.
+You no longer need to wrap every click lambda in `remember` solely to preserve skippability. Explicit `remember` is still appropriate when a lambda must keep identity for a non-Compose API.
+
+## Stable list keys are still required
+
+Lazy layouts such as `LazyColumn` use item keys to preserve composition state when items move, insert, or leave. Strong skipping does not invent those keys. Without a stable key, the runtime identifies items by position, so remembered state and scroll identity can attach to the wrong row.
 
 ```kotlin
-// Good example 1: cache derived data with remember; use stable keys for the list
-@Composable
-fun MessageList(
-    messages: List<Message>,   // Recommended to change to ImmutableList<Message> for stability
-    modifier: Modifier = Modifier,
-) {
-    // Re-filter only when messages changes; recomposition no longer creates the collection repeatedly
-    val visible = remember(messages) {
-        messages.filter { !it.isDeleted }
-    }
-
-    LazyColumn(modifier = modifier) {
-        // key makes item state follow data identity rather than index position
-        items(items = visible, key = { it.id }) { msg ->
-            MessageRow(message = msg)
-        }
-    }
-}
-
-@Composable
-private fun MessageRow(message: Message) {
-    // Under strong skipping this lambda is memoized automatically; the instance is reused when captured values are unchanged
-    Row(Modifier.fillMaxWidth().clickable { /* open details */ }) {
-        Text(text = message.title)
+LazyColumn {
+    items(items = messages, key = { it.id }) { message ->
+        MessageRow(message)
     }
 }
 ```
 
-Good example 2: use `@Immutable` and immutable collections to genuinely make the types stable, so the `equals` fast path takes effect.
+The key must be unique in the list and stable for the lifetime of the item. Index keys fail when the list is reordered.
 
-```kotlin
-// Good example 2: explicitly promise immutability so the compiler uses equals instead of reference comparison
-@Immutable
-data class UiMessage(
-    val id: Long,
-    val title: String,
-    val unread: Boolean,
-)
+## Data class stability design is still required
 
-@Composable
-fun UnreadBadge(
-    // ImmutableList is a stable type; equal content is considered equal without relying on references
-    messages: ImmutableList<UiMessage>,
-    modifier: Modifier = Modifier,
-) {
-    val unreadCount = remember(messages) { messages.count { it.unread } }
-    if (unreadCount > 0) {
-        Badge(modifier = modifier) { Text("$unreadCount") }
-    }
-}
-```
+A `data class` with an unstable property remains unstable. Strong skipping may still skip a child when the same instance is passed, but a new instance with equal contents will not compare as unchanged under instance equality. Unstable models also remain a problem for APIs that still rely on structural comparison.
 
-For temporary troubleshooting, use compiler reports to confirm whether a function received skipping capability:
-
-```kotlin
-// build.gradle.kts snippet: enable compiler metrics to output composables.txt and classes.txt
-composeCompiler {
-    reportsDestination = layout.buildDirectory.dir("compose_compiler")
-    metricsDestination = layout.buildDirectory.dir("compose_compiler")
-}
-```
-
-In the report, a `skippable` column value of `0` means the function can never be skipped; `restartable` of `0` means there is no recomposable state read.
-
-## 5. Common Pitfalls
-
-| Misconception | Fact |
-| --- | --- |
-| "With strong skipping on, stability no longer matters" | Strong skipping only switches unstable parameters to reference comparison; an object newly created each time still recomposes; `List` should still be replaced with `ImmutableList` |
-| "Strong skipping optimizes Lazy lists automatically" | List item reuse and state retention depend on `key` and are unrelated to skipping; without keys, additions and removals still mix up state |
-| "After lambda memoization, callbacks definitely read the latest value" | The memoization key is the captured variable; when the captured value is stale, behavior matches `remember`, so pay attention to closure capture timing |
-| "Adding `@Immutable` solves everything" | It is a **promise** to the compiler; if the object actually holds mutable fields, you get strange UI that fails to refresh, which is undefined behavior |
-| "Skipping means no recomposition happened" | Skipping means reusing the previous UI description; the parent still recomposed, only the child function body was not re-executed |
-| "Strong skipping can be disabled for easier debugging" | Since 2.0 it is the default behavior; team code should be designed against the default rules, and falling back to weak skipping amplifies performance problems |
-
-## 6. Self-Check List
-
-- [ ] Can name the three specific changes of strong skipping compared to weak skipping, and explain which historical problem lambda memoization solved.
-- [ ] Given a `compose_compiler` report, can tell why a particular Composable has `skippable = 0`.
-- [ ] Can explain why `items` still must be given a `key` with strong skipping enabled, and give an example of a bug caused by a missing key.
-- [ ] Can distinguish "the type is unstable" from "the instance is new every time", and name the corresponding fix for each.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Keep UI models immutable, use stable property types, and avoid exposing mutable collections from a screen state object. Strong skipping is a compiler default that forgives some unstable parameters. It is not a substitute for a stable data model.

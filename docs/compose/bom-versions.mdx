@@ -5,180 +5,44 @@ sidebar_label: "Dependencies & Versions"
 description: "compose-bom uses platform constraints to pin the whole Compose version set; since Kotlin 2.0 the Compose compiler is provided by the Kotlin plugin, and the two must evolve in the same version."
 ---
 
-# Dependencies & Versions
+The Compose Bill of Materials, `androidx.compose:compose-bom`, is a Maven platform that pins a compatible set of Compose library versions. Application modules declare Compose artifacts without version numbers and inherit the BOM mapping. Independently, the Compose compiler must match the Kotlin compiler. Since Kotlin 2.0 that compiler ships as the Kotlin Compose plugin, and the Kotlin Gradle plugin version is the version that must stay aligned.
 
-> Home entry: **Dependencies & Versions — compose-bom unifies the whole Compose version set, and the Compose Compiler must align with the Kotlin version**
+## Platform constraints from compose-bom
 
-## 1. Core Conclusions
-
-1. `platform("androidx.compose:compose-bom:x.y.z")` constrains the versions of all `androidx.compose.*` dependencies as a BOM, so you **no longer write version numbers** when declaring them. It solves problems such as "`ui` is 1.7.0 while `foundation` is 1.6.8, causing inconsistent runtime behavior".
-2. The BOM **only covers Compose itself**: `activity-compose`, `navigation-compose`, `lifecycle-runtime-compose`, `material-icons-extended` (no longer updated), and others still need their own versions.
-3. Since Kotlin 2.0, the Compose compiler is provided by the `org.jetbrains.kotlin.plugin.compose` plugin, and its **version follows Kotlin**; `composeOptions { kotlinCompilerExtensionVersion = ... }` is no longer needed. A mismatch between these two versions is the most common cause of build failures.
-
-## 2. How It Works
-
-### 2.1 What the BOM manages and what it does not
-
-| Dependency | Managed by compose BOM | Notes |
-| --- | --- | --- |
-| `androidx.compose.ui:ui` | Yes | Core UI |
-| `androidx.compose.foundation:foundation` | Yes | Foundation components and gestures |
-| `androidx.compose.material3:material3` | Yes | M3 components |
-| `androidx.compose.ui:ui-tooling` | Yes | Preview renderer, `debugImplementation` only |
-| `androidx.compose.ui:ui-test-junit4` | Yes | Testing |
-| `androidx.activity:activity-compose` | No | Belongs to the activity group |
-| `androidx.navigation:navigation-compose` | No | Belongs to the navigation group |
-| `androidx.lifecycle:lifecycle-runtime-compose` | No | Belongs to the lifecycle group |
-| `org.jetbrains.kotlinx:kotlinx-collections-immutable` | No | Official Kotlin library |
-
-### 2.2 Evolution of compiler integration
-
-| Kotlin version | Compiler source | Configuration |
-| --- | --- | --- |
-| 1.9 and earlier | `androidx.compose.compiler:compiler` | `composeOptions { kotlinCompilerExtensionVersion = "1.5.x" }` |
-| 2.0 and later | `org.jetbrains.kotlin.plugin.compose` | Plugin version = Kotlin version, no `composeOptions` needed |
-
-On Kotlin 2.0+, keeping the legacy `kotlinCompilerExtensionVersion` is silently ignored; if the new plugin is not applied, you get `Compose Compiler Gradle plugin is required`. Conversely, the new plugin does not work in a Kotlin 1.9 project either.
-
-### 2.3 Benefits of a version catalog
-
-Use `libs.versions.toml` to keep the BOM version in one place, and reference only `implementation(platform(libs.androidx.compose.bom))` in modules. In multi-module projects, the most common mistake is a module forgetting to add `platform`, so it resolves a different Compose version than other modules; it compiles but throws `NoSuchMethodError` at runtime — this kind of crash is extremely costly to diagnose.
-
-### 2.4 The right way to upgrade the BOM
-
-1. Change only the single BOM version line instead of updating artifacts one by one;
-2. Upgrade Kotlin and the compose plugin together;
-3. Check the BOM mapping table to confirm whether `material3` is a stable release (the BOM may point to alpha/beta channels);
-4. Run preview rendering and UI tests, focusing on Material3 component API changes;
-5. Watch for compatibility notices between `ui-tooling` and your Studio version.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Gradle parses build files"] --> B{"Is the Kotlin Compose plugin applied?"}
-    B -- "No" --> C["Error: Compose Compiler Gradle plugin is required"]
-    B -- "Yes" --> D["Plugin version comes from the Kotlin version"]
-    D --> E["Read platform constraints from compose-bom"]
-    E --> F{"Does the module declare the platform dependency?"}
-    F -- "No" --> G["Module resolves from its own declarations; versions may drift"]
-    F -- "Yes" --> H["All compose dependencies are constrained to the same version"]
-    H --> I["Compiler and runtime versions match"]
-    G --> J["Compiles, but may throw NoSuchMethodError at runtime"]
-    I --> K["Build succeeds"]
-```
-
-## 4. Code: From Problematic to Correct
-
-The counterexample hardcodes each Compose version and still uses the old compiler extension version configuration, which guarantees version mismatches when upgrading.
+Import the BOM with Gradle's `platform` (or `enforcedPlatform`) and then list Compose libraries with no version:
 
 ```kotlin
-// Counterexample: hand-written version numbers plus legacy compiler configuration
-android {
-    composeOptions {
-        // Since Kotlin 2.0 this line is ignored; keeping it only misleads
-        kotlinCompilerExtensionVersion = "1.5.14"
-    }
-    buildFeatures { compose = true }
-}
-
 dependencies {
-    // Three artifacts with their own versions, prone to conflicts
-    implementation("androidx.compose.ui:ui:1.7.0")
-    implementation("androidx.compose.foundation:foundation:1.6.8")
-    implementation("androidx.compose.material3:material3:1.2.1")
-}
-```
-
-Correct example 1: the BOM unifies versions, and the plugin follows Kotlin.
-
-```kotlin
-// Correct example 1: app/build.gradle.kts
-plugins {
-    id("com.android.application")
-    id("org.jetbrains.kotlin.android")
-    id("org.jetbrains.kotlin.plugin.compose")   // Version matches Kotlin, no manual version needed
-}
-
-android {
-    buildFeatures { compose = true }            // Still required
-    // composeOptions no longer appears
-}
-
-dependencies {
-    // The BOM only constrains versions; it does not bring in any dependency itself
-    val composeBom = platform("androidx.compose:compose-bom:2024.09.00")
+    val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
     implementation(composeBom)
     androidTestImplementation(composeBom)
 
-    implementation("androidx.compose.ui:ui")               // No version number
-    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.ui:ui-tooling-preview") // Annotations ship with the artifact
-
-    debugImplementation("androidx.compose.ui:ui-tooling")    // Renderer in debug builds only
-    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
-    debugImplementation("androidx.compose.ui:ui-test-manifest")
-
-    // Not covered by the BOM, so versions must be written explicitly
-    implementation("androidx.activity:activity-compose:1.9.2")
-    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.6")
+    implementation("androidx.compose.ui:ui-tooling-preview")
+    debugImplementation("androidx.compose.ui:ui-tooling")
 }
 ```
 
-Correct example 2: centralize versions in a version catalog so multiple modules share the same constraints.
+The BOM maps `ui`, `foundation`, `runtime`, `material3`, `animation`, and the testing artifacts to versions that were released together. Override a single library only with a documented reason; a mismatched `ui` and `runtime` pair is a common source of linkage errors. Libraries outside the BOM, such as Navigation, Activity Compose, and Lifecycle Compose, still need their own versions, chosen to work with that BOM.
 
-```toml
-# gradle/libs.versions.toml
-[versions]
-kotlin = "2.0.20"
-composeBom = "2024.09.00"
-activityCompose = "1.9.2"
+`compose-bom` does not pin the Compose compiler. Compiler alignment is a Kotlin concern.
 
-[libraries]
-androidx-compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "composeBom" }
-androidx-compose-ui = { group = "androidx.compose.ui", name = "ui" }
-androidx-compose-material3 = { group = "androidx.compose.material3", name = "material3" }
-androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityCompose" }
+## Compose compiler from the Kotlin 2.0 plugin
 
-[plugins]
-kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
-```
+Before Kotlin 2.0, the compiler lived in `androidx.compose.compiler:compiler` and was selected with `composeOptions.kotlinCompilerExtensionVersion`. Kotlin 2.0 moved the compiler into the Kotlin repository. Apply `org.jetbrains.kotlin.plugin.compose` with the same version as `org.jetbrains.kotlin.android` (or `org.jetbrains.kotlin.plugin.compose` matching the Kotlin version catalog entry).
 
 ```kotlin
-// Correct example 2: modules reference aliases only, leaving zero room for missing versions
 plugins {
-    alias(libs.plugins.kotlin.compose)
-}
-
-dependencies {
-    implementation(platform(libs.androidx.compose.bom))
-    implementation(libs.androidx.compose.ui)
-    implementation(libs.androidx.compose.material3)
-    implementation(libs.androidx.activity.compose)   // Has its own version, not constrained by the BOM
+    id("org.jetbrains.kotlin.android") version "2.0.21"
+    id("org.jetbrains.kotlin.plugin.compose") version "2.0.21"
 }
 ```
 
-When you need to check which artifact versions a given BOM maps to, look up the official BOM-to-library version mapping table directly instead of guessing versions from memory.
+The plugin enables the Compose compiler for that module. Remove the old `kotlinCompilerExtensionVersion` setting when you migrate, so two compiler configurations cannot disagree.
 
-## 5. Common Pitfalls
+## Evolve Kotlin and the compiler together
 
-| Misconception | Reality |
-| --- | --- |
-| "The BOM brings in all Compose dependencies" | `platform` only provides constraints and adds no actual dependencies; each one must still be declared |
-| "The BOM also manages activity-compose and navigation-compose" | They belong to their own groups and must specify versions separately |
-| "Kotlin 2.0 still needs `kotlinCompilerExtensionVersion`" | That property is ignored and handled by the Kotlin Compose plugin; setting it wrongly only wastes time |
-| "Submodules do not need to add platform" | Modules without platform resolve different versions and may throw `NoSuchMethodError` at runtime |
-| "material3 in the BOM is always stable" | The BOM may point to alpha/beta channels; check the mapping table before upgrading |
-| "The compiler version can be higher or lower than Kotlin" | The two must evolve in the same version; a mismatch inevitably causes build failures or unpredictable compile errors |
+The Compose compiler is a Kotlin compiler plugin. Its bytecode and analysis assumptions follow a specific Kotlin release. Bump the Kotlin Android plugin and the Compose plugin in the same change. Keep `compose-bom` on its own cadence: a newer BOM can land without a Kotlin bump, and a Kotlin bump can land without a BOM bump, as long as the Compose libraries you compile against remain compatible with that compiler.
 
-## 6. Self-Check List
-
-- [ ] You can name two dependencies that the compose BOM covers and two that it does not.
-- [ ] You can explain how Compose compiler integration differs before and after Kotlin 2.0.
-- [ ] You can write where to declare `platform` correctly in a multi-module project and explain why.
-- [ ] You know which mapping table to check and which verifications to run after upgrading the BOM.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+When a build fails with a compiler-version diagnostic, compare the Kotlin plugin version and the Compose plugin version first. When a runtime crash mentions missing Compose methods, compare the BOM-managed library versions next. Those two checks cover the two independent version axes.

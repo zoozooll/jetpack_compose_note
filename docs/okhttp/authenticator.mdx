@@ -5,203 +5,71 @@ sidebar_label: "Authenticator"
 description: "Explains when OkHttp's Authenticator is triggered, the follow-up request limit, and how to control concurrent refreshes to avoid 401 infinite loops and refresh storms."
 ---
 
-# Authenticator
+OkHttp's `Authenticator` supplies a follow-up request after an authorization challenge. For ordinary APIs it runs when a response is HTTP 401. A correct implementation refreshes credentials once, returns a new `Request`, and refuses to loop when the new credentials still fail.
 
-> Home entry: **Authenticator — refresh the Token and replay the request on 401, with a cap on retry count**
+## When `Authenticator` is triggered
 
-## 1. Key Takeaways
+`RetryAndFollowUpInterceptor` inspects the response. On **401 Unauthorized**, OkHttp calls `client.authenticator.authenticate(route, response)`. On **407 Proxy Authentication Required**, it calls `proxyAuthenticator` instead. The default authenticator returns null, so the 401 is delivered to the caller unchanged.
 
-1. `Authenticator` is the callback OkHttp provides for **401 Unauthorized** (and **407 Proxy Authentication Required** in proxy scenarios): return a new `Request`, and OkHttp closes the old response and reissues the request on your behalf; return `null` to give up on authentication, and the 401 is passed through to the business layer as-is.
-2. What makes it safer than a hand-written interceptor is the **follow-up limit**: `RetryAndFollowUpInterceptor` caps the entire follow-up chain with the constant `MAX_FOLLOW_UPS = 21` (redirects + authentication + retries all share this single counter). Exceeding the limit throws `ProtocolException: Too many follow-up requests`.
-3. Refreshing a Token must be **single-flight + idempotent**: when 5 requests receive 401 at the same time, the token should only actually be refreshed once, and the remaining requests should reuse the same new token. Otherwise you will overwhelm the token service and let a late-arriving stale refresh overwrite a newer result.
-
-## 2. How It Works
-
-`Authenticator` has a single abstract method with a minimal signature:
+`authenticate` returns a `Request` to retry, or `null` to give up. Returning null ends the challenge. The authenticator runs on the thread that is executing the call.
 
 ```kotlin
-interface Authenticator {
-  @Throws(IOException::class)
-  fun authenticate(route: Route?, response: Response): Request?
+val client = OkHttpClient.Builder()
+    .authenticator(TokenAuthenticator(tokenStore))
+    .build()
+```
 
-  companion object {
-    @JvmField val NONE: Authenticator                      // Always returns null
-    @JvmField val JAVA_NET_AUTHENTICATOR: Authenticator    // Delegates to java.net.Authenticator
-  }
+Application interceptors that attach `Authorization` still run on the follow-up request. Keep token attachment and 401 handling consistent so the replay carries the refreshed value.
+
+## Follow-up request limit
+
+OkHttp caps follow-ups for redirects and authentication at **20**. Each authenticator retry counts toward that cap. Hitting the cap fails the call rather than looping without bound.
+
+Twenty is still too many for token refresh. Count prior responses by walking `response.priorResponse`, and return null after one or two challenges:
+
+```kotlin
+private fun responseCount(response: Response): Int {
+    var count = 1
+    var prior = response.priorResponse
+    while (prior != null) {
+        count++
+        prior = prior.priorResponse
+    }
+    return count
 }
 ```
 
-Parameter and return value semantics:
+If `authenticate` returns a request whose `Authorization` header is unchanged, the server will answer 401 again. Always refresh before retrying, and stop when refresh is impossible.
 
-| Element | Meaning | Notes |
-| --- | --- | --- |
-| `route` | The route that had the problem (proxy, IP, TLS config) | `null` on most machines; only populated during multi-IP retries |
-| `response` | The 401 / 407 response received | `body` has not been read yet; once you return non-null, OkHttp is responsible for calling `close` |
-| Returns `Request` | Replays the request with new credentials | Must be derived from `response.request`; don't drop existing request headers |
-| Returns `null` | Gives up on authentication | Passes the 401 straight to the caller; no infinite retries |
-| Throws `IOException` | The refresh process failed | The entire `Call` fails with that exception |
+## Concurrent refresh control
 
-The trigger chain lives in `RetryAndFollowUpInterceptor.followUpRequest()`: requests are dispatched by status code — `401` goes to `client.authenticator`, `407` goes to `client.proxyAuthenticator`, and `3xx` goes to the redirect branch. **403 does not trigger it** — 403 means "authenticated but not authorized", so refreshing the Token is pointless.
-
-The `MAX_FOLLOW_UPS` check is equivalent to:
+Parallel calls can all receive 401 at once. Without a lock, each call refreshes the token, and the server sees a **refresh storm**. Serialize refresh: the first thread refreshes, later threads reuse the new access token.
 
 ```kotlin
-// Simplified from RetryAndFollowUpInterceptor
-if (followUpCount > MAX_FOLLOW_UPS) {
-  throw ProtocolException("Too many follow-up requests: $followUpCount")
-}
-```
-
-Note that the counter is **shared across the entire chain**: one 302 redirect plus one 401 refresh both consume the quota, so you cannot assume you have 21 refresh attempts. To determine "how many times this request has already been replayed", count the `response.priorResponse` chain:
-
-```kotlin
-var count = 0
-var prior: Response? = response.priorResponse
-while (prior != null) { count++; prior = prior.priorResponse }
-```
-
-Comparison of three ways to handle 401:
-
-| Approach | Retry limit | Concurrency behavior | When it fits |
-| --- | --- | --- | --- |
-| Check `code == 401` in an application interceptor and call `proceed` again | You have to implement it yourself, easy to miss | Every request refreshes | Not recommended; prone to infinite loops |
-| `Authenticator` + refresh directly every time | OkHttp backs it up with 21 | Refresh storm | Barely usable for single-threaded scripts |
-| `Authenticator` + `priorResponse` counting + single-flight refresh | Custom business limit of 1–2 | Refreshes only once | **Recommended for production** |
-
-## 3. Execution Flow
-
-```mermaid
-sequenceDiagram
-    participant C as App Caller
-    participant RF as RetryAndFollowUp
-    participant S as Server
-    participant A as Authenticator
-    participant T as TokenStore
-
-    C->>RF: execute request A
-    RF->>S: GET with old Token
-    S-->>RF: 401 Unauthorized
-    RF->>A: authenticate
-    A->>A: Count priorResponse to check replay count
-    A->>T: refreshIfStale old token
-    T->>T: Lock and double-check whether already refreshed
-    T->>S: Refresh endpoint without the same Authenticator
-    S-->>T: New token
-    T-->>A: New token
-    A-->>RF: Return Request carrying the new token
-    RF->>S: Replay request A
-    S-->>RF: 200 OK
-    RF-->>C: Response
-```
-
-Key point: the refresh action is funneled through the lock in `TokenStore`, so only one thread actually sends the refresh request at a time. Other threads see a Token that has "already changed" outside the lock and return immediately.
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-The snippet below is a typical anti-pattern: handling 401 in an application interceptor, retrying with `while (true)` with no counter and without closing intermediate responses.
-
-```kotlin
-// Anti-pattern: infinite 401 retries in an interceptor
-class BadAuthInterceptor : Interceptor {
-    override fun intercept(chain: Interceptor.Chain): Response {
-        var request = chain.request()
-        while (true) {                       // No upper bound; loops forever while the Token stays invalid
-            val response = chain.proceed(request)
-            if (response.code != 401) return response
-            // Old response not closed; the connection never returns to the pool
-            val token = refreshBlocking()    // Every concurrent request triggers a refresh
-            request = request.newBuilder()
-                .header("Authorization", "Bearer $token")
+class TokenAuthenticator(private val store: TokenStore) : Authenticator {
+    override fun authenticate(route: Route?, response: Response): Request? {
+        if (responseCount(response) >= 2) return null
+        synchronized(store) {
+            val latest = store.accessToken()
+            val failed = response.request.header("Authorization")
+            if (failed != "Bearer $latest") {
+                return response.request.newBuilder()
+                    .header("Authorization", "Bearer $latest")
+                    .build()
+            }
+            val refreshed = store.refreshBlocking() ?: return null
+            return response.request.newBuilder()
+                .header("Authorization", "Bearer $refreshed")
                 .build()
         }
     }
 }
 ```
 
-Correct version 1: only make decisions, don't refresh, and use the `priorResponse` chain to control the number of attempts.
+Inside the lock, compare the failed request's token with the store. If another thread already refreshed, replay with the stored token and skip the network refresh.
 
-```kotlin
-// Correct version 1: Authenticator only decides whether and with which credentials to replay
-class TokenAuthenticator(
-    private val tokenStore: TokenStore,
-) : Authenticator {
+## Avoiding 401 infinite loops
 
-    override fun authenticate(route: Route?, response: Response): Request? {
-        // 407 is proxy authentication; leave it alone here
-        if (response.code != 401) return null
+Return null when refresh fails, when the refresh endpoint itself returns 401, or when the retry count is exceeded. Use a dedicated client **without** this authenticator for the refresh call, or the refresh request can trigger `authenticate` again.
 
-        // Count how many times this Call has been replayed; refresh at most twice
-        var replayCount = 0
-        var prior: Response? = response.priorResponse
-        while (prior != null) {
-            replayCount++
-            prior = prior.priorResponse
-        }
-        if (replayCount >= 2) return null   // Give up and let the business layer log the user out on 401
-
-        val staleToken = response.request
-            .header("Authorization")
-            ?.removePrefix("Bearer ")
-        val freshToken = tokenStore.refreshIfStale(staleToken) ?: return null
-
-        // Derive from the original request to keep all existing headers such as Trace-Id and UA
-        return response.request.newBuilder()
-            .header("Authorization", "Bearer $freshToken")
-            .build()
-    }
-}
-```
-
-Correct version 2: funnel concurrency into `TokenStore` and use double-checked locking to guarantee the token is refreshed only once.
-
-```kotlin
-// Correct version 2: single-flight refresh so concurrent 401s hit the refresh endpoint only once
-class TokenStore(private val authApi: AuthApi) {
-
-    private val lock = Any()
-
-    @Volatile
-    private var cachedToken: String? = null
-
-    fun refreshIfStale(staleToken: String?): String? {
-        val current = cachedToken
-        // Someone else has already refreshed successfully: reuse it and avoid overwriting the new value
-        if (current != null && current != staleToken) return current
-
-        synchronized(lock) {
-            val again = cachedToken
-            if (again != null && again != staleToken) return again
-            // authApi uses a secondary client without an Authenticator to prevent recursive 401 refresh
-            return runCatching { authApi.refreshBlocking() }
-                .onSuccess { cachedToken = it }
-                .getOrNull()
-        }
-    }
-}
-
-val client = OkHttpClient.Builder()
-    .authenticator(TokenAuthenticator(tokenStore))
-    .build()
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Thinking 403 also enters the Authenticator | Only 401 and 407 trigger it; 403 is insufficient permission, so refreshing the Token has no effect |
-| Reading `response.body.string()` inside the Authenticator to debug | You can read it, but it blocks the calling thread and large responses consume memory; after you return non-null, OkHttp will `closeQuietly` the body |
-| Building the replay request with a brand-new `Request.Builder()` | This drops existing headers such as `Content-Type`, `Cookie`, and `Trace-Id`; you must derive from `response.request.newBuilder()` |
-| Reusing the same client with the Authenticator for the refresh request | If the refresh endpoint itself returns 401, it re-enters the Authenticator recursively until it hits the 21-request limit |
-| Assuming the Authenticator provides internal concurrency protection | Every 401 response triggers an independent callback, so you must lock inside TokenStore for concurrency |
-| Forgetting to leave a "give up" exit | Without a counter it will inevitably loop forever; at minimum check the `priorResponse` count and allow returning `null` |
-
-## 6. Self-Check List
-
-- [ ] Can state the Authenticator's trigger status codes (401 / 407) and explain why 403 does not trigger it.
-- [ ] Know that `MAX_FOLLOW_UPS = 21` is shared across the whole follow-up chain, and can count replays with `priorResponse`.
-- [ ] Can explain why the replay request must be derived from `response.request.newBuilder()` rather than a new `Request`.
-- [ ] Can write a single-flight refresh: concurrent 401s hit the refresh endpoint only once, and avoid refreshing with the same client.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Do not refresh on 403. Forbidden is not an invitation to obtain a new token. After a successful refresh, persist the new tokens before releasing the lock so waiting calls read a complete session.

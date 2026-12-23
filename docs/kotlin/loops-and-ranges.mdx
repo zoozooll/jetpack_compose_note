@@ -5,177 +5,55 @@ sidebar_label: "Loops & Ranges"
 description: "Explains the range objects produced by .., until, downTo, and step, what for-in compiles to, the boundaries of repeat and withIndex, and off-by-one and performance traps."
 ---
 
-# Loops and Ranges
+A **range** is a sequence of comparable values with a first value, a last value, and a step. Kotlin builds ranges with `..`, `until`, `downTo`, and `step`. A `for` loop walks a range, a progression, an array, or any type that provides an iterator.
 
-> Home entry: **Loops and Ranges — `for-in`, `..` / `until` / `downTo` / `step`, `repeat(n)`, indexed `withIndex()`**
+## Range objects from .., until, downTo, and step
 
-## 1. Key Takeaways
-
-1. `a..b` is a **closed range** (includes `b`), `a until b` is left-closed right-open (excludes `b`), `a downTo b` is a decreasing closed range, and `step n` changes the stride. `IntRange` / `IntProgression` are real objects, not syntactic sugar.
-2. When you use `for (i in 0 until n)` over an `IntRange`, the compiler optimizes it into a plain `int` counting loop, **without creating an iterator or boxing**; but fancy traversal other than `list.forEach { }` or `for (i in list.indices)` may introduce iterators or intermediate collections.
-3. `forEach` is an `inline` function, so inside it you can only `return` (non-local return, returning directly from the enclosing function); you **cannot use `break` / `continue`**. To exit a loop early you must use `for` or a `run` with a labeled return.
-
-## 2. How It Works
-
-### 2.1 Four Range Forms
-
-| Form | Range type | Values from `1` to `5` | Empty condition |
-| --- | --- | --- | --- |
-| `1..5` | `IntRange` | 1, 2, 3, 4, 5 | Empty when start is greater than end |
-| `1 until 5` | `IntRange` | 1, 2, 3, 4 | Empty when start is greater than or equal to end |
-| `5 downTo 1` | `IntProgression` | 5, 4, 3, 2, 1 | Empty when start is less than end |
-| `1..10 step 3` | `IntProgression` | 1, 4, 7, 10 | `step` must be greater than 0, otherwise `IllegalArgumentException` is thrown |
-
-Note the type difference between `..` and `until`: `..` returns `IntRange` (usable as a collection, e.g. `1..5 in 3`), while `step` and `downTo` return `IntProgression` (iterable only, and membership cannot be tested directly with `contains` — `IntProgression` does not implement `ClosedRange`).
-
-### 2.2 Common Index and Count APIs
-
-| API | Meaning | Value on an empty collection |
-| --- | --- | --- |
-| `list.indices` | Valid index range | `0..-1`; direct iteration does not enter the loop |
-| `list.lastIndex` | Last index | `-1` |
-| `array.size` | Length (not `length`) | `0` |
-| `repeat(n) { i -> }` | Executes n times, `i` starts from 0 | `n` must be non-negative; negative throws `IllegalArgumentException` |
-| `list.forEachIndexed { i, v -> }` | Traversal with index | Does not execute |
-| `list.withIndex()` | Returns a sequence of `IndexedValue` | Does not execute |
-| `for ((i, v) in list.withIndex())` | Destructured access | Does not execute |
-
-`for (i in 0..list.size)` is the classic off-by-one mistake: `size` itself is not a valid index; you must use `0..lastIndex` or `0 until size`.
-
-### 2.3 What for-in Actually Compiles To
-
-`for (i in collection)` has no dedicated syntax in Kotlin; the compiler expands it by convention:
-
-- When there is an `iterator()` extension or member → generates an `Iterator` loop with `hasNext()` / `next()`;
-- When iterating an `IntRange` / `IntProgression` and only using `i` → optimized into an `int` counting loop with no object allocation;
-- When iterating an array → generates an indexed loop based on `size`; `for (e in array)` does not box either.
-
-So "the `for` loop is slower than `forEach`" is wrong: both are equivalent after inlining; the difference is only whether `break` / `continue` is available and whether local returns are possible.
-
-### 2.4 Remaining Uses for while and do-while
-
-Use `while` only for cases `for-in` cannot cover: reading a stream until `-1`, pointer-style binary search, conditional waiting in coroutines. `do-while` guarantees execution at least once, suitable for parsing loops that "fetch once, then check".
-
-## 3. Execution Flowchart
-
-```mermaid
-flowchart TD
-    A["Need to traverse some data"] --> B{"Is the exact count known?"}
-    B -- "Yes, and independent of the count" --> C["Use repeat n"]
-    B -- "Yes, but index is needed" --> D["Use for with indices or until"]
-    B -- "No, depends on a condition" --> E["Use while or do-while"]
-    B -- "Traversing a collection" --> F{"Is the index needed?"}
-    F -- "Yes" --> G["forEachIndexed or withIndex destructuring"]
-    F -- "No" --> H["for over elements or forEach"]
-    G --> I{"Need break inside the loop?"}
-    H --> I
-    I -- "Yes" --> J["Switch to a for loop, because lambda cannot use break"]
-    I -- "No" --> K["Keep the inline form, no extra overhead"]
-    C --> K
-    D --> I
-```
-
-## 4. Code: From Problematic to Correct
-
-The anti-patterns cover three high-frequency mistakes: `0..list.size` going out of bounds, `step` with 0 crashing, and writing `break` inside `forEach` (does not compile, so it gets replaced by an exception or a flag).
+`start..end` produces an inclusive range: both ends belong to the sequence. `until` excludes the end. `downTo` walks downward. `step` sets the distance between successive values:
 
 ```kotlin
-fun scanBad(items: List<Item>, pages: Int) {
-    // Anti-pattern 1: ..size accesses one index too many; the last i is guaranteed out of bounds
-    for (i in 0..items.size) {
-        println(items[i].name)
-    }
+1..5            // 1, 2, 3, 4, 5
+1 until 5       // 1, 2, 3, 4
+5 downTo 1      // 5, 4, 3, 2, 1
+1..9 step 2     // 1, 3, 5, 7, 9
+```
 
-    // Anti-pattern 2: step must be greater than 0; passing 0 throws IllegalArgumentException immediately
-    for (i in 0..100 step 0) {
-        println(i)
-    }
+For `Int`, `Long`, and `Char`, these operators produce a **progression**. A progression stores the bounds and the step. It does not allocate a list of every element. `step` must be a positive number. Reverse a sequence with `downTo`, then apply `step` if needed. An empty range, such as `1..0` or `0 until 0`, is valid and yields no values.
 
-    // Anti-pattern 3: forEach is an inline function; the lambda cannot use break / continue,
-    // so early exit can only be simulated with an extra flag: poor readability, and it still traverses all elements
-    var found = false
-    items.forEach {
-        if (!found && it.id == 42) found = true
-    }
+## What for-in compiles to
+
+`for (item in values)` is not one bytecode shape. The compiler chooses a form from the type on the right of `in`.
+
+For an integer progression, the loop typically becomes a counter, a comparison, and an increment. No iterator object is created. For an array, the compiler also uses an indexed loop. For a `List` or other `Iterable`, the loop compiles to `iterator()`, then repeated `hasNext()` and `next()` calls.
+
+```kotlin
+for (i in 0 until items.size) {
+    println(items[i])
+}
+for (item in items) {
+    println(item)
 }
 ```
 
-Pattern 1: use `indices` / `until` to fix boundaries, and `step` to express sampling intervals.
+Prefer iterating the collection when the index is unused. Use an index loop when the position itself is required.
 
-```kotlin
-fun scan(items: List<Item>) {
-    // indices is exactly 0..lastIndex; an empty list never enters the loop, naturally safe
-    for (i in items.indices) {
-        println(items[i].name)
-    }
+## Boundaries of repeat and withIndex
 
-    // until is left-closed right-open, semantically "length", harder to get wrong than ..size-1
-    for (i in 0 until items.size) {
-        println(items[i].name)
-    }
+`repeat(times) { index -> ... }` runs the block `times` times. The index starts at `0` and stops before `times`. `repeat` is an inline function. It does not walk a collection and does not create a range object for the counted loop. A negative or zero count runs the block zero times. Use `repeat` for a counted action. Use `for` when the source is a collection or a range with custom bounds.
 
-    // Sample every 10 items; step must be positive
-    for (i in 0 until items.size step 10) {
-        println(items[i].name)
-    }
-}
-```
+`withIndex()` pairs each element with its index as an `IndexedValue`. It is defined for arrays, iterables, sequences, and character sequences. The index always starts at `0` and increases by one per element. It does not follow a custom range that built the collection. `withIndex()` is the usual choice when both the position and the value are needed.
 
-Pattern 2: when early exit is needed, use `for` + a label, or operators like `firstOrNull`.
+## Off-by-one and performance traps
 
-```kotlin
-fun findFirst(items: List<Item>, id: Int): Item? {
-    for (item in items) {
-        if (item.id == id) return item    // return works in a normal for loop; stops on hit
-    }
-    return null
-}
+The usual index range is `0 until list.size`, or `list.indices`. `0..list.size` includes `list.size` and throws on access. `0..list.lastIndex` is correct when the list may be empty, because `lastIndex` is `-1` for an empty list and `0..-1` is empty.
 
-// Operator style is more declarative; internally it also scans linearly but stops on a hit
-fun findFirstOp(items: List<Item>, id: Int): Item? =
-    items.firstOrNull { it.id == id }
-```
+A `step` that skips the intended last value is another off-by-one source. Inclusive `..` and exclusive `until` are easy to mix up when the end is a size rather than a last index.
 
-Pattern 3: typical uses of `repeat` and `withIndex`, plus decreasing traversal with `downTo`.
+Performance notes:
 
-```kotlin
-fun printLayout(rows: List<String>) {
-    // Use repeat when only "how many times" matters and no semantic index is needed
-    repeat(3) { attempt ->
-        println("Attempt ${attempt + 1}")
-    }
+- Integer loops over progressions are cheap and allocate no iterator.
+- Indexed access on `ArrayList` is constant time. Indexed access on `LinkedList` walks from an end. Prefer `for (item in list)` unless the index is required.
+- `withIndex()` creates an `IndexedValue` per element unless the compiler optimizes the loop. Use it when both values are needed.
+- `toList()` on a range allocates every element. Keep the progression if you only need to iterate.
 
-    // withIndex returns IndexedValue, directly destructurable into index and element
-    for ((index, row) in rows.withIndex()) {
-        println("$index: $row")
-    }
-
-    // Reverse traversal, equivalent to for (i = rows.lastIndex; i >= 0; i--)
-    for (i in rows.lastIndex downTo 0) {
-        println(rows[i])
-    }
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Fact |
-| --- | --- |
-| `0..list.size` traverses everything | It is a closed range with one extra out-of-bounds index; use `indices` or `until size` |
-| `forEach` allows `break` | Lambdas have no `break`; only a non-local `return` back to the enclosing function |
-| `forEach` is slower than `for` | Both expand after inlining and are performance-equivalent; the difference is control-flow capability |
-| `downTo` can also test membership with `in` | `IntProgression` is not a `ClosedRange`; `x in 5 downTo 1` does not compile |
-| `step` can be negative | `step` must be positive; for reverse order use `downTo` with a positive `step` |
-| `lastIndex` of an empty collection is 0 | For an empty collection `lastIndex` is `-1` and `indices` is `0..-1`; direct indexed access crashes |
-
-## 6. Self-Check Checklist
-
-- [ ] Can state the value sets and return type differences of `..`, `until`, `downTo`, and `step`.
-- [ ] Can explain why `for (i in 0 until n)` has no boxing or iterator overhead.
-- [ ] Know three viable ways to exit a `forEach` loop early and the cost of each.
-- [ ] Can state the values of `indices` and `lastIndex` for an empty collection and explain why `for (i in list.indices)` is safe for empty lists.
-
-## Further Reading
-
-- Back to section index [Kotlin Language Basics](/docs/kotlin)
-- Back to home overview [Knowledge Base](/)
+Use `until` for half-open index bounds. Use `..` when both endpoints belong in the sequence. Check the last included value whenever `step` or a size-based end is involved.

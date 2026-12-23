@@ -5,168 +5,54 @@ sidebar_label: "Generics & Variance"
 description: "This guide explains the producer/consumer semantics of declaration-site variance out / in, the read safety of star projections *, and why inline reified can bypass type erasure."
 ---
 
-# Generics & Variance
+A **generic type** takes a type argument, as in `List<String>`. By default Kotlin generics are **invariant**: `List<Cat>` is not a subtype of `List<Animal>`, even though `Cat` is a subtype of `Animal`. **Variance** allows a safe substitution when the type only produces values or only consumes them.
 
-> Home entry: **Generics & Variance — out / in, star projection *, where multiple bounds, reified generics**
+## Declaration-site `out` and `in`
 
-## 1. Core Conclusions
+**Declaration-site variance** marks the type parameter on the class or interface itself. `out` means the parameter is **covariant**. `in` means it is **contravariant**.
 
-1. `out T` (covariance) means `T` appears only in **output positions** (return values), while `in T` (contravariance) means it appears only in **input positions** (parameters). Kotlin annotates variance at the **declaration site**, whereas Java writes `? extends` / `? super` at the use site.
-2. `List<out E>` is a read-only interface so it is covariant; `MutableList<E>` is both readable and writable so it is **invariant**. This explains why `MutableList<String>` cannot be assigned to `MutableList<Any>`.
-3. `reified` can only be used on `inline` functions: it **inlines the type argument into the bytecode**, enabling `is T`, `as T`, and `T::class.java` — all of which are unavailable in ordinary generics due to type erasure.
+`out T` is the producer case. The type may return `T` but must not accept `T` as an input, except in positions the compiler treats as safe. If `Source<Cat>` only produces cats, it is safe to use where `Source<Animal>` is expected, because every produced cat is an animal.
 
-## 2. How It Works
-
-### Three Kinds of Variance Semantics
-
-| Declaration | Semantics | Permitted operations | Assignment direction |
-| --- | --- | --- | --- |
-| `Box<T>` (invariant) | No variance | Read and write | Only `Box<T>` to `Box<T>` |
-| `Box<out T>` (covariant) | Producer | Read only (`T` appears in return values) | `Box<String>` → `Box<Any>` |
-| `Box<in T>` (contravariant) | Consumer | Write only (`T` appears in parameters) | `Box<Any>` → `Box<String>` |
-
-Intuition for covariant direction: `String` is a subtype of `Any`, so "a box that can only produce String" can also be viewed as "a box that produces Any"; conversely, "a box that can consume any Any" can of course also consume String.
-
-### Variance Examples in the Standard Library
-
-| Type | Variance | Reason |
-| --- | --- | --- |
-| `List<out E>` | Covariant | Read-only; only `get` returns `E` |
-| `MutableList<E>` | Invariant | Has both `add(e: E)` and `get(): E`, so reads and writes coexist |
-| `Comparable<in T>` | Contravariant | Only consumes `T`: `compareTo(other: T)` |
-| `Function1<in P1, out R>` | Contravariant parameter, covariant return | Parameters are inputs, return values are outputs |
-| `Array<T>` | Invariant | Readable and writable, and arrays perform runtime type checks on the JVM |
-
-### Star Projections * and where Multiple Bounds
-
-| Form | Meaning | What you can do |
-| --- | --- | --- |
-| `List<*>` | Element type unknown | Read only; elements read out have type `Any?` |
-| `MutableList<*>` | Element type unknown | Read only, **cannot `add`** (except passing `null`) |
-| `Function<*, String>` | Parameter unknown, returns `String` | Can only be used as "produces String" |
-| `fun <T> f(x: T) where T : Comparable<T>, T : Serializable` | Multiple upper bounds | `T` must satisfy both bounds |
-
-A star projection essentially means "there exists some type parameter, but I do not know what it is", so any API that takes `T` as input is unusable.
-
-### Why reified Can Bypass Erasure
-
-Ordinary generics are erased to `Object` on the JVM, so `fun <T> isType(x: Any) = x is T` fails to compile. Call sites of `inline fun <reified T>` are **inlined as a whole**, and the compiler substitutes the real `T` into the bytecode, so `is T` becomes a concrete `is String`.
-
-The cost: a `reified` function cannot be `open` / abstract, cannot be kept as a function reference (`::foo` cannot be taken), and inlining increases bytecode size. Reflection cannot access `reified` information — it only exists at the call site.
-
-## 3. Execution Flow Diagram
-
-```mermaid
-flowchart TD
-    A["Design a generic type Container T"] --> B{"Does T appear only in return values?"}
-    B -- "Yes" --> C["Declare as out T, becoming a producer"]
-    B -- "No" --> D{"Does T appear only in parameters?"}
-    D -- "Yes" --> E["Declare as in T, becoming a consumer"]
-    D -- "No" --> F["Both reads and writes: declare invariant"]
-    C --> G["Create an instance and call it"]
-    E --> G
-    F --> G
-    G --> H{"Need to check T's concrete type at runtime?"}
-    H -- "Yes" --> I["Change to inline fun with reified T"]
-    H -- "No" --> J["Plain generics are enough"]
-    I --> K["Can use is T, as T, T::class.java"]
-```
-
-## 4. Code: From Problematic to Correct
-
-Bad example: wanting to check a generic type at runtime, writing `is T` directly in ordinary generics fails to compile, so you fall back to `Any` plus manual casts.
+`in T` is the consumer case. The type may accept `T` but must not expose `T` as a result. If `Consumer<Animal>` can accept any animal, it is safe to use where `Consumer<Cat>` is expected, because a cat is an animal the consumer already handles.
 
 ```kotlin
-// Bad: type erasure makes is T impossible to compile, forcing Any + casts where type safety relies on guessing
-fun <T> parse(raw: String): T {
-    @Suppress("UNCHECKED_CAST")
-    return raw as T          // no runtime check at all; wrong types pass just the same
+interface Source<out T> {
+    fun next(): T
 }
 
-fun main() {
-    // compiles, but ClassCastException is thrown at runtime only at the assignment, so the stack does not match the real mistake
-    val n: Int = parse("abc")
-}
-```
-
-Good example 1: express variance intent with `out` / `in`, so read-only containers can be safely upcast.
-
-```kotlin
-// Covariant: only produces T, so Producer<String> can be used as Producer<Any>
-interface Producer<out T> {
-    fun produce(): T
-    // fun consume(item: T)  // compile error: T appears in an input position, breaking covariance
-}
-
-// Contravariant: only consumes T, so Consumer<Any> can be used as Consumer<String>
 interface Consumer<in T> {
-    fun consume(item: T)
-}
-
-fun useProducer(p: Producer<Any>) = p.produce()
-fun useConsumer(c: Consumer<String>) = c.consume("hello")
-
-fun main() {
-    val stringProducer: Producer<String> = object : Producer<String> {
-        override fun produce(): String = "data"
-    }
-    useProducer(stringProducer)          // covariant: String can be used as Any
-
-    val anyConsumer: Consumer<Any> = object : Consumer<Any> {
-        override fun consume(item: Any) = println(item)
-    }
-    useConsumer(anyConsumer)             // contravariant: if it can consume Any, it can certainly consume String
+    fun accept(value: T)
 }
 ```
 
-Good example 2: `reified` enables type-safe casting and filtering, and `where` constrains multiple upper bounds.
+A type that both returns and accepts `T`, such as `MutableList<T>`, stays invariant. Covariance would let a caller insert a dog into a list of cats through an `Animal` view.
+
+## Read safety of the star projection `*`
+
+A **star projection** writes `*` in place of an unknown type argument. `List<*>` means “a list of some unknown type.” It is equivalent to `List<out Any?>` for a covariant parameter.
+
+Reading is safe. Every element is at least `Any?`, so the compiler lets you take values out as `Any?`. Writing is restricted. The compiler cannot know whether the unknown type is `String`, `Int`, or something else, so you cannot add an arbitrary value to `MutableList<*>`. The only value you may add to a star-projected mutable list is `null`, and only when the list accepts nulls.
 
 ```kotlin
-// reified: after inline expansion the type argument is baked into the bytecode, so is T works
-inline fun <reified T> Any?.castOrNull(): T? = this as? T
-
-inline fun <reified T> List<Any>.filterIsInstance(): List<T> =
-    filter { it is T }.map { it as T }
-
-fun main() {
-    val items: List<Any> = listOf("a", 1, "b", 2)
-    val strings: List<String> = items.filterIsInstance<String>()   // keep only strings
-    println(strings)
-
-    val num: Int? = "123".castOrNull<Int>()      // null: type mismatch, but no exception thrown
-    println(num)
-}
-
-// where: multiple upper bounds; T must be both comparable and serializable
-fun <T> findMax(items: List<T>): T?
-        where T : Comparable<T>, T : java.io.Serializable =
-    items.maxOrNull()
-
-// Star projection: for read-only scenarios, express "I do not care about the element type"
 fun printAll(items: List<*>) {
-    items.forEach { println(it) }   // the type of it is Any?
-    // items.add(...) is unavailable because the real element type is unknown
+    for (item in items) {
+        println(item) // item is Any?
+    }
 }
 ```
 
-## 5. Common Pitfalls
+Use `*` when the code only needs to read, or when the exact argument is irrelevant. Use a concrete type argument when the code must write typed values.
 
-| Misconception | Reality |
-| --- | --- |
-| `out` can be added to parameters freely | The compiler reports an error: `T` cannot be declared `out` when it appears in an `in` position; this is the core constraint of variance safety |
-| `MutableList<String>` can be passed to `MutableList<Any>` | Invariant types do not allow it; for read-only scenarios declare the parameter as `List<Any>`, which is covariant |
-| Elements of a star projection `List<*>` can be used as concrete types | They read out as `Any?` and cannot be written; only type-agnostic methods like `size` and `isEmpty` are usable |
-| `reified` can be written on ordinary functions or classes | It only works on `inline` functions; classes and abstract members are unsupported |
-| `reified T` can be obtained via reflection at runtime | Type information only exists at the inlined call site; reflection cannot obtain the generic argument |
-| `where` can only declare one constraint | `where T : A, T : B` supports multiple; with only one upper bound, `T : A` is simpler |
+## Why `inline` `reified` bypasses type erasure
 
-## 6. Self-Check Checklist
+On the JVM, generic type arguments are **erased** at runtime. A `List<String>` and a `List<Int>` share the same runtime class. Ordinary generic functions therefore cannot write `value is T` or `T::class`.
 
-- [ ] Can explain why `List<out E>` is covariant while `MutableList<E>` is invariant.
-- [ ] Can state whether `in` and `out` correspond to "parameter position" or "return position", with standard library examples.
-- [ ] Can explain why star projection `*` is read-only and what type is read out.
-- [ ] Can write an `inline fun <reified T>` that performs an `is T` check, and explain why it bypasses type erasure.
+An `inline` function copies its body into each call site. A `reified` type parameter is allowed only on an inline function. At the call site the compiler knows the actual type argument and substitutes it into the inlined body. The check `value is T` becomes a check against that concrete type, such as `value is String`.
 
-## Further Reading
+```kotlin
+inline fun <reified T> Any?.isA(): Boolean = this is T
 
-- Back to [Knowledge Base overview](/docs/)
+val matches = "text".isA<String>()
+```
+
+Reification restores the type that the call site supplied. Nested arguments remain erased: a runtime test that a value is a `List<String>` still cannot inspect the `String` argument. Use `reified` for checks and class literals of the type parameter itself.

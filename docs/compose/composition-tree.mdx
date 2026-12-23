@@ -5,169 +5,54 @@ sidebar_label: "Composition & Composition Tree"
 description: "Composition is a tree produced by composable calls, with nodes stored in the slot table; CompositionLocal is the mechanism for passing values implicitly down this tree."
 ---
 
-# Composition & Composition Tree
+A composition is the in-memory UI tree that Compose builds by executing composable functions. Each call can emit layout nodes or invoke other composables, so the result is hierarchical. The runtime stores that hierarchy in a slot table, a linear record of groups and remembered values in call order. CompositionLocal is the API that publishes a value on this tree so descendants can read it without an explicit parameter on every intermediate function.
 
-> Home entry: **Composition & Composition Tree — Composition lifecycle, implicit value passing with CompositionLocal**
+## A tree produced by composable calls
 
-## 1. Core Conclusions
+Composition starts at a root composable, usually `setContent` on a Compose host. That function calls children, and those children call further children. The call graph is a tree: one parent, many descendants, and a unique path from the root to each call site.
 
-1. **Composition is a runtime data structure, not a class inheritance relationship in source code**: every composable call occupies a group in the slot table (slot table), and the nesting relationships among groups form the "composition tree". The UI tree (LayoutNode) is the output produced by the composition tree; the two are not the same tree.
-2. Composition nodes have a three-stage lifecycle: **entering composition (first execution) → recomposing due to state changes → leaving composition (dispose)**. The cancellation timing of `DisposableEffect`, `LaunchedEffect`, and `rememberCoroutineScope` is entirely bound to the moment of "leaving composition".
-3. `CompositionLocal` is an implicit channel that passes values **down** the composition tree; it can only be read by descendants, cannot flow back up, and does not trigger parameter comparison. It is suited to environment values that "the whole subtree needs, but explicit passing layer by layer would pollute signatures", and is not a substitute for global singletons.
-
-## 2. How It Works
-
-### 2.1 The relationship among the three trees
-
-| Tree | Maintained by | Node contents | Readers/writers |
-| --- | --- | --- | --- |
-| Composition tree / slot table | `Composer` + `SlotTable` | groups, `remember` values, parameter snapshots | Compose runtime |
-| Layout tree | `LayoutNode` | measurement results, positions, draw commands | Layout and draw phases |
-| Semantics tree | `SemanticsNode` | accessibility labels, test matching information | Accessibility services, UI tests |
-
-Invalidating the composition tree drives updates to the layout tree, but conversely layout tree changes (such as scrolling) can trigger only drawing without returning to the composition phase. Understanding this is what explains why "the list does not recompose as a whole while scrolling".
-
-### 2.2 Composition lifecycle hooks
-
-| Moment | Trigger | Typical use |
-| --- | --- | --- |
-| Entering composition | First execution reaching the group | Register listeners, start coroutines, initialize `remember` |
-| Recomposition | A read State changes | Recompute descriptions, update parameters |
-| Leaving composition | The group is removed from the tree, or the host is destroyed | Unregister listeners, cancel coroutines, release resources |
-
-The cleanup of `remember` via `RememberObserver.onForgotten`, coroutine cancellation for `LaunchedEffect`, and `onDispose` of `DisposableEffect` all happen in the "leaving composition" stage.
-
-### 2.3 The two kinds of CompositionLocal
-
-The difference between `compositionLocalOf` and `staticCompositionLocalOf` lies in **the invalidation scope when the value changes**, which is the key to choosing between them.
-
-| Aspect | `compositionLocalOf` | `staticCompositionLocalOf` |
-| --- | --- | --- |
-| Invalidation scope when the value changes | Only recomposes **composables that read the value** | Recomputes the **entire subtree** of the `CompositionLocalProvider` |
-| Runtime overhead | Must record every read site; extra bookkeeping cost | No read tracking; reads are extremely fast |
-| Use cases | Local environment values that change, such as current language or user preferences | Mostly static global environment, such as `LocalContext`, `LocalDensity` |
-| How to read | `LocalX.current` | `LocalX.current` |
-| Default value strategy | Usually `error("not provided")` to force explicit provision | Can provide a sensible default |
-
-`LocalContext`, `LocalDensity`, and `LocalLayoutDirection` are all `staticCompositionLocalOf`; values that can be overridden by theme layers, such as `LocalContentColor` and `LocalTextStyle`, are mostly `compositionLocalOf`.
-
-## 3. Execution Flow
-
-```mermaid
-sequenceDiagram
-    participant E as setContent entry
-    participant R as Recomposer
-    participant C as Composer and slot table
-    participant N as LayoutNode tree
-    E->>R: Submit initial composition
-    R->>C: Execute composables, write groups and remember values
-    C->>N: Produce UI description and generate layout nodes
-    N-->>R: First frame complete
-    R->>C: State changes, mark the corresponding group invalid
-    C->>C: Re-run only invalidated groups, skip the rest
-    C->>N: Diff and update layout nodes
-    R->>C: Node removed, triggering leaving composition
-    C->>C: Run onForgotten and onDispose, cancel coroutines
-```
-
-## 4. Code: From Problematic to Correct
-
-The counterexamples below demonstrate two extremes: passing parameters manually layer by layer, which pollutes signatures, and faking implicit passing with a global singleton.
+The tree is positional. The same composable invoked in two places produces two independent nodes. Identity follows call location and optional keys, not object identity of the function itself.
 
 ```kotlin
-// Counterexample 1: environment values passed down layer by layer, forcing intermediate layers to accept parameters they never use
 @Composable
-fun AppBad(theme: AppTheme, density: Density, user: User) {
-    LevelOne(theme, density, user)
-}
-
-@Composable
-fun LevelOne(theme: AppTheme, density: Density, user: User) {
-    LevelTwo(theme, density, user)      // Just passing through; forced to forward
-}
-
-@Composable
-fun LevelTwo(theme: AppTheme, density: Density, user: User) {
-    Text("Hello, ${user.name}", color = theme.primary)
-}
-
-// Counterexample 2: a global mutable singleton instead of composition scope; cannot vary by subtree, and cannot clean up automatically when leaving
-object GlobalUserHolder {
-    var current: User = User("Not signed in")
-}
-```
-
-The correct approach is to provide unchanging environment values with `staticCompositionLocalOf`, changing environment values with `compositionLocalOf`, and wrap everything in a single `CompositionLocalProvider` at the entry point.
-
-```kotlin
-// Correct example 1: declare two CompositionLocals, choosing the implementation by whether the value changes often
-// User info is mostly static and read frequently -> static, zero-cost reads
-val LocalCurrentUser = staticCompositionLocalOf<User> {
-    error("LocalCurrentUser was not provided; use CompositionLocalProvider at the root")
-}
-
-// Accent color changes with the theme -> dynamic, invalidates only readers
-val LocalAccentColor = compositionLocalOf { Color.Blue }
-
-@Composable
-fun AppRoot(user: User, accent: Color, content: @Composable () -> Unit) {
-    CompositionLocalProvider(
-        LocalCurrentUser provides user,
-        LocalAccentColor provides accent,
-    ) {
-        content()
+fun ProfileScreen(name: String) {
+    Column {
+        Text(text = name)
+        Text(text = "Member")
     }
 }
-
-// Intermediate layers no longer need to forward any environment parameters
-@Composable
-fun LevelTwo() {
-    val user = LocalCurrentUser.current        // Reading subscribes
-    val accent = LocalAccentColor.current
-    Text(text = "Hello, ${user.name}", color = accent)
-}
 ```
 
-Now look at the correct use of the composition lifecycle: write "register on enter, unregister on leave" as a pair, and rely on the key of `DisposableEffect` to guarantee paired execution.
+`ProfileScreen` is the parent of `Column`, and `Column` is the parent of both `Text` calls.
+
+## Nodes stored in the slot table
+
+The slot table records groups, remembered slots, and emitted nodes in the order the composer visits them. During recomposition the runtime walks the same order, reuses slots that still match, and inserts or removes slots when the structure changes.
+
+`remember` reads and writes a slot bound to the current call site. If the call site moves without a key, the slot can be associated with a different logical item. Keys on list items and on `key` blocks keep slot identity stable when order changes.
+
+The slot table is an implementation detail of composition, not a public tree API. Application code should treat composition as call-site identity plus remembered values, and leave table layout to the runtime.
+
+## CompositionLocal for implicit passing
+
+`CompositionLocal` carries a value down the composition tree. A parent provides a value with `CompositionLocalProvider`. A descendant reads `LocalSomething.current`. Intermediate composables do not need a matching parameter.
+
+`compositionLocalOf` notifies readers when the provided value changes. `staticCompositionLocalOf` is cheaper to read and is intended for values that rarely change, such as a theme object that is replaced as a whole. Material3 already publishes locals such as `LocalContentColor`.
 
 ```kotlin
-// Correct example 2: listener registration and unregistration bound to the composition lifecycle
+val LocalUserName = compositionLocalOf { "Guest" }
+
 @Composable
-fun ConnectivityBanner(manager: ConnectivityManager, onOffline: () -> Unit) {
-    // When the key changes or composition is left, onDispose runs first
-    DisposableEffect(manager) {
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onLost(network: Network) = onOffline()
-        }
-        manager.registerDefaultNetworkCallback(callback)
-        onDispose {
-            // Always runs when leaving composition, preventing callbacks from leaking into a destroyed screen
-            manager.unregisterNetworkCallback(callback)
-        }
+fun Greeting() {
+    Text(text = "Hello, ${LocalUserName.current}")
+}
+
+@Composable
+fun App() {
+    CompositionLocalProvider(LocalUserName provides "Ada") {
+        Greeting()
     }
-    // Here you only describe the UI; registration logic does not belong here
-    Text(text = "Monitoring network status")
 }
 ```
 
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| "The composition tree is the View tree" | The composition tree is the group structure in the slot table; the View tree only appears in `AndroidView` interop, and their hierarchies do not correspond |
-| "`CompositionLocal` is a global variable readable anywhere" | It is only valid inside the subtree of `CompositionLocalProvider`; reading outside it yields the default value or throws |
-| "`staticCompositionLocalOf` is faster, so use it for everything" | When its value changes it recomposes the whole subtree, so it costs more for dynamic values |
-| "Changing a `compositionLocalOf` value only affects the line that reads it" | The innermost recomposition scope containing the read site is invalidated; the granularity depends on where the read happens |
-| "Using `CompositionLocal` to pass ViewModel is convenient" | It hides dependencies, and tests must manually set up a Provider; prefer explicit parameters or dependency injection |
-| "A `remember` value follows the composable function" | It follows the **call site**; multiple calls to the same function in a list have independent state, and `key` determines identity |
-
-## 6. Self-Check List
-
-- [ ] You can explain that the composition tree and the layout tree are two different trees, and give an example where changing only draw parameters avoids returning to composition.
-- [ ] You can list the three stages of a composition node's lifecycle and point out exactly when `onDispose` runs.
-- [ ] You can choose between `compositionLocalOf` and `staticCompositionLocalOf` based on "does the value change often", and explain the difference in invalidation scope.
-- [ ] You can judge whether a `CompositionLocal` is being misused, and propose explicit parameters or dependency injection as alternatives.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Use CompositionLocal for cross-cutting values such as theme, layout direction, or a screen-level dependency. Prefer explicit parameters for data that belongs to one component, so the call site still shows where the value comes from.

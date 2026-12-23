@@ -5,192 +5,63 @@ sidebar_label: "Window Insets"
 description: "From setDecorFitsSystemWindows to enableEdgeToEdge, handling status bars, navigation bars, the keyboard, and foldables with safeDrawingPadding, imePadding, and consumeWindowInsets."
 ---
 
-# Window Insets
+Edge-to-edge draws the app behind the status bar, navigation bar, and display cutout. Older code used `WindowCompat.setDecorFitsSystemWindows(window, false)`. Current activities call `enableEdgeToEdge()`. Content then insets itself with `WindowInsets` modifiers, including `safeDrawingPadding`, `imePadding`, and `consumeWindowInsets`.
 
-> Overview entry: **Window Insets — WindowInsets, safeDrawingPadding, edge-to-edge, and foldable avoidance**
+## From setDecorFitsSystemWindows to enableEdgeToEdge
 
-## 1. Core Conclusions
+`setDecorFitsSystemWindows(window, true)` asked the window to fit system bars, so the layout stayed inside the bars. Edge-to-edge sets that fitting to false and lets the window fill the screen. `enableEdgeToEdge()` in `androidx.activity` applies that setup, including transparent system bars where the platform allows it. After that call, Compose receives inset values and the layout must apply padding itself.
 
-1. Edge-to-edge is the default direction (mandatory from Android 15 / targetSdk 35), and layouts extend beneath the status bar and navigation bar, so you **must** inset your content yourself with `WindowInsets`. The entry point is `enableEdgeToEdge()`, not hand-written `systemUiVisibility`.
-2. Which modifier to use depends on where you need to inset: for the whole safe area use `Modifier.safeDrawingPadding()`; for the status bar only use `statusBarsPadding()`; for the keyboard only use `imePadding()`. **Don't stack multiple insets modifiers on the same layer**, or the padding will accumulate.
-3. Insets marked as consumed with `consumeWindowInsets` won't cause children to inset again when they call `windowInsetsPadding`. `Scaffold`'s `contentWindowInsets` parameter does exactly this; understanding it is how you avoid "an extra strip of blank space".
+Hard-coded values such as `padding(top = 24.dp)` fail on devices with different status-bar heights, cutouts, or gesture navigation. Read the live `WindowInsets` instead.
 
-## 2. How It Works
+## Status bars, navigation bars, the keyboard, and foldables
 
-### 2.1 Relationship between system bars, the safe area, and the keyboard
+`WindowInsets.statusBars` covers the status bar. `WindowInsets.navigationBars` covers the navigation bar. `WindowInsets.systemBars` combines those bars. `WindowInsets.ime` is the keyboard. `WindowInsets.displayCutout` covers notches and punch holes. `WindowInsets.safeDrawing` combines system bars, the IME, and the display cutout, which is the usual safe area for visible, tappable content.
 
-| Insets type | Coverage | Typical use |
-| --- | --- | --- |
-| `statusBars` | Top status bar | Shift top bar content down |
-| `navigationBars` | Bottom or side navigation bar | Avoidance for bottom bars and floating buttons |
-| `systemBars` | Status bar + navigation bar | Padding for regular screens |
-| `safeDrawing` | `systemBars` + `ime` + `displayCutout` | The area where content must be visible and tappable |
-| `displayCutout` | Punch holes, notches | Avoidance on landscape full-screen pages |
-| `ime` | Soft keyboard height | Push content up on input screens |
-| `systemGestures` | System gesture hot zones | Edge padding for side drawers |
-| `tappableElement` | System tappable element area | A few three-button navigation scenarios |
-| `safeContent` | `safeDrawing` minus gesture areas | Reading-oriented content |
+`Modifier.safeDrawingPadding()` pads for `safeDrawing`. `Modifier.statusBarsPadding()`, `navigationBarsPadding()`, and `imePadding()` pad for one inset type. `Modifier.windowInsetsPadding(insets)` pads for a chosen `WindowInsets` value. These padding modifiers also consume the insets they apply, so children do not pad for the same inset again.
 
-How to remember it: `safeDrawing` ensures "visible and tappable", `safeContent` more conservatively avoids gesture hot zones, and `systemBars` covers only the system bars themselves.
+On a foldable, `FoldingFeature` from `androidx.window.layout` reports hinge bounds, orientation, and `isSeparating`. When the hinge separates the window, split content around `FoldingFeature.bounds` and still apply safe drawing and IME padding in each pane.
 
-### 2.2 Modifiers and consumption semantics
+## consumeWindowInsets and avoiding double padding
 
-| API | Purpose | Consumes? |
-| --- | --- | --- |
-| `Modifier.windowInsetsPadding(insets)` | Adds padding for the specified insets | Yes |
-| `Modifier.safeDrawingPadding()` | Equivalent to `windowInsetsPadding(WindowInsets.safeDrawing)` | Yes |
-| `Modifier.statusBarsPadding()` / `navigationBarsPadding()` / `imePadding()` | Single-item shortcuts | Yes |
-| `Modifier.consumeWindowInsets(insets)` | Marks as consumed only, adds no padding | Yes |
-| `WindowInsets.asPaddingValues()` | Converts to `PaddingValues` for list content offset | No |
-| `Scaffold(contentWindowInsets = ...)` | Decides which insets Scaffold consumes internally | Yes |
+`Modifier.consumeWindowInsets` marks insets as already handled without adding padding. `Scaffold` consumes `contentWindowInsets` and passes the resulting `PaddingValues` to `content`. Apply that padding once, then call `consumeWindowInsets(innerPadding)` if children might also call `safeDrawingPadding` or `imePadding`.
 
-`asPaddingValues()` doesn't consume, which is crucial: `LazyColumn(contentPadding = insets.asPaddingValues())` leaves space after the content scrolls to the bottom without affecting the background filling the screen.
-
-### 2.3 Why an "extra layer of blank space" appears
-
-`Scaffold` defaults to `contentWindowInsets = ScaffoldDefaults.contentWindowInsets` (equal to `safeDrawing`). If you also add `safeDrawingPadding()` to the root container inside `content`, both places inset, and visually you get an extra status-bar's worth of space. The right approach is to pick one: either rely on Scaffold, or call `consumeWindowInsets(paddingValues)` inside content before handling it yourself.
-
-### 2.4 The extra dimension on foldables
-
-Foldables aren't just about "where you can't place content", but also "which seam you can't cross". Jetpack WindowManager's `FoldingFeature` provides `orientation`, `state`, and `isSeparating`: when `HALF_OPENED` and `isSeparating`, content should be split into top/bottom or left/right panes; when `FLAT`, treat it as a normal tablet. A common implementation is collecting `WindowLayoutInfo` and converting `FoldingFeature.bounds` into avoidance areas in the layout.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Activity starts, calls enableEdgeToEdge"] --> B["Window fills the screen, content extends beneath the system bars"]
-    B --> C["Compose root layout receives WindowInsets values"]
-    C --> D{"Has Scaffold already consumed the insets?"}
-    D -- "Yes" --> E["content gets PaddingValues; the background can extend under the bars"]
-    D -- "No" --> F["Call safeDrawingPadding and similar methods yourself"]
-    E --> G{"Is the keyboard shown?"}
-    F --> G
-    G -- "Yes" --> H["imePadding moves content up, or imeNestedScroll participates in nested scrolling"]
-    G -- "No" --> I["Keep the current layout"]
-    H --> J{"Is there a separating fold hinge?"}
-    I --> J
-    J -- "Yes" --> K["Split the layout by FoldingFeature.bounds"]
-    J -- "No" --> L["Render a single-column layout"]
-```
-
-## 4. Code: From Problematic to Correct
-
-The counter-example uses a hard-coded status bar height and `fitsSystemWindows`, which misaligns on other devices, and the input field is covered when the keyboard appears.
+`WindowInsets.asPaddingValues()` converts insets for `LazyColumn.contentPadding`. Conversion does not consume, so pair it with `consumeWindowInsets` when children should not inset again. Stacking `safeDrawingPadding` on a parent and a child produces a double gap. Apply each inset at one layer.
 
 ```kotlin
-// Counter-example: hard-coded height + stacked insets on multiple layers
-@Composable
-fun BadLoginScreen() {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(top = 24.dp)          // Guessed status bar height; misaligned on notched screens
-            .safeDrawingPadding()          // Stacks with the line above, adding yet more blank space
-            .imePadding(),                 // Outer layer insets, inner layer insets again
-    ) {
-        TextField(value = "", onValueChange = {})
-        Spacer(Modifier.height(200.dp))
-        Button(onClick = {}) { Text("Sign in") } // Completely covered when the keyboard appears
-    }
-}
-```
-
-Correct example 1 lets Scaffold consume the insets uniformly, with the input area handling the keyboard separately.
-
-```kotlin
-// Correct example 1: Scaffold handles the system bars; the content area only handles the keyboard
 @Composable
 fun LoginScreen() {
     Scaffold(
-        // Explicitly declare that Scaffold consumes the safe area, so content doesn't inset again
         contentWindowInsets = WindowInsets.safeDrawing,
         topBar = { TopAppBar(title = { Text("Sign in") }) },
     ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)     // Already includes status bar and navigation bar
-                .consumeWindowInsets(innerPadding) // Mark as consumed so children don't inset again
-                .imePadding()              // Only the keyboard is left to handle
+                .padding(innerPadding)
+                .consumeWindowInsets(innerPadding)
+                .imePadding()
                 .verticalScroll(rememberScrollState()),
         ) {
             TextField(value = "", onValueChange = {})
-            Spacer(Modifier.height(120.dp))
             Button(onClick = {}) { Text("Sign in") }
         }
     }
 }
 ```
 
-Correct example 2 insets only the content while letting the background fill the screen, using `asPaddingValues()` without consuming.
-
 ```kotlin
-// Correct example 2: background fills the screen, list content leaves room for the safe area itself
 @Composable
 fun FeedScreen(items: List<String>) {
     val insets = WindowInsets.safeDrawing
-
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background) // Background reaches the screen edges
             .consumeWindowInsets(insets),
-        // Use PaddingValues for content offset; when scrolled to the bottom it still leaves space and isn't clipped
         contentPadding = insets.asPaddingValues(),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         items(items, key = { it }) { Text(it) }
     }
 }
 ```
 
-Correct example 3 reads `FoldingFeature` on a foldable and splits the layout along the separating hinge.
-
-```kotlin
-// Correct example 3: foldable avoidance — split at the separating fold into two panes
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-fun FoldAwareContent(activity: Activity, left: @Composable () -> Unit, right: @Composable () -> Unit) {
-    val context = LocalContext.current
-    // Collect window layout info; automatically re-emits on configuration changes
-    val layoutInfo by remember(activity) {
-        WindowInfoTracker.getOrCreate(context).windowLayoutInfo(activity)
-    }.collectAsState(initial = WindowLayoutInfo(emptyList()))
-
-    val fold = layoutInfo.displayFeatures
-        .filterIsInstance<FoldingFeature>()
-        .firstOrNull { it.isSeparating }
-
-    if (fold != null && fold.orientation == FoldingFeature.Orientation.VERTICAL) {
-        Row(Modifier.fillMaxSize()) {
-            Box(Modifier.weight(1f)) { left() }
-            Spacer(Modifier.width(with(LocalDensity.current) { fold.bounds.width().toDp() }))
-            Box(Modifier.weight(1f)) { right() }
-        }
-    } else {
-        Column(Modifier.fillMaxSize()) { left(); right() }
-    }
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| "Hard-coding `padding(top = 24.dp)` is enough" | Status bar height varies with model, orientation, and notch; use dynamic values like `statusBarsPadding()` |
-| "Stacking multiple insets modifiers is safer" | Padding accumulates and produces an extra strip of blank space; use one per layer, or call `consumeWindowInsets` first |
-| "`Scaffold` already handles insets" | It only handles the `contentWindowInsets` it declares, and only for the `content` lambda; `topBar` still needs to inset itself |
-| "`imePadding` solves keyboard occlusion" | It only works when the container sits above the keyboard and doesn't participate in nested scrolling; scrollable lists should use `imeNestedScroll()` instead |
-| "`asPaddingValues` consumes insets" | It only converts, it doesn't consume; to avoid children insetting again, call `consumeWindowInsets` explicitly |
-| "targetSdk 35 can still opt out of edge-to-edge" | Since Android 15 it's enforced for large screens and targetSdk 35 apps; falling back via `setDecorFitsSystemWindows` isn't reliable |
-
-## 6. Self-Check Checklist
-
-- [ ] Can explain the coverage differences among `systemBars`, `safeDrawing`, and `safeContent`, and when to use each.
-- [ ] Can explain why adding `safeDrawingPadding()` inside `Scaffold`'s content produces extra blank space.
-- [ ] Can write the "background fills the screen, content insets" list pattern, and explain why the insets aren't consumed.
-- [ ] Know that foldables use `FoldingFeature.isSeparating` to decide whether to split the layout.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Call `enableEdgeToEdge()`, inset with `safeDrawingPadding` or a more specific padding modifier, add `imePadding` for the keyboard, and use `consumeWindowInsets` so nested layouts do not pad twice. On foldables, also keep content out of a separating hinge.

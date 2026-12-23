@@ -5,106 +5,24 @@ sidebar_label: "Scaffold"
 description: "Explains the responsibilities of each Scaffold slot, why innerPadding must be consumed, and the standard way Snackbar and FAB work together."
 ---
 
-# Scaffold
+`Scaffold` places page chrome in named slots and computes the padding the body must apply. The `content` lambda receives `innerPadding`, and that padding must be consumed or the body draws under the bars. A `Snackbar` and a floating action button share the scaffold: the FAB triggers work, and `SnackbarHostState` shows the result.
 
-> Home entry: **Scaffold — topBar / bottomBar / floatingActionButton / snackbarHost**
+## Responsibilities of each Scaffold slot
 
-## 1. Core Conclusions
+`topBar` holds the top app bar. `bottomBar` holds a `NavigationBar` or `BottomAppBar`. `floatingActionButton` holds the FAB, positioned by `floatingActionButtonPosition`. `snackbarHost` holds `SnackbarHost`. `containerColor` and `contentColor` set the page background and default content color. `contentWindowInsets` chooses which window insets the scaffold consumes; the default is `ScaffoldDefaults.contentWindowInsets`.
 
-1. `Scaffold` only **places the slots** and computes the available padding `PaddingValues` for the content area; it does not handle overlapping for you. The `innerPadding` passed to the `content` lambda must be consumed (passed to `Modifier.padding` or the list's `contentPadding`), otherwise the content will be covered by the `topBar` / `bottomBar`.
-2. For list screens, distinguish between two ways of consuming it: using `Modifier.padding(innerPadding)` **clips the scroll area** (content does not scroll under the top bar); using `contentPadding = innerPadding` lets content scroll beneath the top bar, which looks more modern. Choose one, do not combine both.
-3. `Snackbar` is driven by `SnackbarHostState.showSnackbar()`, which is a **suspend function** and must be called within a coroutine scope; `Scaffold` only places `snackbarHost` in the right position and is not responsible for managing state.
+`content` is the page body. Scaffold measures the bars, merges those heights with `contentWindowInsets`, and passes the result as `PaddingValues`. Those values change when the bar height changes or the window rotates, so they should be applied from the lambda parameter rather than cached as constants.
 
-## 2. How It Works
+## Why innerPadding must be consumed
 
-### Main Parameters
+Scaffold does not inset the body automatically. If `content` ignores `innerPadding`, the first rows sit under `topBar` and the last rows sit under `bottomBar`.
 
-| Parameter | Type | Description |
-| --- | --- | --- |
-| `topBar` | `@Composable () -> Unit` | Top bar, usually `TopAppBar` |
-| `bottomBar` | `@Composable () -> Unit` | Bottom bar, `NavigationBar` or `BottomAppBar` |
-| `floatingActionButton` | `@Composable () -> Unit` | FAB, positioned by `floatingActionButtonPosition` |
-| `snackbarHost` | `@Composable () -> Unit` | Usually `SnackbarHost(hostState)` |
-| `containerColor` / `contentColor` | `Color` | Page background and default content color, defaulting to `MaterialTheme.colorScheme.background` |
-| `contentWindowInsets` | `WindowInsets` | System bar insets consumed by the content area by default, defaulting to `ScaffoldDefaults.contentWindowInsets` |
-| `content` | `@Composable (PaddingValues) -> Unit` | Page body; its parameter is `innerPadding` |
-
-### How innerPadding Is Calculated
-
-Scaffold takes the **measured heights** of `topBar` and `bottomBar`, adds the system bar heights provided by `contentWindowInsets`, and merges them into a `PaddingValues`. This means:
-
-| Case | innerPadding |
-| --- | --- |
-| Only `topBar` | top = topBar height + status bar height |
-| Only `bottomBar` | bottom = bottomBar height + navigation bar height |
-| Neither | Only system bar insets |
-| `topBar` height is 0 (not shown) | No topBar portion, but may still include the status bar |
-
-Because the heights are measured at runtime, the value of `innerPadding` **changes as the top bar collapses or the screen rotates**, so it must not be cached as a constant.
-
-### Comparing the Two Ways to Consume Padding in Content
-
-| Approach | Code | Scroll Behavior | Use Case |
-| --- | --- | --- | --- |
-| Outer padding | `Modifier.padding(innerPadding)` | Content is confined below the top bar and does not pass under it while scrolling | Forms, settings pages |
-| List padding | `contentPadding = innerPadding` | Content can scroll beneath the top bar; the top bar needs to be translucent or use `TopAppBarScrollBehavior` | Feeds, image lists |
-
-If you write both, the content is **double-indented**, producing an obvious large blank space.
-
-### How Snackbar Cooperates
-
-`SnackbarHostState` holds the queue and the currently displayed item; `showSnackbar` is a suspend function that returns `SnackbarResult` (`ActionPerformed` or `Dismissed`). A common pattern is to keep `SnackbarHostState` in a screen-level composable, report the intent to "show an error" from the ViewModel via `SharedFlow` / `Channel`, and consume it with `LaunchedEffect`.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Scaffold enters composition"] --> B["Compose the topBar and bottomBar slots"]
-    B --> C["Measure slot heights"]
-    C --> D["Merge with contentWindowInsets to obtain innerPadding"]
-    D --> E["Invoke the content lambda with innerPadding"]
-    E --> F{"How does content consume padding?"}
-    F -- "Modifier.padding" --> G["Content area is clipped, scrolling does not pass under the top bar"]
-    F -- "List contentPadding" --> H["Content can scroll beneath the top bar"]
-    F -- "Not consumed" --> I["Content is covered by the top bar, the first row is hidden"]
-    G --> J["Draw floatingActionButton and snackbarHost"]
-    H --> J
-    I --> J
-    J --> K{"Is showSnackbar called?"}
-    K -- "Yes" --> L["Suspends until the Snackbar finishes<br/>Returns ActionPerformed or Dismissed"]
-    K -- "No" --> M["Wait for the next composition"]
-```
-
-## 4. Code: From Bad to Good
-
-The bad example ignores `innerPadding` and also treats the legacy `ScaffoldState` API as a Snackbar controller.
+There are two correct ways to consume the padding. `Modifier.padding(innerPadding)` shrinks the body so content stays between the bars. `LazyColumn(contentPadding = innerPadding)` keeps the list full-size and lets rows scroll under a translucent bar, while still leaving space at rest. Apply one of those paths. Applying both doubles the inset.
 
 ```kotlin
-// Bad example: innerPadding is not consumed, so the first row is covered by the top bar
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun BadScreen() {
-    Scaffold(
-        topBar = { TopAppBar(title = { Text("Messages") }) }
-    ) { _ ->
-        LazyColumn {                       // completely ignores innerPadding
-            items(50) { index ->
-                Text("Row $index", modifier = Modifier.padding(16.dp))
-            }
-        }
-    }
-}
-```
-
-Good example 1 hands `innerPadding` to the list's `contentPadding` and also wires up the Snackbar state and coroutine scope.
-
-```kotlin
-// Good example 1: a complete page scaffold, with the list consuming padding via contentPadding
-@OptIn(ExperimentalMaterial3Api::class)   // TopAppBar is still an experimental API in Material3
-@Composable
-fun GoodScreen(messages: List<String>, onAction: () -> Unit) {
-    val snackbarHostState = remember { SnackbarHostState() }
-    val scope = rememberCoroutineScope()
-
+fun MessageScreen(messages: List<String>) {
     Scaffold(
         topBar = { TopAppBar(title = { Text("Messages") }) },
         bottomBar = {
@@ -113,80 +31,54 @@ fun GoodScreen(messages: List<String>, onAction: () -> Unit) {
                     selected = true,
                     onClick = { },
                     icon = { Icon(Icons.Default.Home, contentDescription = null) },
-                    label = { Text("Home") }
+                    label = { Text("Home") },
                 )
             }
         },
-        floatingActionButton = {
-            FloatingActionButton(onClick = {
-                scope.launch {
-                    val result = snackbarHostState.showSnackbar(
-                        message = "A message was deleted",
-                        actionLabel = "Undo",
-                        withDismissAction = true
-                    )
-                    if (result == SnackbarResult.ActionPerformed) onAction()
-                }
-            }) { Icon(Icons.Default.Delete, contentDescription = "Delete") }
-        },
-        snackbarHost = { SnackbarHost(snackbarHostState) }
     ) { innerPadding ->
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = innerPadding,          // consumed only here, once
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            contentPadding = innerPadding,
         ) {
             items(messages.size) { index ->
-                Text("Row $index", modifier = Modifier.padding(horizontal = 16.dp))
+                Text(messages[index], modifier = Modifier.padding(16.dp))
             }
         }
     }
 }
 ```
 
-Good example 2 handles "page-level one-off error prompts": state is reported by the ViewModel and consumed by `LaunchedEffect`, avoiding scattering `launch` calls throughout click callbacks.
+## Snackbar and FAB together
+
+`Scaffold` only positions `snackbarHost`. Create `SnackbarHostState` with `remember`, pass `SnackbarHost(snackbarHostState)` to `snackbarHost`, and call `snackbarHostState.showSnackbar` from a coroutine. `showSnackbar` is a suspend function and returns `SnackbarResult.ActionPerformed` or `SnackbarResult.Dismissed`.
+
+A common pairing is a FAB that starts an action, then shows a snackbar with an undo label. Keep one host state per screen. Drive one-off messages from the `ViewModel` with a `Flow` collected in `LaunchedEffect`, so click handlers do not each launch their own snackbar.
 
 ```kotlin
-// Good example 2: event stream drives the Snackbar, the UI only displays it
 @Composable
-fun EventDrivenScreen(viewModel: MessageViewModel) {
+fun InboxScreen(onUndo: () -> Unit) {
     val snackbarHostState = remember { SnackbarHostState() }
-
-    LaunchedEffect(Unit) {
-        viewModel.events.collect { event ->
-            when (event) {
-                is UiEvent.ShowMessage -> snackbarHostState.showSnackbar(event.text)
-            }
-        }
-    }
-
-    Scaffold(snackbarHost = { SnackbarHost(snackbarHostState) }) { innerPadding ->
-        MessageList(
-            modifier = Modifier.padding(innerPadding),   // form-style pages use outer padding
-            content = viewModel.messages
-        )
+    val scope = rememberCoroutineScope()
+    Scaffold(
+        floatingActionButton = {
+            FloatingActionButton(
+                onClick = {
+                    scope.launch {
+                        val result = snackbarHostState.showSnackbar(
+                            message = "Message deleted",
+                            actionLabel = "Undo",
+                            withDismissAction = true,
+                        )
+                        if (result == SnackbarResult.ActionPerformed) onUndo()
+                    }
+                },
+            ) { Icon(Icons.Default.Delete, contentDescription = "Delete") }
+        },
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+    ) { innerPadding ->
+        Box(Modifier.fillMaxSize().padding(innerPadding))
     }
 }
 ```
 
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| `innerPadding` can be ignored; content will avoid the bars automatically anyway | Without consuming it, content is covered by the top or bottom bar; `Scaffold` will not make room for you |
-| Using both `Modifier.padding(innerPadding)` and `contentPadding` | Causes double indentation and abnormally large blank margins |
-| `rememberScaffoldState()` is the standard entry point for Snackbar | It is a deprecated API; new code uses `SnackbarHostState` + `snackbarHost` |
-| `showSnackbar` is an ordinary function and can be called directly | It is a suspend function and must be called within a coroutine scope |
-| `contentWindowInsets` and `innerPadding` are unrelated and can be ignored | Insets are merged into `innerPadding` and must be set correctly with edge-to-edge |
-| Creating one `SnackbarHostState` per page is fine | There should be only one active host at a time; otherwise prompts overlap each other |
-
-## 6. Self-Check List
-
-- [ ] Can explain how `innerPadding` is computed from `topBar`, `bottomBar`, and insets.
-- [ ] Can distinguish "outer padding" and "list contentPadding", and state which pages each fits.
-- [ ] Can write the complete call to `SnackbarHostState.showSnackbar` and handle its result.
-- [ ] Know the responsibility of each `Scaffold` slot and can assemble a complete page with top bar, bottom bar, FAB, and Snackbar.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Fill the slots that the page needs, consume `innerPadding` once, and let the FAB launch a coroutine that talks to `SnackbarHostState`.

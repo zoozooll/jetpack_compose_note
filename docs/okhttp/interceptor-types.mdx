@@ -5,149 +5,48 @@ sidebar_label: "Interceptor Types"
 description: "Distinguishes addInterceptor from addNetworkInterceptor along the two dimensions of execution position and invocation count, and gives selection criteria for each."
 ---
 
-# Interceptor Types
+OkHttp has two interceptor lists. `addInterceptor` registers an **application** interceptor. `addNetworkInterceptor` registers a **network** interceptor. Both implement `Interceptor`, but they occupy different positions in the chain and run a different number of times.
 
-> Home entry: **Interceptor Types — Application Interceptor vs Network Interceptor: differences in execution position and invocation count**
+## Execution position
 
-## 1. Key Takeaways
+Application interceptors run first, before `RetryAndFollowUpInterceptor`, `BridgeInterceptor`, `CacheInterceptor`, and `ConnectInterceptor`. They observe the request as the application built it. They can satisfy a call from a mock or a local cache without connecting. `chain.connection()` is null because no connection has been chosen yet.
 
-1. `addInterceptor()` registers an **application interceptor**, located at the outermost layer of the whole chain; it runs only once per `Call` and sees the request as finally issued by the business code.
-2. `addNetworkInterceptor()` registers a **network interceptor**, located after `ConnectInterceptor` and before `CallServerInterceptor`; it **is invoked multiple times across redirects, retries, and reconnects**, and **does not run at all on a cache hit**.
-3. There is only one selection principle: put business logic (auth, signing, unified headers, Mock) in application interceptors; put observability and diagnostics (real traffic, protocol, timing, packet capture) in network interceptors.
-
-## 2. How It Works
-
-Their different positions in the chain directly cause the difference in invocation count:
-
-| Dimension | Application interceptor `addInterceptor` | Network interceptor `addNetworkInterceptor` |
-| --- | --- | --- |
-| Position in chain | Outermost layer, before `RetryAndFollowUp` | After `ConnectInterceptor`, before writing the message |
-| Invocation count | Once per `Call` | **Multiple times** on redirects, retries, and reconnects |
-| Sees intermediate redirect requests | No, only the final request | Yes, sees every hop |
-| Runs on a cache hit | Yes | **No**, the chain ends at `CacheInterceptor` |
-| `chain.connection()` | Returns `null` | Can get the real connection, protocol, and TLS info |
-| Risk of modifying the request body | Low | High, the body may be read multiple times |
-| Typical use | Unified headers, auth, encryption/decryption, Mock, business retries | Traffic stats, network quality, protocol observation, packet capture |
-
-Two more details that are easy to overlook:
-
-- Registration order is execution order. If you call `addInterceptor(A)` then `addInterceptor(B)`, A is on the outside and B on the inside; A's code before `proceed` runs first, and its response handling runs last.
-- Network interceptors only see requests that have **already been processed by `BridgeInterceptor`**, with headers such as `Accept-Encoding`, `Host`, and `Cookie` filled in, which is also why they suit packet capture analysis; but they **cannot see cache hits** or other flows that do not go over the network.
-
-As for "can you modify the body": both can, but network interceptors sit inside retries and redirects, so the same body may be written out multiple times. If the implementation contains a one-shot stream or a counter, the behavior differs noticeably, so network interceptors usually do read-only observation.
-
-### Registration Order Determines Actual Behavior
-
-Registration order is execution order, which is critical when combining multiple custom interceptors:
-
-- Put the Mock interceptor at the outermost layer: once it hits, it returns immediately and neither auth nor network code runs.
-- If the logging interceptor should see "the raw request issued by the business code", put it before auth; if it should see "the final wire message", put it after auth or switch to a network interceptor.
-- Put the retry interceptor inside auth so that every retry carries the latest token.
-
-Also, `client.interceptors` and `client.networkInterceptors` both return immutable lists and cannot be modified at runtime; when you need a different combination, derive a client via `newBuilder()` rather than trying to mutate the list in place.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Application interceptor addInterceptor runs only once"] --> B["RetryAndFollowUpInterceptor handles retries and redirects"]
-    B --> C["BridgeInterceptor fills in Host, Cookie, and compression headers"]
-    C --> D{"CacheInterceptor cache hit"}
-    D -->|Hit| E["Return cached response directly, skipping all later stages"]
-    D -->|Miss| F["ConnectInterceptor establishes or reuses a connection"]
-    F --> G["Network interceptor addNetworkInterceptor runs on every hop"]
-    G --> H["CallServerInterceptor writes the message and reads the response"]
-    H --> I["Response flows back along the chain; network interceptor handles it first"]
-    I --> J["Application interceptor handles it last and returns to the business code"]
-    B -->|Redirect occurs| G
-```
-
-## 4. Code: From Problematic to Correct
-
-Anti-pattern: putting business logic that needs to "run exactly once" into a network interceptor, causing repeated token fetching and lost logs on cache hits.
+Network interceptors run after a connection exists and immediately before `CallServerInterceptor`. They observe the request that will be written to the socket, including headers OkHttp added. `chain.connection()` returns the live `Connection`.
 
 ```kotlin
-// Anti-pattern: auth and signing placed in a network interceptor
-// It runs again on redirects and retries, the signing timestamp changes every time, and server verification always fails
 val client = OkHttpClient.Builder()
-    .addNetworkInterceptor { chain ->
-        val token = tokenStore.current()          // Fetched again on every hop
-        val signed = chain.request().newBuilder()
-            .header("Authorization", "Bearer $token")
-            .header("X-Sign-Timestamp", System.currentTimeMillis().toString())
-            .build()
-        chain.proceed(signed)
-    }
-    .build()
-```
-
-Correct approach 1: put unified headers and auth in an application interceptor, which naturally runs only once.
-
-```kotlin
-// Good 1: application interceptor handles business semantics, processing each request only once
-class CommonHeaderInterceptor(
-    private val tokenStore: TokenStore,
-    private val deviceInfo: DeviceInfo,
-) : Interceptor {
-    override fun intercept(chain: Interceptor.Chain): Response {
+    .addInterceptor { chain ->
         val request = chain.request().newBuilder()
-            .header("User-Agent", deviceInfo.userAgent)
-            .header("X-Device-Id", deviceInfo.deviceId)
-            .header("Authorization", "Bearer ${tokenStore.current()}")
+            .header("X-App-Interceptor", "1")
             .build()
-        return chain.proceed(request)
+        chain.proceed(request)
     }
-}
-
-// Register first so it sits at the outermost layer of the chain
-val client = OkHttpClient.Builder()
-    .addInterceptor(CommonHeaderInterceptor(tokenStore, deviceInfo))
+    .addNetworkInterceptor { chain ->
+        val connection = chain.connection()
+        println("protocol=${connection?.protocol()}")
+        chain.proceed(chain.request())
+    }
     .build()
 ```
 
-Correct approach 2: put traffic and protocol observation in a network interceptor, read-only and not modifying the request.
+Because application interceptors sit outside retry and redirect, they do not automatically re-run when OkHttp follows a `Location` header. Network interceptors sit inside that loop.
+
+## Invocation count
+
+An application interceptor is invoked **once** for the call, unless your own code calls `proceed()` more than once. Redirects, connection retries, and authenticator follow-ups happen deeper in the chain and still return a single response to the application interceptor.
+
+A network interceptor is invoked **once per network request**. A 302 followed by a GET to the new URL produces two network-interceptor invocations. A failed connection that OkHttp retries produces another invocation. Counting network-interceptor calls is a practical way to see how many HTTP exchanges a single `Call` produced.
+
+## Selection criteria
+
+Choose an **application** interceptor when the work is about the logical operation: attach a bearer token, add a request id, log the URL the feature requested, apply a mock in debug builds, or retry an idempotent call with your own policy. These interceptors should not depend on `Connection`.
+
+Choose a **network** interceptor when the work is about one hop on the wire: log compressed or decompressed traffic as OkHttp sends it, record the negotiated protocol, or measure time spent after a connection is acquired. `HttpLoggingInterceptor` is commonly installed as a network interceptor when you need wire headers such as `Content-Encoding`.
 
 ```kotlin
-// Good 2: network interceptor measures real network latency and protocol; every redirect hop is visible
-class TrafficInterceptor(
-    private val onStats: (host: String, protocol: Protocol, costMs: Long) -> Unit,
-) : Interceptor {
-    override fun intercept(chain: Interceptor.Chain): Response {
-        val request = chain.request()
-        val startNs = System.nanoTime()
-        val response = chain.proceed(request)
-        val costMs = (System.nanoTime() - startNs) / 1_000_000
-
-        // chain.connection() is guaranteed non-null here, giving real connection info
-        onStats(request.url.host, response.protocol, costMs)
-        return response      // Read-only observation; do not re-wrap the request
-    }
-}
-
-val client = OkHttpClient.Builder()
-    .addInterceptor(CommonHeaderInterceptor(tokenStore, deviceInfo))
-    .addNetworkInterceptor(TrafficInterceptor(::record))   // Placed after the outer layer
-    .build()
+clientBuilder
+    .addInterceptor(authInterceptor)
+    .addNetworkInterceptor(loggingInterceptor)
 ```
 
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| The two interceptor types differ only in the registration method name | Their position and invocation count are completely different; redirects and retries make network interceptors run multiple times |
-| Network interceptors can count "all requests" | Cache hits never enter network interceptors, so the stats will miss them |
-| Application interceptors can get the real connection | `chain.connection()` returns `null` inside application interceptors |
-| Doing auth in a network interceptor is "closer to the network" | It runs repeatedly, so signing and timestamp logic is bound to break |
-| Interceptor order does not matter | Registration order is execution order; the relative position of logging and auth directly affects output and behavior |
-| The two types can be swapped freely | Business logic belongs in application interceptors and observability in network interceptors; swapping sacrifices both correctness and observability |
-
-## 6. Self-Check List
-
-- [ ] Can state the exact position of both interceptor types in the chain and which built-in interceptors sit between them.
-- [ ] Can explain how many times each interceptor type runs when a redirect occurs.
-- [ ] Knows why network interceptors do not run on a cache hit.
-- [ ] Can correctly classify five typical scenarios by "business vs observability".
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+If a concern must run even when the cache satisfies the call, it belongs in the application list. If a concern must see every redirect hop, it belongs in the network list. Do not register the same retry policy in both lists; the call would be retried at two layers.

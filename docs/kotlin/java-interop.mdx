@@ -5,207 +5,58 @@ sidebar_label: "Java Interoperability"
 description: "Explains the null-safety gap caused by platform types when Kotlin calls Java, the differences among the three nullability annotation sets, SAM conversion and the version changes around fun interface, and how vararg maps to the spread operator."
 ---
 
-# Java Interoperability
+Kotlin and Java share the JVM, so each language can call the other. Java types do not carry Kotlin's nullability, and Java interfaces do not use Kotlin function types. Interoperability therefore depends on a few conversion rules: platform types, nullability annotations, SAM conversion, and the mapping of `vararg` to arrays.
 
-> Home entry: **Java Interoperability — Platform Types, @Nullable/@NonNull, SAM Conversion, Varargs**
+## Null-safety gap from platform types
 
-## 1. Key Takeaways
-
-1. Java method return values are **platform types `T!`** in Kotlin: they can be used as either `T` or `T?`, and the compiler blocks neither, so null safety has a gap at the Java boundary; **types must be declared explicitly at the boundary**.
-2. Java's `@Nullable` / `@NonNull` annotations are recognized by the Kotlin compiler and mapped to `T?` / `T`; the three common sources (JSR-305, AndroidX, JetBrains) are all supported, but introducing multiple annotation sets at the same time makes them easy to override each other.
-3. SAM conversion only applies automatically to **Java interfaces**; Kotlin interfaces need to be marked `fun interface` (Kotlin 1.4+) to be assigned a lambda, which is one of the most common sources of compile errors when migrating from Java to Kotlin.
-
-## 2. How It Works
-
-### 2.1 How Platform Types Arise
-
-When the Kotlin compiler reads Java bytecode, if it cannot find nullability information (no annotations, no `@Metadata`), it cannot tell whether the reference may be null. It does not report an error or default to `T?`; instead it marks the type as a **platform type**. The result:
+A **platform type** is the type Kotlin assigns to a Java declaration whose nullability is unknown. Diagnostics write it as `T!`. The compiler relaxes checking: the value may be used as `T` or as `T?`. If the Java API actually returns `null` and later Kotlin code treats the value as non-null, the program throws a null-pointer exception at runtime.
 
 ```kotlin
-val name = javaObj.getName()   // type is String!
-println(name.length)           // compiles, but may throw NPE at runtime
-val safe: String? = javaObj.getName()  // can also be assigned to a nullable type directly
+val raw = javaLibrary.title() // platform type String!
+val length = raw.length       // allowed, unsafe if title() returned null
 ```
 
-Platform types **cannot be written explicitly** (there is no such declaration as `String!`); they only appear in inferred results.
+Treat unannotated Java results as potentially nullable at the boundary. Assign them to an explicit `T?`, or check them before storing them in a non-null Kotlin type. Keep platform types out of Kotlin function signatures. Once a value is stored as `T`, later Kotlin code will trust that it cannot be `null`.
 
-### 2.2 Comparison of Three Nullability Annotation Sources
+## Differences among the three nullability annotation sets
 
-| Source | Package | Characteristics | Supported positions |
-| --- | --- | --- | --- |
-| JSR-305 | `javax.annotation.Nullable` / `NonNull` | Requires adding `com.google.code.findbugs:jsr305`; often used with `@TypeQualifierNickname` | Methods, parameters, fields, type parameters |
-| AndroidX | `androidx.annotation.Nullable` / `NonNull` | Preferred in Android projects; lightweight, shipped with `androidx.annotation` | Methods, parameters, fields, type parameters, array elements `@Nullable String[]` |
-| JetBrains | `org.jetbrains.annotations.Nullable` / `NotNull` | Same origin as the Kotlin compiler, recognized most directly | Methods, parameters, fields, type parameters |
-| Android platform annotations | `android.annotation.Nullable` | Located in `android.jar`, visible only when compiling Android source | System APIs |
+Annotations can restore nullability information on Java APIs. Three families appear in practice, and Kotlin does not treat them identically.
 
-In practice, **pick one set consistently**: Android projects use AndroidX, and JVM backend projects use JetBrains. If conflicting annotations from two sets appear on the same element, the compiler handles one of them and the behavior is unpredictable.
-
-### 2.3 Boundaries of SAM Conversion
-
-| Scenario | Can use lambda | Notes |
+| Annotation set | Typical names | How Kotlin treats them |
 | --- | --- | --- |
-| Java single-abstract-method interface | Yes | e.g. `Runnable`, `View.OnClickListener`, converted automatically |
-| Plain Kotlin interface | No | Must write `object : Listener { ... }` |
-| Kotlin `fun interface` | Yes | Supported since Kotlin 1.4; compile-time check enforces exactly one abstract method |
-| Kotlin interface with default implementations | Depends | Can still be marked `fun interface` if only one abstract method remains |
-| Function type `(A) -> B` | Yes | A separate mechanism from SAM conversion; they convert both ways but need a small wrapper |
+| JetBrains | `@Nullable`, `@NotNull` in `org.jetbrains.annotations` | Understood directly; a `@Nullable` result becomes `T?` and a `@NotNull` result becomes `T` |
+| JSR-305 and Android | `javax.annotation.Nullable`, `androidx.annotation.Nullable`, `@NonNull` | Interpreted according to compiler strictness, often `-Xjsr305`; the default reports warnings and still exposes flexible types unless strict mode is enabled |
+| JSpecify | `@Nullable`, `@NullMarked` in `org.jspecify.annotations` | The modern standard; `@NullMarked` makes unmarked types in that scope non-null, and `@Nullable` marks the exceptions |
 
-When Kotlin needs to provide a SAM **in the opposite direction** to Java, exposing a Kotlin function type directly gives Java `Function1`, which Java cannot use elegantly; usually you wrap it in a `fun interface` or an adapter function built with `@JvmName`.
+JetBrains annotations are the most direct match for Kotlin's own types. JSR-305 support depends on configuration, so two projects can see the same Java method differently. JSpecify aims to unify the ecosystem; Kotlin 2.x reads `@NullMarked` and JSpecify `@Nullable` when those annotations are present. Always confirm the library's documented contract. An inaccurate annotation is worse than no annotation, because the compiler will trust it.
 
-### 2.4 vararg and spread
+## SAM conversion and `fun interface` versions
 
-| Kotlin side | Java sees | Call notes |
-| --- | --- | --- |
-| `fun f(vararg s: String)` | `void f(String... s)` | Java passes varargs directly |
-| Calling Java's `Object...` method | Kotlin needs `*array` spread | Without `*`, the whole array is passed as a single argument |
-| `fun f(vararg s: String, flag: Boolean)` | No equivalent form | vararg must be the last parameter; `flag` must come first |
-| Passing `Array<out String>` | Matches `String...` | Covariance requires `out`, otherwise type mismatch |
+A **SAM** interface is a single-abstract-method interface, such as Java's `Runnable`. Kotlin can convert a lambda to a Java SAM interface, as in `executor.execute { println("running") }`.
 
-In addition, Java's **primitive arrays** correspond to Kotlin's `IntArray`, while `Array<Int>` corresponds to `Integer[]`; mixing the two fails compilation.
-
-## 3. Execution Flowchart
-
-```mermaid
-flowchart TD
-    A["Kotlin calls a Java method"] --> B{"Does the Java declaration have nullability annotations?"}
-    B -- "Has Nullable" --> C["Kotlin treats it as T?, must null-check"]
-    B -- "Has NotNull" --> D["Kotlin treats it as T, can call directly"]
-    B -- "None" --> E["Kotlin treats it as platform type T!"]
-    E --> F{"Is the type declared explicitly at the call site?"}
-    F -- "Declared as T? or T" --> G["Compiler enforces checks according to the declaration"]
-    F -- "Not declared, inferred" --> H["No null check, may throw NPE at runtime"]
-    C --> I["Safe call or Elvis fallback"]
-    D --> J["Use normally"]
-    G --> I
-    H --> K["Risk: production crash caused by Java returning null"]
-```
-
-## 4. Code: From Problematic to Correct
-
-### Anti-pattern 1: Using a platform type directly
+Before Kotlin 1.4, that conversion applied to Java SAM interfaces. A Kotlin interface still required an object expression, even if it had one abstract method. Kotlin 1.4 added `fun interface`, which declares a Kotlin SAM interface and enables the same lambda conversion:
 
 ```kotlin
-// Anti-pattern: Java's getNickname may return null; this compiles but throws NPE at runtime
-val nickname = javaUser.nickname
-textView.text = nickname.trim()   // crashes as soon as it is null
-```
-
-### Anti-pattern 2: Passing a lambda for a Kotlin interface does not compile
-
-```kotlin
-// Anti-pattern: plain Kotlin interfaces do not support SAM conversion
-interface Listener {
-    fun onEvent(e: Event)
+fun interface ClickHandler {
+    fun onClick()
 }
 
-val listener = Listener { e -> handle(e) }  // compile error
+val handler = ClickHandler { println("clicked") }
 ```
 
-### Anti-pattern 3: Missing spread when calling a Java varargs method
+Use `fun interface` when Kotlin callers should pass a lambda. Use a regular interface when the type needs several abstract operations. Java callers of a Kotlin `fun interface` still see an ordinary interface and typically pass an anonymous implementation.
+
+## `vararg` and the spread operator
+
+A Kotlin `vararg` parameter compiles to an array on the JVM. Java callers pass an array, or they use Java's own varargs syntax. Kotlin callers normally pass a comma-separated list of values.
+
+When a Kotlin caller already holds an array and wants to pass its elements as the vararg arguments, the **spread operator** `*` unpacks the array:
 
 ```kotlin
-// Anti-pattern: without *, the whole array is passed as a single Object
-val args = arrayOf("a", "b")
-String.format("%s-%s", args)     // compiler warning; format string only gets one argument
+fun join(vararg parts: String) = parts.joinToString()
+
+val items = arrayOf("a", "b")
+join("x", *items, "y")
 ```
 
-### Pattern 1: Declare the type explicitly at the Java boundary
-
-```kotlin
-// Explicit declaration hands null checking back to the compiler
-val nickname: String? = javaUser.nickname
-textView.text = nickname?.trim() ?: ""
-
-// Or immediately provide a non-null fallback
-val label: String = javaUser.nickname ?: "Anonymous User"
-```
-
-### Pattern 2: Add nullability annotations to Java-side code
-
-```java
-// After annotating the Java side, Kotlin callers get T? / T types directly
-public class User {
-    @Nullable
-    public String getNickname() { return nickname; }
-
-    @NonNull
-    public String getId() { return id; }
-}
-```
-
-```kotlin
-// With the annotations, this is now a compile error forcing the developer to handle null
-val nickname: String = javaUser.nickname   // type mismatch: String? cannot be assigned to String
-```
-
-### Pattern 3: Use fun interface to enable lambdas for Kotlin interfaces
-
-```kotlin
-// Marking fun interface enforces a single abstract method at compile time and allows lambdas
-fun interface Listener {
-    fun onEvent(e: Event)
-}
-
-val listener = Listener { e -> handle(e) }
-
-// Equivalent to an explicit object, but much less readable
-val oldStyle = object : Listener {
-    override fun onEvent(e: Event) = handle(e)
-}
-```
-
-### Pattern 4: Spread varargs correctly
-
-```kotlin
-val args = arrayOf("a", "b")
-
-// The spread operator expands the array into individual arguments
-String.format("%s-%s", *args)
-
-// Mixing arrays with other arguments: spread can appear multiple times,
-// but the array itself cannot be passed at the same position at the same time
-fun log(vararg tags: String) = println(tags.joinToString())
-log(*args, "extra")
-```
-
-### Pattern 5: Add interop annotations to utility methods exposed to Java
-
-```kotlin
-class Utils private constructor() {
-    companion object {
-        // Lets Java write Utils.create() instead of Utils.Companion.create()
-        @JvmStatic
-        fun create(): Utils = Utils()
-
-        // Use @JvmField or const for constants to avoid generating getters
-        @JvmField
-        val DEFAULT_TIMEOUT: Long = 30_000L
-    }
-
-    // Java cannot see default values of functions; @JvmOverloads generates overloads
-    @JvmOverloads
-    fun connect(timeout: Long = 30_000L, retry: Int = 3) { /* ... */ }
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Fact |
-| --- | --- |
-| A Java return value without annotations is non-null | Without annotations it is a platform type `T!`; the compiler performs no checks, and a runtime NPE is possible |
-| Platform types can be written as `String!` | They only exist in inferred results and cannot appear in source declarations |
-| Kotlin interfaces naturally support SAM conversion | Only Java interfaces do so automatically; Kotlin interfaces need `fun interface` with a single abstract method |
-| vararg accepts an array directly | It must be expanded with `*array`, otherwise the whole array is treated as a single argument |
-| `@JvmStatic` and `@JvmField` are equivalent | `@JvmStatic` generates a static method; `@JvmField` exposes the field and removes the getter/setter |
-| Java can also omit parameters for functions with default values | Default values do not enter the bytecode; Java must pass all arguments, unless `@JvmOverloads` generates overloads |
-
-## 6. Self-Check Checklist
-
-- [ ] Can explain why platform types `T!` arise and why they create a gap in null safety.
-- [ ] Can name the packages of the three nullability annotation sets and the risks of mixing them.
-- [ ] Can determine whether a Kotlin interface can be assigned a lambda and state the version requirement for `fun interface`.
-- [ ] Can describe the use cases for `@JvmStatic`, `@JvmField`, and `@JvmOverloads` respectively.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Without `*`, the array would be a single argument of the wrong type. Spreading is a call-site operation. It does not change the compiled signature, which remains an array parameter. Prefer explicit null checks and small adapters at Java boundaries so platform-type assumptions stay local.

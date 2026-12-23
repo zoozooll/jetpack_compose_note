@@ -5,215 +5,70 @@ sidebar_label: "Scroll Containers"
 description: "Explains the cost of reading ScrollState, how modifier scrolling and lazy containers split responsibilities, and the four interception phases of nestedScroll."
 ---
 
-# Scroll Containers
+`Modifier.verticalScroll` and `Modifier.horizontalScroll` scroll a fully composed container. Lazy containers compose only the visible items. Reading `ScrollState` during composition is expensive because the offset changes every frame. `nestedScroll` coordinates parent and child through four interception phases.
 
-> Home entry: **Scroll Containers — verticalScroll, horizontalScroll, and nestedScroll nested scrolling**
+## The cost of reading ScrollState
 
-## 1. Core Conclusions
+`rememberScrollState()` creates a `ScrollState`. `value` is the current pixel offset and changes on every scroll frame. `maxValue`, `viewportSize`, `canScrollForward`, `canScrollBackward`, and `isScrollInProgress` describe the rest of the scroll range. `scrollTo`, `scrollBy`, and `animateScrollTo` are suspend functions that move the container.
 
-1. `Modifier.verticalScroll` is a container that "measures all children at once": all child content is composed and measured, so it only suits fixed-content forms and detail pages. Long lists must use `LazyColumn`, and the two **cannot be nested**, otherwise a runtime exception `Vertically scrollable component was measured with an infinity maximum height constraints` is thrown.
-2. `ScrollState.value` changes every frame; reading it during composition to make decisions (for example, "should the back-to-top button be shown") causes the entire composable to recompose every frame. The right approach is `derivedStateOf { scrollState.value > 100 }` or `remember { derivedStateOf }`, using the boolean result as the sole trigger.
-3. Nested scrolling is implemented through `Modifier.nestedScroll(connection)`, and the callback order is fixed: `onPreScroll` (parent intercepts first) → child consumes → `onPostScroll` (parent consumes the remainder); during the fling phase it is `onPreFling` → `onPostFling`. Sticky headers and pull-to-refresh both rely on this.
-
-## 2. How It Works
-
-### How to Choose Among the Three Scroll Containers
-
-| Container | Composition Strategy | Number of Children | Can Nest Another Scroll Container | Typical Scenarios |
-| --- | --- | --- | --- | --- |
-| `Modifier.verticalScroll` | Compose and measure all children | Fixed, relatively few (fewer than 50) | Cannot nest `LazyColumn` | Forms, settings pages, detail pages |
-| `LazyColumn` | Compose visible items on demand | Any | Cannot wrap `verticalScroll` again | Feeds, message lists |
-| `LazyVerticalGrid` | Compose on demand, multiple columns | Any | Cannot wrap `verticalScroll` again | Product grids, photo albums |
-| `Column` + `fillMaxHeight` | No scrolling | Fixed | — | Single-screen layouts |
-
-One easily overlooked point: `Modifier.verticalScroll` gives children **unbounded height constraints**, so children cannot use `fillMaxHeight()` or `weight()`, otherwise a runtime "infinite constraint" error occurs.
-
-### Members of ScrollState
-
-| Member | Type | Meaning |
-| --- | --- | --- |
-| `value` | `Int` | Current scroll position (pixels), changes every frame |
-| `maxValue` | `Int` | Maximum scrollable distance; 0 when content is smaller than the viewport |
-| `viewportSize` | `Int` | Viewport size (pixels) |
-| `canScrollForward` / `canScrollBackward` | `Boolean` | Whether scrolling further in that direction is possible |
-| `isScrollInProgress` | `Boolean` | Whether currently scrolling or being dragged |
-| `animateScrollTo(value)` | `suspend` | Scroll to the given position with a decelerating animation |
-| `scrollTo(value)` | `suspend` | Jump directly to the given position |
-| `scrollBy(value)` | `suspend` | Scroll relatively |
-
-The `ScrollState` created by `rememberScrollState(initial = 0)` can be hoisted to a layer above the ViewModel, for cross-component control such as "tap bottom navigation to scroll back to top".
-
-### The Four Callbacks of NestedScrollConnection
-
-| Callback | Timing | Return Value Semantics |
-| --- | --- | --- |
-| `onPreScroll(available, source)` | **Before** the child consumes | Returns the amount the parent consumed; only the remainder goes to the child |
-| `onPostScroll(consumed, available, source)` | **After** the child consumes | Returns the amount the parent consumes additionally |
-| `onPreFling(available: Velocity)` | Before the fling starts | The parent consumes velocity first |
-| `onPostFling(consumed, available)` | After the fling ends | The parent wraps up; must return `Velocity.Zero` or the gesture will not end |
-
-`NestedScrollSource` distinguishes `UserInput` (finger dragging) from `SideEffect` (programmatic triggers such as `animateScrollTo`). When linking offsets in `onPreScroll`, usually only handle `UserInput`, otherwise programmatic scrolling also moves the header.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["User swipes inside the child container"] --> B["Child dispatches onPreScroll upward"]
-    B --> C{"Does the parent consume part of the delta?"}
-    C -- "Yes" --> D["Parent updates its own offset, e.g. collapses the header"]
-    C -- "No" --> E["Delta passes downward unchanged"]
-    D --> F["Remaining delta is handed to the child to consume"]
-    E --> F
-    F --> G["Child scrolls its own content"]
-    G --> H["Child dispatches onPostScroll upward"]
-    H --> I{"Is any delta left?"}
-    I -- "Yes" --> J["Parent consumes the rest, e.g. for edge stretch effects"]
-    I -- "No" --> K["Enter the fling phase"]
-    J --> K
-    K --> L["onPreFling: parent consumes velocity first"]
-    L --> M["onPostFling: parent wraps up and returns Velocity.Zero"]
-    M --> N["Fling ends and settles"]
-```
-
-## 4. Code: From Bad to Good
-
-The bad example nests a `LazyColumn` inside `verticalScroll` and reads `scrollState.value` directly during composition.
+A composable that reads `scrollState.value` during composition recomposes on every frame. Collapse the offset into a low-frequency condition with `derivedStateOf`, for example `derivedStateOf { scrollState.value > 100 }`. The surrounding UI then recomposes only when that boolean changes.
 
 ```kotlin
-// Bad example: nested scroll containers + reading scroll position every frame
 @Composable
-fun BadFeed(items: List<Item>) {
+fun ScrollAwarePage() {
     val scrollState = rememberScrollState()
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(scrollState)   // gives children unbounded height constraints
-    ) {
-        Text("Header note", modifier = Modifier.padding(16.dp))
-        LazyColumn {                   // throws an infinite constraints exception at runtime
-            items(items) { ItemRow(it) }
-        }
-    }
-
-    // value changes every frame; reading it during composition causes the whole UI to recompose every frame
-    if (scrollState.value > 100) {
-        BackToTopButton()
-    }
-}
-```
-
-Good example 1 gives two correct shapes: fixed content uses `verticalScroll` with hoisted state, while long lists use `LazyColumn` and turn "show back to top" into derived state.
-
-```kotlin
-// Good example 1a: a scroll page with fixed content; state is hoisted to the caller for external control
-@Composable
-fun SettingsScreen(
-    scrollState: ScrollState = rememberScrollState(),
-    onOpenAbout: () -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(scrollState)      // used only once, with no lazy container inside
-            .padding(16.dp)
-    ) {
-        SettingsSection(title = "Account") { Text("Nickname, avatar, password") }
-        SettingsSection(title = "Notifications") { Text("Push, do not disturb") }
-        SettingsSection(title = "About", onClick = onOpenAbout) { Text("Version info") }
-    }
-}
-
-// Good example 1b: long lists use LazyColumn; scroll position is read only inside derived state
-@Composable
-fun Feed(items: List<Item>) {
-    val listState = rememberLazyListState()
-    val coroutineScope = rememberCoroutineScope()
-
-    // Collapse Int into Boolean, so recomposition happens only when the threshold is crossed
-    val showBackToTop by remember { derivedStateOf { listState.firstVisibleItemIndex > 3 } }
-
+    val showBackToTop by remember { derivedStateOf { scrollState.value > 100 } }
     Box(Modifier.fillMaxSize()) {
-        LazyColumn(state = listState, contentPadding = PaddingValues(16.dp)) {
-            items(items, key = { it.id }) { ItemRow(it) }
-        }
-
-        AnimatedVisibility(
-            visible = showBackToTop,
-            modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp)
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(scrollState)
+                .padding(16.dp),
         ) {
-            FloatingActionButton(onClick = {
-                coroutineScope.launch { listState.animateScrollToItem(0) }
-            }) { Text("Top") }
+            Text("Settings")
+        }
+        if (showBackToTop) {
+            val scope = rememberCoroutineScope()
+            FloatingActionButton(
+                onClick = { scope.launch { scrollState.animateScrollTo(0) } },
+                modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
+            ) { Text("Top") }
         }
     }
 }
 ```
 
-Good example 2 uses `nestedScroll` to build a collapsing header that follows scrolling and responds only to finger input.
+## Modifier scrolling and lazy containers
+
+`verticalScroll` and `horizontalScroll` compose and measure every child. They fit forms, settings pages, and other short, fixed content. Children of `verticalScroll` receive an unbounded maximum height, so `fillMaxHeight` and `weight` cannot expand inside that column.
+
+`LazyColumn`, `LazyRow`, and the lazy grids compose the visible window plus a small buffer. They fit long, data-driven lists. A lazy list already scrolls, so wrapping it in `verticalScroll` in the same direction produces unbounded constraints and a runtime measurement error. Give a nested lazy list a bounded height with `Modifier.height` or `Modifier.weight` when it sits in a non-scrolling parent.
+
+## Four interception phases of nestedScroll
+
+`Modifier.nestedScroll(connection)` attaches a `NestedScrollConnection`. Scroll deltas travel through four callbacks:
+
+- `onPreScroll` runs before the child consumes the drag. The parent returns the offset it consumed.
+- `onPostScroll` runs after the child consumes the drag. The parent may consume leftover offset.
+- `onPreFling` runs before the fling. The parent may consume velocity.
+- `onPostFling` runs after the fling. Return `Velocity.Zero` when the parent has finished so the gesture can settle.
+
+`NestedScrollSource.UserInput` marks finger-driven motion. `NestedScrollSource.SideEffect` marks programmatic motion such as `animateScrollTo`. Collapsing headers usually react only to `UserInput`.
 
 ```kotlin
-// Good example 2: consume the delta before the child list scrolls to collapse the header
 @Composable
-fun CollapsibleHeaderFeed(items: List<Item>) {
-    val headerHeightPx = with(LocalDensity.current) { 200.dp.toPx() }
-    var headerOffset by remember { mutableFloatStateOf(0f) }
-
-    val connection = remember(headerHeightPx) {
+fun NestedHeader(content: @Composable () -> Unit) {
+    val connection = remember {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                // Handle finger dragging only, so programmatic scrolling does not move the header
-                if (source != NestedScrollSource.UserInput) return Offset.Zero
-                val delta = available.y
-                val newOffset = (headerOffset + delta).coerceIn(-headerHeightPx, 0f)
-                val consumed = newOffset - headerOffset
-                headerOffset = newOffset
-                return Offset(0f, consumed)   // return the part actually consumed
-            }
-
-            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
-                return Velocity.Zero          // must return Zero for the gesture to end
+                return Offset.Zero
             }
         }
     }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .nestedScroll(connection)
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(200.dp)
-                .offset { IntOffset(0, headerOffset.roundToInt()) }
-                .background(MaterialTheme.colorScheme.primaryContainer)
-        )
-        LazyColumn(modifier = Modifier.weight(1f)) {
-            items(items, key = { it.id }) { ItemRow(it) }
-        }
+    Column(Modifier.fillMaxSize().nestedScroll(connection)) {
+        content()
     }
 }
 ```
 
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Placing a `LazyColumn` inside `verticalScroll` is merely "not recommended" | It crashes directly due to unbounded height constraints, reporting `infinity maximum height constraints` |
-| `fillMaxHeight` / `weight` can be used inside `verticalScroll` | Children receive an infinite max height; these modifiers become no-ops or throw |
-| Reading `scrollState.value` for show/hide decisions is fine | It changes every frame; reading it during composition causes per-frame recomposition, so use `derivedStateOf` instead |
-| `horizontalScroll` and `verticalScroll` can be nested across each other for 2D scrolling | They can nest but gestures conflict; you need `nestedScroll` or `draggable` to set explicit priority |
-| It does not matter if `onPostFling` returns nothing | The return value drives the fling wrap-up; not returning `Velocity.Zero` makes the scroll "never stop" |
-| The return value of `onPreScroll` can be arbitrary | It returns "the amount consumed by the parent"; a wrong value causes the child to scroll too little or too much |
-
-## 6. Self-Check List
-
-- [ ] Can explain the differences in composition and measurement between `verticalScroll` and `LazyColumn`, and why they cannot be nested.
-- [ ] Can write `derivedStateOf { scrollState.value > 100 }` and explain what it saves compared to reading directly.
-- [ ] Can name the four interception points of nested scrolling in order: `onPreScroll` / `onPostScroll` / `onPreFling` / `onPostFling`.
-- [ ] Know the difference between `NestedScrollSource.UserInput` and `SideEffect`, and why only the former is handled.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Use modifier scrolling for short content, lazy containers for long lists, `derivedStateOf` for scroll-driven UI, and the four `nestedScroll` callbacks when a parent and child must share one gesture.

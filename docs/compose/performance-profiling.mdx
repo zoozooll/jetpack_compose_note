@@ -5,172 +5,39 @@ sidebar_label: "Performance Profiling"
 description: "From Layout Inspector recomposition counts to Compose Compiler reports to Perfetto composition traces, three layers of tools locate \"why recomposition happens\" instead of guessing."
 ---
 
-# Performance Profiling
+Recomposition is cheap when it is narrow and rare. It becomes expensive when a large subtree recomposes every frame, or when unstable parameters prevent skipping. Guessing from code review misses the actual invalidation path. Use three layers of evidence: Layout Inspector counts on a running UI, Compose Compiler reports at build time, and Perfetto traces of composition on device.
 
-> Home entry: **Performance Profiling — Layout Inspector for recomposition counts, compiler reports for stability, Composition Trace for cost attribution**
+## Layout Inspector recomposition counts
 
-## 1. Core Conclusions
+In Android Studio, run a debuggable build and open Layout Inspector. Select the Compose hierarchy. Enable recomposition counts. Each node can show how many times it recomposed and how many times it was skipped.
 
-1. The investigation order should be **count first, then attribute, then quantify**: Layout Inspector's "Show recomposition counts" tells you what recomposes; the compiler report tells you why it is considered non-skippable; Composition Trace tells you how long each recomposition takes.
-2. In the compiler report (`*-composables.txt`), a `skippable` column of `0` is the most frequent root cause, usually caused by unstable parameters (`List`, classes with `var`, unannotated third-party types). Fixing stability is far more effective than sprinkling `remember` everywhere.
-3. Composition tracing requires an extra dependency (`androidx.tracing:tracing-perfetto`); once enabled, recomposition and `remember` appear as trace slices in Perfetto or Studio's System Trace. "Optimizing" without a trace is basically guessing.
+Interact with the screen: scroll, type, toggle theme. A node whose count climbs on every keystroke is a candidate. A parent that recomposes while children skip is often acceptable. A parent that recomposes and forces a large child to recompose is the problem to fix.
 
-## 2. How It Works
+Counts tell you where work happened. They do not tell you why a parameter was considered unstable. Use them to pick the composable to inspect next.
 
-### 2.1 Tools and the Questions They Answer
+## Compose Compiler reports
 
-| Tool | Can answer | Cannot answer | Cost |
-| --- | --- | --- | --- |
-| Layout Inspector recomposition counts | Which component recomposed how many times | Why it recomposed and how long it took | Low; needs a debuggable build |
-| Compose Compiler report | Which function is not skippable and why | Actual runtime counts | Low; change Gradle config |
-| Composition Trace | Duration and call stack of each recomposition | Business semantics | Medium; needs a captured trace |
-| Macrobenchmark | Frame rate, startup time, scroll jank | Pinpointing a specific Composable | High; needs a dedicated module |
-| `JankStats` | Janky frames and scenarios in production | Composition-layer details | Medium; needs instrumentation |
+The Compose compiler can write reports that classify composables and parameters as skippable, restartable, stable, or unstable. Enable the reports in the Compose compiler Gradle configuration for the module, then rebuild. The output lists each composable and the stability of its parameters.
 
-### 2.2 The Four Key Columns in the Compiler Report
-
-| Column | Meaning | What `0` means |
-| --- | --- | --- |
-| `restartable` | Whether it can be restarted by a state change | The function reads no state, or cannot be restarted |
-| `skippable` | Whether it can be skipped when parameters are unchanged | There are unstable parameters, or the function is marked `@NonSkippableComposable` |
-| `readonly` | Whether it only reads state | It writes state, which may cause extra invalidation |
-| `inline` | Whether it is inline | No direct performance meaning; affects stack readability |
-
-A function with `restartable = 1` and `skippable = 0` is the classic "re-executes every time its parent recomposes" case.
-
-### 2.3 How to Read Recomposition Counts
-
-Counts are **cumulative**; they reflect how many times a component has executed since entering the screen, not per-frame counts. How to judge: when idle, the numbers should stop growing; while scrolling a list, only visible items should grow; tapping a button should only grow the subtree you changed. If a sibling component unrelated to the tap is also growing, state has been hoisted too high or parameters are unstable.
-
-### 2.4 The Value of Composition Trace
-
-Counts only show frequency, not cost. A component that recomposes 60 times per second but has a very light function body may not jank at all, while a component that recomposes 3 times per second may be more expensive if it runs `filter` and rebuilds a `Brush` internally. Trace expands `recomposition` and `remember` into time slices, so you can directly see "which composable spent 9 of the 12ms in this frame".
-
-How to enable: add `debugImplementation("androidx.tracing:tracing-perfetto:1.0.0")` and the corresponding binary dependency, then check the Compose-related tracks in Perfetto or Studio's System Trace. Disable it in release builds, otherwise there is extra overhead.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["User reports jank when scrolling the page"] --> B["Turn on Layout Inspector recomposition counts"]
-    B --> C{"Do the counts stop growing when idle"}
-    C -- "No" --> D["There is self-triggered recomposition; first look for state writes during composition"]
-    C -- "Yes" --> E{"Do non-visible components also grow while scrolling"}
-    E -- "Yes" --> F["State is hoisted too high or parameters are unstable"]
-    E -- "No" --> G["Counts are normal; move to cost attribution"]
-    D --> H["Generate the compiler report and inspect the skippable column"]
-    F --> H
-    G --> I["Capture a Composition Trace"]
-    H --> J["Annotate stability or switch to immutable collections as needed"]
-    I --> K["Locate the composable with the highest cost"]
-    J --> L["Re-measure after fixing and compare the numbers"]
-    K --> L
-```
-
-## 4. Code: From Problematic to Correct
-
-The bad example writes state inside composition as a "counter", dragging the UI into infinite recomposition, and puts heavy work where it runs on every recomposition.
+An unstable parameter, such as a `List` interface or a lambda that captures changing state without `remember`, prevents skipping. The report names that parameter. Fix the type, wrap the collection in a stable holder, or hoist the lambda so its identity stays stable. Strong skipping changes some of these rules for lambdas; still read the report for the compiler version you ship.
 
 ```kotlin
-// Bad: writing state during composition triggers the next composition round, creating an infinite loop
 @Composable
-fun BadCounter(items: List<String>) {
-    var renderCount by remember { mutableStateOf(0) }
-    renderCount += 1                     // Writing state during composition never converges
-
-    Log.d("Recompose", "render=$renderCount")   // Logs on every recomposition
-
-    Column {
-        // Filtering and sorting again on every recomposition; cost grows with data size
-        items.filter { it.isNotBlank() }.sorted().forEach { Text(it) }
-    }
+fun NoteRow(note: Note, onClick: () -> Unit) {
+    Text(note.title, Modifier.clickable(onClick = onClick))
 }
 ```
 
-Good example 1: use `SideEffect` for read-only observation, and cache derived data with `remember`.
+If `Note` is a stable data class of stable properties, and `onClick` is treated as stable under your compiler settings, `NoteRow` can skip when `note` is equal and the click lambda is unchanged.
 
-```kotlin
-// Good 1: separate observation from computation
-@Composable
-fun ItemList(items: List<String>, modifier: Modifier = Modifier) {
-    // Don't write state during composition; run the side effect only after composition succeeds
-    SideEffect {
-        Log.d("Recompose", "ItemList recomposed")
-    }
+## Perfetto composition traces
 
-    // Cache the derived result by input so recomposition doesn't recompute it
-    val visible = remember(items) { items.filter { it.isNotBlank() }.sorted() }
+Layout Inspector is interactive and sampled. Perfetto records a system trace. Add Compose tracing, either through Android Studio's profiler or by enabling composition tracing in a profileable build, then capture a Perfetto trace while you reproduce the jank.
 
-    LazyColumn(modifier = modifier) {
-        // Stable keys let reuse and state follow data identity
-        items(visible, key = { it }) { Text(it) }
-    }
-}
-```
+In the trace, look for `Compose:recompose`, `Compose:layout`, and `Compose:draw` slices on the main thread. A long recompose slice that repeats every frame points to a state read that invalidates too much UI. A long layout slice points to expensive measurement. A long draw slice points to heavy drawing or overdraw.
 
-Good example 2: enable compiler reports and metrics so "why is it not skippable" becomes checkable evidence.
+Composition traces also show whether work lands on the main thread during animation. Combine that timeline with the Layout Inspector counts: the trace shows when the cost occurred, and the counts show which nodes paid it.
 
-```kotlin
-// build.gradle.kts: since Kotlin 2.0 the compose compiler plugin provides the configuration block
-composeCompiler {
-    // Outputs *-composables.txt and *-classes.txt
-    reportsDestination = layout.buildDirectory.dir("compose_reports")
-    metricsDestination = layout.buildDirectory.dir("compose_metrics")
-    // Optional: declare third-party types as stable via a stability configuration file
-    stabilityConfigurationFile = rootProject.layout.projectDirectory.file("compose_stability.conf")
-}
-```
+## A practical order
 
-Together with a stability configuration file, declare third-party types whose source you cannot modify as stable:
-
-```text
-# compose_stability.conf: one fully qualified class name per line
-com.example.thirdparty.Address
-com.example.thirdparty.Money
-```
-
-Good example 3: when you need spatiotemporal localization, quantify objectively with Macrobenchmark instead of eyeballing the frame rate.
-
-```kotlin
-// Good 3: Macrobenchmark measures scroll frame timing
-@RunWith(AndroidJUnit4::class)
-class ScrollBenchmark {
-    @get:Rule
-    val rule = MacrobenchmarkRule()
-
-    @Test
-    fun scrollFeed() = rule.measureRepeated(
-        packageName = "com.example.app",
-        metrics = listOf(FrameTimingMetric()),
-        iterations = 5,
-        startupMode = StartupMode.WARM,
-    ) {
-        startActivityAndWait()
-        // Scroll on the target screen and collect the frame timing distribution
-        device.swipe(500, 1500, 500, 500, 10)
-        device.waitForIdle()
-    }
-}
-```
-
-## 5. Common Pitfalls
-
-| Myth | Fact |
-| --- | --- |
-| "The higher the recomposition count, the worse the performance" | Counts measure frequency, not duration; a lightweight component recomposing frequently may have no impact at all, so you must judge together with a trace |
-| "Writing state during composition just renders one extra time" | It keeps triggering the next composition round, causing infinite recomposition or even an ANR |
-| "Compiler reports are only available in release builds" | They are compile-time artifacts, generated by debug builds too, and unrelated to runtime |
-| "Adding `remember` always makes things faster" | With the wrong key it rebuilds frequently and can even be slower than no caching; keys must cover the real dependencies |
-| "Composition Trace can be left on in production" | Tracing has extra overhead and depends on a debugging library, so it should only be enabled in profiling builds |
-| "Looking at the frame rate is enough to locate the janky component" | Frame rate only shows the outcome; pinpointing a composable requires trace time slices and call stacks |
-
-## 6. Self-Check Checklist
-
-- [ ] You can state the investigation order of the three tools, and what each can and cannot answer.
-- [ ] Given a `*-composables.txt`, you can infer unstable parameters from `skippable = 0`.
-- [ ] You can write the correct way to count recompositions with `SideEffect`, and explain why you cannot write state inside composition.
-- [ ] You know what dependency Composition Trace requires and why it cannot stay on in production.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Start with Layout Inspector counts while reproducing the slow interaction. Confirm parameter stability with compiler reports for the composables that recomposed. Capture a Perfetto trace if the counts look acceptable but frames still miss the deadline. Change one cause at a time, then repeat the same interaction so the three layers stay comparable.

@@ -5,172 +5,46 @@ sidebar_label: "Cancelling Requests"
 description: "Explains the true behavior of Call.cancel, how callbacks and exceptions look after cancellation, and how to reliably abort requests on screen destruction or coroutine cancellation."
 ---
 
-# Cancelling Requests
+`Call.cancel()` asks OkHttp to abort that call as soon as it can. Cancellation is cooperative at the I/O boundary: blocked reads and writes fail, and the call is marked canceled. Bind cancel to the screen or coroutine that started the request so work does not continue after the UI is gone.
 
-> Home entry: **Cancelling Requests — Call.cancel(), cancel when the screen is destroyed, avoid calling back into a destroyed screen**
+## True behavior of `Call.cancel`
 
-## 1. Key Takeaways
+`cancel()` sets the call's canceled flag and closes the underlying streams if the exchange has started. It is safe to call from any thread, including after the call has already finished; a late cancel is a no-op. `isCanceled()` reports whether cancel was requested. `isExecuted()` reports whether `execute()` or `enqueue()` has already been used.
 
-1. `Call.cancel()` is **idempotent and thread-safe** and can be called at any time; once cancelled, an in-flight request is interrupted immediately, the underlying socket is closed, and that connection **is not returned to the connection pool**.
-2. The behavior after cancellation depends on how the call was made: `enqueue` triggers `onFailure(call, IOException("Canceled"))`, while `execute` throws `IOException("Canceled")`. Your callback must therefore distinguish "cancelled" from a "real network failure".
-3. When `execute()` is wrapped in `withContext(Dispatchers.IO)`, **coroutine cancellation does not interrupt the blocking execute**; you must additionally call `call.cancel()` or wrap `enqueue` instead. Otherwise the screen is already destroyed while the request keeps running in the background.
-
-## 2. How It Works
-
-Internally, cancellation is implemented jointly by `RetryAndFollowUpInterceptor` and `RealCall`: `cancel()` marks the `RealCall` as cancelled, closes the current connection's socket, and makes downstream interceptors throw immediately at `proceed`.
-
-| Scenario | How to cancel | Behavior |
-| --- | --- | --- |
-| Async request in flight | `call.cancel()` | `onFailure` receives `IOException("Canceled")` |
-| Sync request blocked | Another thread calls `call.cancel()` | The blocked `execute()` throws `IOException("Canceled")` |
-| Request still queued and not started | `call.cancel()` | The `Call` is dequeued immediately, never runs, and the callback is still invoked |
-| Response body being read | `call.cancel()` | Reading the stream throws; the connection is closed |
-| Timeout-based cancellation | `call.timeout().timeout(...)` | Automatically cancelled when time is up, throwing `InterruptedIOException` |
-
-A few easily overlooked constraints:
-
-- Cancellation is **irreversible**: a cancelled `Call` cannot be reused. To resend, you must call `call.clone()` to get a new `Call`.
-- If cancellation happens after the request has been sent, the server may already have completed the operation while the client never sees the result — cancelling write operations needs to be paired with server-side idempotency or compensation.
-- To check whether a call was cancelled, use `call.isCanceled()` rather than inspecting the `IOException` message in the callback; the latter relies on string constants and is unstable.
-- Concurrency at the `Dispatcher` level is unrelated to cancellation: cancelling a queued `Call` immediately removes it from the queue, so its slot is naturally released.
-
-The right approach on screen destruction is "lifecycle binding": requests in a `ViewModel` should be cancelled together with `viewModelScope`, and a `Callback` should not hold a strong reference to an `Activity`/`Fragment`. Historically OkHttp 3.x's `Call` was rewritten in Kotlin in OkHttp 4.x; the semantics of `cancel()` did not change, but `Call.timeout()` provides more reliable timeout cancellation than a hand-written `Handler.postDelayed { cancel() }`.
-
-## 3. Execution Flow
-
-```mermaid
-sequenceDiagram
-    participant P as "Screen ViewModel"
-    participant C as "Call"
-    participant D as "Dispatcher thread"
-    participant N as "Network layer"
-    P->>C: "Start enqueue and keep the call reference"
-    C->>D: "Submit task for execution"
-    D->>N: "Write request and wait for response"
-    P->>P: "Screen destroyed or scope cancelled"
-    P->>C: "Call cancel"
-    C->>N: "Close socket to interrupt reading"
-    N-->>D: "Throw IOException Canceled"
-    D-->>P: "onFailure receives cancelled"
-    P->>P: "isCanceled is true, ignore and do not update UI"
-```
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-Anti-pattern: only nulling out the reference in `onDestroy`; the request keeps running and the callback still reaches the destroyed screen.
+Cancel does not roll back a request the server has already processed. It only stops the client from waiting and from delivering a normal success path. A `Call` remains single-use after cancellation; build a new call to try again.
 
 ```kotlin
-// Anti-pattern: wrong cancellation timing and no check for cancellation
-class DetailActivity : Activity() {
-    private var call: Call? = null
-    private var textView: TextView? = null
-
-    fun load() {
-        call = client.newCall(request)
-        call?.enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                // If the screen is destroyed this throws NPE, or shows an error on a closed UI
-                textView?.text = "Failed"
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                // No use block, so the connection leaks; also no call.isCanceled() check
-                textView?.text = response.body?.string()
-            }
-        })
-    }
-
-    override fun onDestroy() {
-        textView = null      // Only nulls the reference; the request keeps running, wasting data and battery
-        super.onDestroy()
-    }
-}
+val call = client.newCall(request)
+call.enqueue(callback)
+// later, when the screen is destroyed:
+call.cancel()
 ```
 
-Correct version 1: bind the request to a scope, cancel it uniformly on destruction, and check `isCanceled()` first in the callback.
+`Dispatcher.cancelAll()` cancels every running and queued call on that dispatcher. Use it for logout or process-wide shutdown, not for leaving a single screen.
+
+## Callbacks and exceptions after cancellation
+
+If `execute()` is blocked, cancellation causes it to throw `IOException`, typically with a message such as `Canceled`. The caller must still avoid leaking a `Response` if one was returned before cancel raced with completion.
+
+If the call was enqueued, OkHttp invokes `Callback.onFailure` with an `IOException`. `onResponse` is not used for a canceled call. Check `call.isCanceled()` inside `onFailure` when the UI must ignore abort errors and only surface real network failures.
 
 ```kotlin
-// Correct version 1: hand the Call to the ViewModel so it is cancelled with viewModelScope
-class DetailViewModel : ViewModel() {
-
-    private val uiState = MutableStateFlow<String?>(null)
-
-    fun load(id: String) {
-        val request = Request.Builder()
-            .url("https://api.example.com/detail/$id")
-            .build()
-        val call = client.newCall(request)
-
-        // All child coroutines are cancelled automatically in onCleared; cancel the Call here as well
-        viewModelScope.launch {
-            try {
-                val text = call.awaitText()
-                uiState.value = text
-            } catch (e: IOException) {
-                if (!call.isCanceled()) {     // Being cancelled is not an error; don't report it to the UI
-                    uiState.value = "Failed to load: ${e.message}"
-                }
-            }
-        }
-    }
-}
-
-// Wrap enqueue in a suspending function so cancelling the coroutine also cancels the Call
-private suspend fun Call.awaitText(): String = suspendCancellableCoroutine { cont ->
-    enqueue(object : Callback {
-        override fun onFailure(call: Call, e: IOException) {
-            if (cont.isActive) cont.resumeWithException(e)
-        }
-
-        override fun onResponse(call: Call, response: Response) {
-            response.use {
-                if (cont.isActive) cont.resume(it.body?.string().orEmpty())
-            }
-        }
-    })
-    // Interrupt the network request when the coroutine is cancelled, avoiding transfer after the screen is destroyed
-    cont.invokeOnCancellation { cancel() }
+override fun onFailure(call: Call, e: IOException) {
+    if (call.isCanceled()) return
+    showError(e)
 }
 ```
 
-Correct version 2: give the request a hard deadline that cancels it automatically on timeout.
+Reads on a response body after cancel also throw `IOException`. Close the response if you already obtained one.
 
-```kotlin
-// Correct version 2: no hand-written Handler.postDelayed; use Call's built-in timeout directly
-fun loadWithDeadline(callback: (Result<String>) -> Unit) {
-    val call = client.newCall(request)
-    // If there is no result within 5 seconds, the call is cancelled automatically and the callback receives Canceled
-    call.timeout().timeout(5, TimeUnit.SECONDS)
-    call.enqueue(object : Callback {
-        override fun onFailure(call: Call, e: IOException) {
-            callback(Result.failure(e))
-        }
+## Aborting on screen destruction
 
-        override fun onResponse(call: Call, response: Response) {
-            response.use { callback(Result.success(it.body?.string().orEmpty())) }
-        }
-    })
-}
-```
+Store the `Call` when the screen starts the request. In `onDestroy`, `onCleared`, or the Compose `DisposableEffect` cleanup, call `cancel()` on every outstanding call. Do not rely on the callback noticing that the activity is finishing; without cancel, the dispatcher thread still runs and may touch destroyed state.
 
-## 5. Common Pitfalls
+For several calls, keep a set or cancel a shared tag by iterating your own list. OkHttp does not cancel by tag automatically.
 
-| Misconception | Reality |
-| --- | --- |
-| Nulling out references is enough when a screen is destroyed | The request is still in flight and the callback still fires; you must explicitly `cancel()` |
-| Coroutine cancellation automatically interrupts `execute()` | Blocking calls don't respond to coroutine cancellation; you must `call.cancel()` or wrap `enqueue` instead |
-| The connection can be reused after `cancel()` | Cancellation closes the socket, so that connection is discarded |
-| A cancelled `Call` can be resent | Cancellation is irreversible; use `call.clone()` to create a new `Call` |
-| Detecting cancellation via the `IOException` message | Use `call.isCanceled()`; the string depends on internal constants that may change across versions |
-| Cancelling write requests has no side effects | The request may have already reached the server and succeeded; cancellation only affects how long the client waits |
+## Aborting on coroutine cancellation
 
-## 6. Self-Check List
+The `Call.await()` extension registers cancellation of the coroutine with `Call.cancel()`. When the coroutine scope is cancelled, the HTTP call is aborted and `await()` throws.
 
-- [ ] Can describe how `cancel()` behaves differently under `enqueue` and `execute`.
-- [ ] Can explain why a cancelled connection does not return to the connection pool.
-- [ ] Can write code using `suspendCancellableCoroutine` + `invokeOnCancellation` to propagate cancellation to the `Call`.
-- [ ] Know why the callback should check `isCanceled()` before deciding whether to report an error.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Wrapping `execute()` in `withContext(Dispatchers.IO)` does **not** interrupt the blocked thread when the coroutine is cancelled. Prefer `enqueue()` plus `suspendCancellableCoroutine`, or `await()`, and invoke `call.cancel()` from `invokeOnCancellation`. Tie the coroutine to `viewModelScope` or a composition scope so leaving the screen cancels both the job and the call.

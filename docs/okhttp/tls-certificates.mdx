@@ -5,158 +5,37 @@ sidebar_label: "TLS & Certificates"
 description: "Explains OkHttp's TLS configuration entry points, the trust-chain verification flow, and how to properly handle self-signed certificates and enterprise internal CA certificates."
 ---
 
-# TLS & Certificates
+OkHttp uses the platform TLS stack for `https://` calls. Trust decisions come from an `SSLSocketFactory` plus an `X509TrustManager`, then a hostname check. Custom certificates belong on those entry points, with the platform trust store kept for ordinary public hosts.
 
-> Home entry: **TLS & Certificates — SSLSocketFactory, X509TrustManager, and self-signed certificate handling**
+## TLS configuration entry points
 
-## 1. Key Takeaways
+The supported factory method is `OkHttpClient.Builder.sslSocketFactory(SSLSocketFactory, X509TrustManager)`. The two-argument form supplies both the socket factory and the trust manager OkHttp needs for chain cleaning and pinning. `connectionSpecs` selects TLS versions and cipher suites: the default list is `MODERN_TLS` followed by `CLEARTEXT`. `hostnameVerifier` defaults to `OkHostnameVerifier`, which matches the certificate against the URL host.
 
-1. By default OkHttp uses the platform's default `SSLSocketFactory` and `X509TrustManager` (on Android, the system root certificate store); you **don't need to and shouldn't** configure them manually. Only self-signed certificates, enterprise internal CAs, and mutual TLS (mTLS) require replacement.
-2. The two parameters of `sslSocketFactory(factory, trustManager)` **must come as a pair**: replacing only the SocketFactory without passing a TrustManager makes OkHttp 4 throw `IllegalArgumentException`, because the TrustManager is used for hostname/certificate-chain verification extensions beyond SNI.
-3. The right way to handle self-signed certificates is to **put the CA certificate into a custom `KeyStore`** (or Android's `networkSecurityConfig`), not to leave `checkServerTrusted` empty — the latter downgrades HTTPS to HTTP.
-
-## 2. How It Works
-
-In OkHttp, TLS is jointly determined by `ConnectionSpec` + `SSLSocketFactory` + `X509TrustManager`, configured through `OkHttpClient.Builder`:
+`HandshakeCertificates` in the `okhttp-tls` artifact builds a factory and trust manager from PEM certificates. Call `addPlatformTrustedCertificates()` to keep the system CAs, then `addTrustedCertificate()` for extra anchors.
 
 ```kotlin
-fun sslSocketFactory(
-  sslSocketFactory: SSLSocketFactory,
-  trustManager: X509TrustManager,
-): Builder
-
-fun connectionSpecs(connectionSpecs: List<ConnectionSpec>): Builder   // Defaults to MODERN_TLS + CLEARTEXT
-```
-
-The verification order during the handshake is handled jointly by JSSE and OkHttp:
-
-| Stage | Performed by | Failure symptom |
-| --- | --- | --- |
-| Selecting protocol and cipher suites | `ConnectionSpec` (defaults to `MODERN_TLS`: TLS 1.2+) | `SSLHandshakeException: Protocol ... is not supported` |
-| Certificate chain verification | `X509TrustManager.checkServerTrusted(chain, authType)` | `SSLHandshakeException: Trust anchor for certification path not found` |
-| Hostname verification | `OkHostnameVerifier` (unless a `hostnameVerifier` is set) | `SSLPeerUnverifiedException: Hostname ... not verified` |
-| Public key pinning | `CertificatePinner` (optional) | `SSLPeerUnverifiedException: Certificate pinning failure` |
-| Mutual TLS | Server requests a client certificate | `SSLHandshakeException: Received fatal alert: certificate_required` |
-
-Responsibilities of the three `X509TrustManager` methods:
-
-| Method | When it's called | Notes |
-| --- | --- | --- |
-| `checkServerTrusted(chain, authType)` | On every handshake to verify the server certificate chain | Must throw `CertificateException` on failure; an empty implementation means "trust everything" |
-| `checkClientTrusted(chain, authType)` | When the server verifies the client certificate | Usually not called on the client side, but the interface must still be implemented |
-| `getAcceptedIssuers()` | JSSE builds the list of trust anchors | Returning `emptyArray()` can abort the handshake under some TLS implementations |
-
-Four choices for trust sources:
-
-| Option | Trust scope | Effort | Good for |
-| --- | --- | --- | --- |
-| Platform default (no configuration) | System root store | None | All public HTTPS; **should be the default choice** |
-| Custom `KeyStore` + `TrustManagerFactory` | Only the CAs you add | Medium; must bundle certificates | Enterprise intranet, self-hosted CA |
-| Android `networkSecurityConfig` | Per-domain, can apply to debug only | Low; pure XML | Recommended approach on Android 7+ |
-| Trust all certificates (empty `checkServerTrusted`) | Any certificate | Low | **Forbidden**; vulnerable to interception by any man-in-the-middle |
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Initiate HTTPS request"] --> B["Establish TCP connection"]
-    B --> C["SSLContext creates SSLSocket"]
-    C --> D["TLS handshake, fills in domain via SNI"]
-    D --> E["Server returns certificate chain"]
-    E --> F["X509TrustManager verifies certificate chain"]
-    F --> G{"Issued by a trusted CA"}
-    G -->|"No"| H["Throw SSLHandshakeException"]
-    G -->|"Yes"| I["OkHostnameVerifier verifies domain"]
-    I --> J{"Domain matches"}
-    J -->|"No"| K["Throw SSLPeerUnverifiedException"]
-    J -->|"Yes"| L["Optional CertificatePinner verifies public key"]
-    L --> M["Handshake complete, start sending requests"]
-```
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-Counter-example: when the handshake fails, instead of completing the trust chain, the request is downgraded to cleartext — this kind of "workaround" is the most common change seen in code review.
-
-```kotlin
-// Counter-example: after a self-signed certificate handshake fails, allow cleartext connections
-val badClient = OkHttpClient.Builder()
-    .connectionSpecs(listOf(ConnectionSpec.CLEARTEXT))   // Cleartext only, which gives up TLS entirely
-    .build()
-// Another, even more common "workaround" is a custom X509TrustManager whose checkServerTrusted never throws,
-// combined with hostnameVerifier { _, _ -> true }. Both have the same effect: a man-in-the-middle can decrypt and tamper with all traffic.
-```
-
-Good example 1: put the CA certificate into a custom `KeyStore` and trust only that one CA, keeping all other verification strict.
-
-```kotlin
-// Good example 1: trust only the internal CA bundled in the app
-fun createClient(context: Context): OkHttpClient {
-    // 1. Load the certificate; supports X.509 PEM / DER
-    val certificateFactory = CertificateFactory.getInstance("X.509")
-    val ca = context.resources.openRawResource(R.raw.internal_ca).use {
-        certificateFactory.generateCertificate(it) as X509Certificate
-    }
-
-    // 2. Put it into an empty KeyStore as the only trust anchor
-    val keyStore = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null) }
-    keyStore.setCertificateEntry("internal-ca", ca)
-
-    // 3. TrustManagerFactory builds a TrustManager using the default PKIX algorithm
-    val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
-    tmf.init(keyStore)
-    // trustManagers may include other implementations, so filter out X509TrustManager
-    val trustManager = tmf.trustManagers.filterIsInstance<X509TrustManager>().first()
-
-    // 4. Initialize SSLContext with the same TrustManager so both sides stay consistent
-    val sslContext = SSLContext.getInstance("TLS").apply {
-        init(null, arrayOf<TrustManager>(trustManager), SecureRandom())
-    }
-
-    return OkHttpClient.Builder()
-        .sslSocketFactory(sslContext.socketFactory, trustManager)   // Both must be passed as a pair
-        .build()
-}
-```
-
-Good example 2: use `okhttp-tls`'s `HandshakeCertificates` to assemble it; the code is shorter and less error-prone when pairing SocketFactory with TrustManager.
-
-```kotlin
-// Good example 2: okhttp-tls wrapper, depends on com.squareup.okhttp3:okhttp-tls
-val ca: X509Certificate = loadCaCertificate(context)   // Read from assets / raw
-
-val handshakeCertificates = HandshakeCertificates.Builder()
-    .addTrustedCertificate(ca)        // Trust only this self-signed CA
-    // Add .addPlatformTrustedCertificates() too if you also need to trust public certificates
+val certificates = HandshakeCertificates.Builder()
+    .addPlatformTrustedCertificates()
+    .addTrustedCertificate(internalCa)
     .build()
 
 val client = OkHttpClient.Builder()
-    .sslSocketFactory(
-        handshakeCertificates.sslSocketFactory(),
-        handshakeCertificates.trustManager,
-    )
+    .sslSocketFactory(certificates.sslSocketFactory(), certificates.trustManager)
     .build()
 ```
 
-If the goal is "only let debug builds trust the user-installed proxy certificate", XML is a better fit on Android 7+: in `res/xml/network_security_config.xml`, write `debug-overrides` and `<certificates src="user" />`, then reference it with `android:networkSecurityConfig`. This approach requires no Kotlin code changes and does not leak into release builds.
+## Trust-chain verification flow
 
-## 5. Common Pitfalls
+After TCP connect, OkHttp starts the TLS handshake. The server presents a leaf certificate and usually one or more intermediates. The `X509TrustManager` checks that the chain leads to a trusted anchor, that each signature is valid, and that dates and key usage are acceptable. OkHttp then runs hostname verification: DNS names or IP addresses in the certificate must match the request host. A successful handshake yields a `Handshake` on the `Response`, including `peerCertificates`.
 
-| Misconception | Reality |
-| --- | --- |
-| Calling only `sslSocketFactory(factory)` | OkHttp 4 removed the single-argument overload; you must also pass `X509TrustManager`, otherwise it throws `IllegalArgumentException` |
-| Casting `trustManagers[0]` to `X509TrustManager` | The array may contain non-X.509 implementations, so the cast can throw `ClassCastException`; use `filterIsInstance` |
-| Putting only a single leaf certificate for a self-signed cert | Everything fails as soon as the server rotates its certificate; trust the CA that issued it, not one leaf certificate |
-| Leaving `hostnameVerifier { _, _ -> true }` in release builds | With hostname verification disabled, any domain holding a valid certificate can impersonate your service |
-| Shipping debug trust-all configuration | Such config usually sits behind a `BuildConfig.DEBUG` branch; make sure release uses the platform default trust chain |
-| Forgetting Android 7+ no longer trusts user certificates | For packet capture or intranet testing you need `debug-overrides` in `networkSecurityConfig`, otherwise you get `Trust anchor not found` |
+Failure at this stage surfaces as `SSLHandshakeException` or `SSLPeerUnverifiedException`. Those errors mean the presented identity did not match the configured trust rules.
 
-## 6. Self-Check List
+## Self-signed certificates and enterprise internal CAs
 
-- [ ] Be able to write the signature of `sslSocketFactory(SSLSocketFactory, X509TrustManager)` and explain why they must be passed as a pair.
-- [ ] Be able to explain that certificate chain verification (TrustManager) and hostname verification (HostnameVerifier) are two independent stages.
-- [ ] Be able to implement a client that trusts only a self-signed CA using `CertificateFactory` + `KeyStore` + `TrustManagerFactory`.
-- [ ] Know why "trust all certificates" is forbidden and why Android's `networkSecurityConfig` is the right replacement.
+A self-signed leaf is its own issuer. Trust that exact certificate, or a dedicated CA that signed it, through `HandshakeCertificates` or a custom `X509TrustManager` that loads only those anchors. Keep hostname verification enabled so a stolen certificate for another host still fails.
 
-## Further Reading
+An enterprise internal CA is the same pattern at larger scale: add the organization's root or intermediate as a trusted certificate, and keep platform CAs if the app also talks to public HTTPS. Limit custom trust to the hosts that need it. An all-trusting `X509TrustManager` accepts any chain and removes the protection TLS is meant to provide.
 
-- Back to [Knowledge Base overview](/docs/)
+Ship the CA or pinned leaf with the app, rotate it with a planned release, and test both the internal host and a public host after changing `sslSocketFactory`.
+
+Keep `hostnameVerifier` at the default unless a documented test host requires a custom matcher. A custom verifier that returns true for every host undoes the identity check that follows chain validation. After any trust change, inspect `response.handshake?.peerCertificates` on a successful call and confirm the expected leaf and issuer appear in that list.

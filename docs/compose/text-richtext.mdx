@@ -5,194 +5,48 @@ sidebar_label: "Text & Rich Text"
 description: "Explains how AnnotatedString is constructed, the division of labor between SpanStyle and ParagraphStyle, and modern patterns for links and clickable text."
 ---
 
-# Text & Rich Text
+`Text` can render a plain `String` or an `AnnotatedString`. An `AnnotatedString` is a character sequence plus a list of ranges. Each range carries a `SpanStyle`, a `ParagraphStyle`, a string annotation, or a link. Build the value once from state, then pass it to `Text`. Mutating styles after layout is the wrong model; rebuild the annotated value when the content or theme changes.
 
-> Homepage entry: **Text & Rich Text — AnnotatedString, SpanStyle, ClickableText / LinkAnnotation**
+## Constructing AnnotatedString
 
-## 1. Key Takeaways
-
-1. The only vehicle for rich text is `AnnotatedString`, composed of plain text plus a series of `Range<SpanStyle>` / `Range<ParagraphStyle>` / `Range<AnnotatedString.Annotation>`. `Text` has two overloads: passing a `String` takes the simple path, and only passing an `AnnotatedString` processes these ranges.
-2. `SpanStyle` applies to **character ranges** (color, font size, font weight, background, underline), while `ParagraphStyle` applies to **paragraphs** (alignment, line height, indentation). Mixing them up is the root cause of problems like "the whole paragraph is centered but only half a sentence turns red".
-3. Clickable text has migrated from `ClickableText` to `Text` + `LinkAnnotation`: `ClickableText` has been deprecated since Compose 1.7, and new code should use `addLink(LinkAnnotation.Clickable(...))` or `withLink(LinkAnnotation.Url(...))`, so that clicking, accessibility and long-press selection all work properly.
-
-## 2. How It Works
-
-### Three Ways to Build an AnnotatedString
-
-| Method | Signature | When to use |
-| --- | --- | --- |
-| Direct construction | `AnnotatedString(text: String, spanStyles: List<Range<SpanStyle>>, paragraphStyles: List<Range<ParagraphStyle>>)` | Ranges are known and need manual assembly |
-| Builder | `buildAnnotatedString { withStyle(...) { append(...) } }` | The vast majority of cases, most readable |
-| Append links | `addLink(LinkAnnotation.Url(url, styles), start, end)` | Clickable links and topics within rich text |
-
-### Common SpanStyle Parameters
-
-| Parameter | Type | Purpose |
-| --- | --- | --- |
-| `color` | `Color` | Text color |
-| `fontSize` | `TextUnit` | Font size, e.g. `12.sp` |
-| `fontWeight` | `FontWeight` | Font weight, e.g. `FontWeight.Bold` |
-| `background` | `Color` | Text background color, for highlighting |
-| `textDecoration` | `TextDecoration` | Underline, strikethrough |
-| `letterSpacing` | `TextUnit` | Letter spacing |
-| `baselineShift` | `BaselineShift` | Superscript/subscript, e.g. `BaselineShift.Superscript` |
-
-### Three Generations of Click Support
-
-| Approach | Usage | Status |
-| --- | --- | --- |
-| Manual `pointerInput` + `TextLayoutResult` hit testing | Compute character offsets yourself | Works, but tedious |
-| `ClickableText` | `ClickableText(text, onClick = { offset -> ... })` | Deprecated; no link semantics or long-press selection |
-| `Text` + `LinkAnnotation` | `withLink(LinkAnnotation.Url(...))` / `addLink(LinkAnnotation.Clickable(...))` | Recommended; built-in hit area, accessibility and styling |
-
-`LinkAnnotation.Url` delegates opening external links to `LocalUriHandler`; `LinkAnnotation.Clickable` uses a custom `tag` with a `LinkInteractionListener` to handle internal navigation, for example tapping `#Topic` to go to the topic page.
-
-### Why Rich Text Should Be Cached
-
-Every execution of `buildAnnotatedString` allocates an `AnnotatedString`, a range list and several `SpanStyle` objects. If it is called directly inside a composable, it is rebuilt on every recomposition (including unrelated parent state changes), which is a noticeable allocation source when there are many items. The right approach is `remember(text, keyword) { buildHighlighted(text, keyword) }`.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Get the raw string and highlight keyword"] --> B["buildAnnotatedString constructs an AnnotatedString"]
-    B --> C["withStyle wraps matching segments<br/>generating Range spans"]
-    C --> D{"Need clickable support"}
-    D -- "Yes" --> E["addLink writes a LinkAnnotation"]
-    D -- "No" --> F["Keep only SpanStyle ranges"]
-    E --> G["Text receives the AnnotatedString"]
-    F --> G
-    G --> H["Layout phase produces a TextLayoutResult"]
-    H --> I["Draw each range with different styles"]
-    I --> J{"Did the user tap a link area"}
-    J -- "Url link" --> K["Hand off to LocalUriHandler.openUri"]
-    J -- "Clickable link" --> L["Callback LinkInteractionListener<br/>dispatch business action by tag"]
-    J -- "No hit" --> M["Plain text, no response"]
-```
-
-## 4. Code: From Problematic to Correct
-
-The anti-pattern uses the deprecated `ClickableText` and re-runs the regex to build rich text on every recomposition.
+The builder DSL is `buildAnnotatedString`. `append` adds characters. `withStyle` applies a style to the block it wraps. `pushStringAnnotation` / `pop` still exist for custom tags, but links now have a dedicated API.
 
 ```kotlin
-// Anti-pattern: ClickableText is deprecated, and the AnnotatedString is rebuilt on every recomposition
-@Composable
-fun BadRichText(text: String, keyword: String, onClickKeyword: () -> Unit) {
-    val annotated = buildAnnotatedString {
-        val start = text.indexOf(keyword)          // executed on every recomposition
-        if (start >= 0) {
-            withStyle(SpanStyle(color = Color.Red, fontWeight = FontWeight.Bold)) {
-                append(text.substring(start, start + keyword.length))
-            }
-        }
+val label = buildAnnotatedString {
+    append("Read the ")
+    withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+        append("release notes")
     }
-
-    ClickableText(text = annotated, onClick = { offset -> onClickKeyword() })
+    append(" before you upgrade.")
 }
+Text(text = label, style = MaterialTheme.typography.bodyLarge)
 ```
 
-Good example 1 uses `buildAnnotatedString` + `withStyle` for keyword highlighting and caches the result with `remember`.
+`AnnotatedString` is immutable. Store it in `remember` when construction is expensive and the inputs are stable. Theme colors belong in the remember keys, because a `SpanStyle(color = ...)` captures the color at construction time.
+
+## SpanStyle and ParagraphStyle
+
+`SpanStyle` applies to a character range: `color`, `fontSize`, `fontWeight`, `fontStyle`, `letterSpacing`, `textDecoration`, `background`, and similar glyph properties. Use it for emphasis, inline code, or a colored status word inside a sentence.
+
+`ParagraphStyle` applies to a paragraph: `textAlign`, `textIndent`, `lineHeight`, and `textDirection`. A paragraph boundary is a newline in the annotated text, or the start and end of the whole string. Use `ParagraphStyle` when one block of a multi-paragraph `Text` needs a different alignment or indent.
+
+Do not put paragraph alignment in a `SpanStyle`. Do not put font weight in a `ParagraphStyle`. The two types split inline appearance from block layout.
+
+## Links and clickable text
+
+Modern Compose represents a link with `LinkAnnotation`. `LinkAnnotation.Url` opens a URI through the platform URI handler. `LinkAnnotation.Clickable` invokes a listener you supply. Attach either with `withLink` inside `buildAnnotatedString`. `Text` then handles hit testing, focus, and accessibility for those ranges.
 
 ```kotlin
-// Good example 1: highlight and cache; the AnnotatedString is not rebuilt when the inputs are unchanged
-@Composable
-fun HighlightedText(text: String, keyword: String) {
-    // Colors are composition-scoped reads; read them first and pass to remember to avoid reading the theme inside a non-composable lambda
-    val highlightColor = MaterialTheme.colorScheme.primary
-    val highlightBackground = MaterialTheme.colorScheme.primaryContainer
-
-    val annotated = remember(text, keyword, highlightColor, highlightBackground) {
-        buildAnnotatedString {
-            var cursor = 0
-            while (cursor < text.length) {
-                val start = text.indexOf(keyword, cursor, ignoreCase = true)
-                if (start < 0 || keyword.isEmpty()) {
-                    append(text.substring(cursor))
-                    break
-                }
-                append(text.substring(cursor, start))
-                withStyle(
-                    SpanStyle(
-                        color = highlightColor,
-                        fontWeight = FontWeight.SemiBold,
-                        background = highlightBackground
-                    )
-                ) {
-                    append(text.substring(start, start + keyword.length))
-                }
-                cursor = start + keyword.length
-            }
+val body = buildAnnotatedString {
+    append("See the ")
+    withLink(LinkAnnotation.Url("https://developer.android.com")) {
+        withStyle(SpanStyle(color = MaterialTheme.colorScheme.primary, textDecoration = TextDecoration.Underline)) {
+            append("Android Developers")
         }
     }
-
-    Text(
-        text = annotated,
-        style = MaterialTheme.typography.bodyLarge,
-        maxLines = 3,
-        overflow = TextOverflow.Ellipsis
-    )
+    append(" site.")
 }
+Text(body)
 ```
 
-Good example 2 adds two kinds of links to rich text: `LinkAnnotation.Url` for external URLs and `LinkAnnotation.Clickable` with custom styling for internal topics.
-
-```kotlin
-// Good example 2: link-rich text; URLs open via the system, topics go through internal callbacks
-@Composable
-fun LinkRichText(text: String, onTopicClick: (String) -> Unit) {
-    val topicStyle = TextLinkStyles(
-        style = SpanStyle(
-            color = MaterialTheme.colorScheme.primary,
-            textDecoration = TextDecoration.Underline
-        )
-    )
-
-    val annotated = buildAnnotatedString {
-        append("See ")
-        withLink(
-            LinkAnnotation.Url(
-                url = "https://developer.android.com/jetpack/compose",
-                styles = topicStyle
-            )
-        ) {
-            append("official docs")
-        }
-        append(", or check ")
-        val start = length
-        append("#Compose")
-        addLink(
-            LinkAnnotation.Clickable(
-                tag = "topic",
-                styles = topicStyle,
-                linkInteractionListener = LinkInteractionListener { onTopicClick("Compose") }
-            ),
-            start = start,
-            end = length
-        )
-    }
-
-    Text(text = annotated, style = MaterialTheme.typography.bodyMedium)
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Fact |
-| --- | --- |
-| Passing a `String` to `Text` behaves the same as passing an `AnnotatedString` | Only an `AnnotatedString` processes range styles and link annotations |
-| `SpanStyle` can do paragraph alignment | Alignment, line height and indentation belong to `ParagraphStyle`; use `withStyle(ParagraphStyle(...))` |
-| `ClickableText` is the only way | It is deprecated; `LinkAnnotation` supports clicking, accessibility and link semantics |
-| Calling `withStyle` after `append("abc")` takes effect | `withStyle` only applies to the `append` calls inside it; if the order is reversed it has no effect |
-| Rich text can be built casually inside composition | It allocates objects on every recomposition; `remember` the key inputs |
-| `maxLines` and `overflow` do not work for rich text | They work for `AnnotatedString` as well, but the style at the truncation point does not automatically add ellipsis styling |
-
-## 6. Self-Check List
-
-- [ ] Can name the kinds of ranges that make up an `AnnotatedString`, and the division of labor between `SpanStyle` and `ParagraphStyle`.
-- [ ] Can write keyword highlighting with `buildAnnotatedString` + `withStyle`, and explain why `remember` is needed.
-- [ ] Knows `ClickableText` is deprecated, and can write usage for both `LinkAnnotation.Url` and `LinkAnnotation.Clickable`.
-- [ ] Can explain the range parameters of `withLink` / `addLink`, avoiding styles applied to the wrong positions.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+`ClickableText` is deprecated. Prefer `LinkAnnotation` so TalkBack and keyboard users receive a real link or click action. For a fully custom gesture on a whole `Text`, `Modifier.clickable` remains valid; use it when the entire string is one action, and use `LinkAnnotation` when only a range is interactive.

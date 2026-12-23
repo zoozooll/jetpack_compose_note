@@ -5,166 +5,47 @@ sidebar_label: "Flow Backpressure & Buffering"
 description: "Starting from the premise that producer and consumer run serially, explains whether buffer, conflate, collectLatest, and onBufferOverflow drop data, which item they drop, and whether they block the upstream."
 ---
 
-# Flow Backpressure & Buffering
+A **Flow** is a stream of values. By default the producer and the collector run in series: `emit` suspends until the collector finishes the current value, then the producer may emit the next one. No value is dropped, and a slow collector **blocks** the upstream by suspending it. Buffering operators change that handshake when the two sides run at different speeds.
 
-> Home entry: **Flow Backpressure & Buffering — semantic differences between buffer / conflate / collectLatest**
+## Default serial execution
 
-## 1. Core Conclusions
-
-1. By default, Flow production and consumption run **serially in the same coroutine**; slow consumption directly slows down upstream `emit`, which is a kind of "natural backpressure" — no data is lost, but throughput is very low.
-2. `buffer(n)` inserts a `Channel` in the middle so upstream and downstream run concurrently; `Channel.BUFFERED` has a default capacity of **64** (`DEFAULT_BUFFER_SIZE`), and upstream suspends when the buffer is full.
-3. `conflate()` is equivalent to a buffer with capacity 1 and `onBufferOverflow = DROP_OLDEST`, **keeping only the latest value**; `collectLatest` instead cancels the previous processing block — the former drops "unprocessed values", the latter drops "unfinished processing".
-
-## 2. How It Works
-
-### 1. Why the Default Drags Each Other Down
-
-In `flow { emit(x) }`, `emit` is implemented as `collector.emit(value)`; it is a **suspending function** that directly invokes the downstream lambda. So the whole chain is one synchronous call stack:
-
-```
-flow builder → map → filter → collect's lambda
-```
-
-There is no concurrency point on this stack; if consumption takes 100ms, upstream waits 100ms for every `emit`. This is "Flow without a buffer".
-
-### 2. What buffer Does
-
-`buffer(capacity, onBufferOverflow)` returns a `ChannelFlowOperator`, which internally uses `produceIn` to run the upstream in a separate coroutine and hands elements to downstream through a `Channel`. Upstream and downstream then run in different coroutines, creating concurrency. `flowOn` is actually syntactic sugar for `buffer + switching dispatcher`, so **writing `flowOn` already introduces a layer of buffering with default capacity 64** — an implicit behavior many people are unaware of.
-
-### 3. Exact Semantics of the Four Strategies
-
-| Strategy | Drops data? | Which item is dropped | Blocks upstream? | Typical scenario |
-| --- | --- | --- | --- | --- |
-| Default (no buffer) | No | Not applicable | Yes, fully synchronous | Sequential tasks that must process every item |
-| `buffer(64)` | Blocks when full, no drops | None | Suspends when buffer is full | Short bursts, no data loss allowed |
-| `buffer(n, DROP_OLDEST)` | Yes | The oldest unconsumed value | No | Real-time first, such as sensor data |
-| `buffer(n, DROP_LATEST)` | Yes | The most recently arrived item | No | Need to keep the initial batch |
-| `conflate()` | Yes | All intermediate unconsumed values, keeping only the latest | No | UI state refresh |
-| `collectLatest` | Processing is cancelled, values are not dropped | The previous unfinished processing | Upstream not blocked | Render result keeps only the latest |
-
-`onBufferOverflow` and `conflate` have a hard constraint: **`DROP_LATEST` / `DROP_OLDEST` require capacity greater than 0, or conflate mode**, otherwise parameter validation fails with errors like `IllegalArgumentException: Attempt to use a non-suspending buffer with a suspending...`.
-
-### 4. Which Part Does collectLatest Cancel Exactly
-
-`collectLatest` starts a child coroutine for each element to run the lambda, and cancels the old child coroutine when a new element arrives. Therefore:
-
-- Upstream is unaffected and keeps calling `emit` at its own pace;
-- If the cancelled lambda has `try/finally`, `finally` executes (usable for closing streams or releasing resources);
-- If the lambda contains a non-cancellable blocking call (such as `Thread.sleep` or IO that ignores interrupts), cancellation does not take effect immediately and the old processing still runs to completion — this is the most common reason `collectLatest` appears to fail.
-
-## 3. Execution Flowchart
-
-```mermaid
-flowchart TD
-    A["Upstream flow emits an element every 10ms"] --> B{"Downstream processing takes 100ms, which option to choose"}
-    B -- "No operator at all" --> C["emit suspends waiting for processing to finish"]
-    C --> D["Throughput equals processing speed; may pile up further upstream"]
-    B -- "buffer 64" --> E["Write into a channel of capacity 64"]
-    E --> F{"Is the channel full"}
-    F -- "Not full" --> G["Upstream keeps emitting, concurrent with consumption"]
-    F -- "Full" --> H["Upstream suspends until a slot is free"]
-    B -- "conflate" --> I["Keep only the latest value; older ones are overwritten"]
-    I --> J["Upstream never blocks, but intermediate values are lost"]
-    B -- "collectLatest" --> K["New value arrives and cancels the previous processing block"]
-    K --> L["Cancellation propagates to suspension points inside that lambda"]
-    G --> M["Downstream consumes at its own speed"]
-    H --> M
-    J --> M
-    L --> M
-```
-
-## 4. Code: From Problematic to Correct
-
-### Counterexample: High-Frequency Events + Slow Processing Drags the Whole Chain Down
+In the default pipeline, one value is in flight. The collector's work is part of the same sequential chain as `emit`. Backpressure is automatic: the producer waits. Every emitted item is processed, in order.
 
 ```kotlin
-// Counterexample: one event every 10ms, processing takes 100ms
-// With no buffer, emit keeps waiting for downstream, effectively becoming "process one every 100ms, with an endlessly growing event queue"
-fun observeTouch(events: Flow<Touch>): Flow<Result> = events
-    .map { touch ->
-        val r = heavyCompute(touch) // 100ms of CPU computation
-        r
-    }
-```
-
-Worse still is collecting such processing on the main thread: `collect` runs on `Dispatchers.Main`, directly causing dropped frames.
-
-### Good Example 1: buffer Lets Upstream and Downstream Run Concurrently
-
-```kotlin
-fun observeTouch(events: Flow<Touch>): Flow<Result> = events
-    .buffer(capacity = 64)              // Upstream and downstream run in different coroutines, at most 64 items pending
-    .map { heavyCompute(it) }
-    .flowOn(Dispatchers.Default)        // Note: flowOn itself also implies a layer of buffering
-```
-
-### Good Example 2: Use conflate for UI Refresh, Rendering Only the Latest
-
-```kotlin
-// Progress-like data only needs the latest value; intermediate steps are meaningless
-viewModelScope.launch(Dispatchers.Main) {
-    downloadProgress
-        .conflate()                     // Equivalent to buffer(1, DROP_OLDEST)
-        .collect { progress -> renderProgress(progress) }
+flow {
+    emit(1)
+    emit(2)
+}.collect { value ->
+    delay(100)
+    println(value)
 }
 ```
 
-### Good Example 3: collectLatest Keeps Rendering in Sync with the Latest State
+Use this default when every event must be handled and delay is acceptable.
+
+## `buffer` and `onBufferOverflow`
+
+`buffer` starts the upstream in a separate coroutine and places emitted values in a channel. The collector reads from that channel. Production and collection can overlap. `buffer()` uses the default capacity of 64. `buffer(n)` sets an explicit capacity.
+
+`onBufferOverflow` chooses what happens when that channel is full:
+
+| Policy | Drops data? | Which item is dropped? | Blocks upstream? |
+| --- | --- | --- | --- |
+| `SUSPEND` (default) | No | None | Yes, `emit` suspends while the buffer is full |
+| `DROP_OLDEST` | Yes | The oldest value waiting in the buffer | No |
+| `DROP_LATEST` | Yes | The newest value, the one being emitted now | No |
 
 ```kotlin
-// Cancel the previous render round whenever a new state arrives, so slow renders do not overwrite newer results
-viewModelScope.launch {
-    stateFlow
-        .map { it.filter }
-        .collectLatest { filter ->
-            try {
-                val items = repo.query(filter)   // Cancellable suspending call
-                render(items)
-            } finally {
-                // Also executes when cancelled, used to clean up temporary resources
-                releaseTempBuffer()
-            }
-        }
-}
+events.buffer(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    .collect { handle(it) }
 ```
 
-### Good Example 4: Use Explicit onBufferOverflow for Dropping Strategies
+With the default `SUSPEND` policy, `buffer` does not drop values. `DROP_OLDEST` keeps the buffer filled with newer values. `DROP_LATEST` keeps the values already queued and discards the incoming one. Neither dropping policy suspends the producer for lack of space.
 
-```kotlin
-// Explicitly expresses "old values may be dropped" and specifies the capacity
-sensorFlow
-    .buffer(capacity = 32, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-    .collect { sample -> chart.append(sample) }
-```
+## `conflate` and `collectLatest`
 
-### Good Example 5: Hand CPU-Intensive Tasks to Default and Control Concurrency
+`conflate` also decouples the two sides, but the buffer holds only the most recent value. If the collector is still busy when new values arrive, older pending values are dropped. The item that survives is the latest one emitted while the collector was occupied. The producer does not wait for the collector to catch up, so upstream is not blocked by a slow collector. Use conflation for state snapshots, such as the newest UI model, where skipped intermediate values are acceptable.
 
-```kotlin
-// Processing items one by one while limiting concurrency is a different concern: use flatMapMerge's concurrency parameter
-fun processAll(files: Flow<File>): Flow<Result> = files
-    .flatMapMerge(concurrency = 4) { file ->
-        flow { emit(parse(file)) }.flowOn(Dispatchers.Default)
-    }
-```
+`collectLatest` is a terminal operator. It still receives each emission, then runs the action in a child coroutine. When a newer value arrives, the action for the previous value is cancelled. The dropped work is the unfinished processing of that previous item. The newest item is the one whose action is allowed to continue. Because the previous action is cancelled, a slow action does not hold the collector on that old item. The action must cooperate with cancellation, for example by using suspending calls that abort when cancelled. Use `collectLatest` for replaceable work such as rendering the latest search query.
 
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Adding `flowOn` only switches threads and does not affect backpressure | `flowOn` is internally `buffer`, introducing a buffer of default capacity 64; upstream is no longer synchronously blocked by downstream |
-| `conflate` just "merges identical values" | It drops **all** intermediate values that cannot be consumed in time, regardless of whether values are equal; deduplication is `distinctUntilChanged` |
-| `collectLatest` can interrupt expensive computation | It only responds to cancellation at suspension points; pure CPU loops or uninterruptible blocking IO still run to completion |
-| `buffer(0)` means no buffering | Capacity 0 is `RENDEZVOUS`, meaning upstream and downstream must be ready at the same time, which is usually not the desired effect |
-| `onBufferOverflow = DROP_LATEST` can be added freely | With capacity 0 and no conflate, the parameters are invalid; it must be used with a positive capacity |
-| Slow processing means you should always add `buffer` | Buffering only shifts pressure into memory; if production stays faster than consumption for long, it still piles up or drops data eventually |
-
-## 6. Self-Check List
-
-- [ ] Can explain how "Flow's default backpressure" arises, and why it loses no data but has low throughput.
-- [ ] Can state what `buffer`, `conflate`, and `collectLatest` each drop and do not drop.
-- [ ] Can explain why `flowOn` implies a layer of buffering, and what its default capacity is.
-- [ ] Can give a real example where `collectLatest` appears to fail, and suggest a fix.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Choose a suspending buffer when every event matters. Choose conflation, `collectLatest`, or a drop policy only for values that may be skipped. Commands, payments, and other events that must all run need lossless delivery.

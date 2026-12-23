@@ -5,170 +5,39 @@ sidebar_label: "Data Classes"
 description: "Explains the generation rules and scope of equals / hashCode / toString / copy / componentN, plus three typical accidents caused by array properties, var properties, and class-body fields."
 ---
 
-# Data Classes
+A **data class** is a class whose primary purpose is to hold values. Kotlin generates `equals`, `hashCode`, `toString`, `copy`, and `componentN` from the properties declared in the **primary constructor**. Those generated members make value comparison, logging, copying, and destructuring convenient. They also create accidents when a property does not behave like a stable value.
 
-> Home entry: **Data Classes — `copy`, `componentN`, and automatic generation rules for `equals`/`hashCode`/`toString`**
+## Generation rules and scope of the generated members
 
-## 1. Core Conclusions
+The compiler includes only primary-constructor properties. A property declared in the class body is omitted from every generated member.
 
-1. Automatic generation for a `data class` **only considers properties declared in the primary constructor**: `equals`, `hashCode`, `toString`, `copy`, and `componentN` are all based on them, and properties written in the class body do not participate at all — this is the root cause of "I clearly changed a field, yet the two objects are still equal".
-2. `copy()` is a **shallow copy**: unspecified parameters take values from the current instance, and it **re-runs the primary constructor**, so validations in `init` blocks execute again; logic in secondary constructors is not triggered.
-3. A `data class` cannot be `abstract` / `open` / `sealed` / `inner`, and the primary constructor must have at least one `val` or `var` parameter. Using `var` properties has two consequences: the object becomes mutable, and `hashCode` may change; once placed in a `HashMap` / `HashSet`, it may become "impossible to find after insertion".
-
-## 2. How It Works
-
-### 2.1 Auto-generated Members and Their Basis
-
-| Generated member | Basis | Key detail |
-| --- | --- | --- |
-| `equals` | Compares primary constructor properties one by one | Class-body properties are excluded; array properties are compared by reference |
-| `hashCode` | Primary constructor properties | Classic `31 * result + field` algorithm; arrays use reference hash |
-| `toString` | Primary constructor properties | Outputs like `User(name=a, age=1)`; the class name comes from the simple name |
-| `copy` | All primary constructor parameters, with defaults taken from current properties | Shallow copy; re-runs the primary constructor; generic parameters are copied too |
-| `componentN` | Primary constructor order, numbered from 1 | Used for destructuring; order is determined by parameter position |
-| Class-body properties | Do not participate in any generation | Hand-write `equals` / `hashCode` or move them into the primary constructor |
-| Custom method with the same name | Compiler skips generation | Writing `equals` in the class body suppresses generation; make sure not to use a signature other than `Any?` |
-
-The concrete form of `equals` is "first `this === other` reference comparison, then `other is User`, finally field-by-field `==`", so null checks and type checks are safe and callers do not need to check extra.
-
-### 2.2 Relationship with Other "Value Carriers"
-
-| Construct | Equality | Mutability | Typical use |
-| --- | --- | --- | --- |
-| `data class` | Primary constructor field values | Determined by `val` / `var` | DTOs, UI state, value objects |
-| Plain `class` | Reference identity | Arbitrary | Objects with lifecycle and identity |
-| `enum class` | Instance identity | Immutable | Finite set of constants |
-| `value class` (1.5+) | Underlying value | Immutable | Single-field wrapper that avoids extra object allocation |
-| `data object` (1.9+) | Singleton, identity | Immutable | Stateless; `toString` outputs the class name |
-| `@JvmRecord` (1.5+) | Component values | Immutable | Interop with Java `record`, requires JVM target 15 or higher |
-
-`data object` solves the problem of a plain `object`'s `toString()` outputting `xxx@1a2b3c`; as a "parameterless state" in a sealed hierarchy, logs become much easier to read.
-
-### 2.3 Destructuring Depends on Parameter Order
-
-`val (name, age) = user` compiles to `user.component1()` and `user.component2()`. The order is **entirely determined by primary constructor parameter positions**, so reordering parameters (especially when two parameters have the same type) silently changes destructuring semantics without any compiler error. Use an underscore to skip unneeded components: `val (_, age) = user`.
-
-### 2.4 Why Array Properties Break Equality
-
-For `data class Tags(val values: IntArray)`, the generated `equals` compares `values` by reference `==` (on the JVM it is `equals`, not `contentEquals`); two array instances with the same content are judged unequal, and `hashCode` is inconsistent as well. Choose one of two fixes:
-
-- Switch to `List<Int>` (recommended; `List`'s `equals` compares elements);
-- Hand-write `equals` using `values.contentEquals(other.values)` and `hashCode` using `values.contentHashCode()`.
-
-## 3. Execution Flowchart
-
-```mermaid
-flowchart TD
-    A["Call user.copy with some arguments"] --> B["Unspecified parameters take the current instance's property values"]
-    B --> C["Call the primary constructor with all parameters"]
-    C --> D{"Is there validation in the init block"}
-    D -- "Yes" --> E["Validation runs again; throws if invalid"]
-    D -- "No" --> F["Create the new instance directly"]
-    E --> G["New object obtained; old object unchanged"]
-    F --> G
-    G --> H["Both objects enter equals separately"]
-    H --> I{"Are the references identical"}
-    I -- "Yes" --> J["Return true directly"]
-    I -- "No" --> K{"Are the types the same"}
-    K -- "No" --> L["Return false"]
-    K -- "Yes" --> M["Compare primary constructor properties field by field"]
-    M --> N["Return true if all are equal"]
-```
-
-## 4. Code: From Problematic to Correct
-
-Counterexample 1: a hand-written `class` whose `equals` misses a newly added field; counterexample 2: using a `data class` but putting key fields in the class body, using `var` to hold mutable state, and using an array as a field.
+- `equals` and `hashCode` compare and hash the constructor properties, in order.
+- `toString` prints the class name and those properties.
+- `copy` builds a new instance, using the current values as defaults for omitted arguments.
+- `componentN` returns the Nth constructor property, which enables destructuring.
 
 ```kotlin
-// Counterexample 1: hand-written equals/hashCode forgets to stay in sync when a field is added, so collection duplicate checks fail
-class Point(val x: Int, val y: Int) {
-    override fun equals(other: Any?): Boolean = other is Point && other.x == x
-    override fun hashCode(): Int = x
-}
+data class User(val id: Int, val name: String)
 
-// Counterexample 2: mutable data class combined with an array field
-data class Tags(
-    val name: String,
-    val values: IntArray,       // Arrays compare by reference in equals
-) {
-    var selected: Boolean = false   // Class-body property: does not participate in equals or copy
-}
-
-fun broken() {
-    val a = Tags("t", intArrayOf(1, 2))
-    val b = Tags("t", intArrayOf(1, 2))
-    println(a == b)                 // false: same content but different array references
-
-    val set = hashSetOf(a)
-    a.values[0] = 99                // After mutating a field used by hashCode, the set can no longer find it
-    println(set.contains(a))        // false
-}
+val user = User(7, "Ari")
+val (id, name) = user
+val renamed = user.copy(name = "Sam")
 ```
 
-Good example 1: use `val` + `List` so that `equals` and `hashCode` work by value, and use `copy` to express state changes.
+`copy` is shallow. It copies property references, not the objects those references point to. Data classes cannot be `open`, `abstract`, or `inner`. They may implement interfaces. If you write your own `equals`, `hashCode`, or `toString`, the compiler does not generate that member.
+
+## Accidents from array properties, `var` properties, and class-body fields
+
+**Array properties.** Arrays use referential equality by default. Two data-class instances whose array properties contain the same elements can still be unequal, because `equals` calls the array's `equals`, which checks identity. `hashCode` has the same problem. Prefer `List` or another type whose equality matches the intended meaning. If you must store an array, implement content-based comparison yourself.
+
+**`var` properties.** A `var` constructor property can change after the instance is created. If the instance is used as a key in a `HashMap` or `HashSet`, mutating that property changes `hashCode` and `equals`. Lookups then fail, and the set may appear to contain duplicates. Use `val` properties for keys, or do not mutate a key after insertion. `copy` also does not protect shared mutable state: if a `val` holds a `MutableList`, the original and the copy still share that list.
+
+**Class-body fields.** A property declared in the body is invisible to generated `equals`, `hashCode`, `toString`, `copy`, and `componentN`. Two instances that differ only in a body field compare as equal. `copy` does not carry the body field from the original in the way callers often expect; the new instance runs the body initializer again. `toString` hides the field, which makes debugging misleading.
 
 ```kotlin
-data class Tags(
-    val name: String,
-    val values: List<Int> = emptyList(),   // List compares elements, so equals behaves correctly
-)
-
-fun fixed() {
-    val a = Tags("t", listOf(1, 2))
-    val b = Tags("t", listOf(1, 2))
-    println(a == b)                        // true
-
-    // copy changes only the fields that need changing, leaving the rest untouched; shallow copy means values still shares the same List
-    val renamed = a.copy(name = "t2")
-    println(renamed.values === a.values)   // true: shallow copy
-
-    // If true isolation is needed, explicitly copy the collection
-    val isolated = a.copy(values = a.values.toList())
-    println(isolated.values == a.values)   // Equal content, but not the same instance
+data class Session(val id: Int) {
+    var token: String = ""   // not part of equals, hashCode, toString, copy, or componentN
 }
 ```
 
-Good example 2: hand-write equality when an array is required; explicitly exclude fields that should not participate in equality and add a comment.
-
-```kotlin
-data class Buffer(val data: ByteArray, val offset: Int) {
-    // Arrays must use contentEquals / contentHashCode, otherwise equality is always false
-    override fun equals(other: Any?): Boolean {
-        if (this === other) return true
-        if (other !is Buffer) return false
-        return offset == other.offset && data.contentEquals(other.data)
-    }
-
-    override fun hashCode(): Int = 31 * data.contentHashCode() + offset
-}
-
-// Use data object for state without fields; logs and debug info are more readable
-sealed interface LoadState {
-    data object Loading : LoadState
-    data class Success(val items: List<String>) : LoadState
-    data class Error(val message: String, val cause: Throwable? = null) : LoadState
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Properties in the class body also participate in `equals` | Only properties declared in the primary constructor participate; class-body properties require hand-written `equals` / `hashCode` |
-| `copy` also duplicates internal collections | It is a shallow copy; reference-type fields still point to the same instance, so deep copies must be written yourself |
-| It does not matter if `data class` fields use `var` | `var` lets `hashCode` change, so as a `HashMap` key it will "not be found" |
-| Array fields are compared automatically | Arrays compare by reference; you must use `contentEquals`, or just switch to `List` |
-| `copy` does not re-validate | `copy` goes through the primary constructor; `require` in `init` runs again and may throw |
-| A `data class` can extend or be extended | It cannot be `open` / `abstract` / `sealed` / `inner`, nor can it be inherited as a superclass |
-
-## 6. Self-Check List
-
-- [ ] Can list the five members automatically generated by a `data class` and explain the basis and scope of each.
-- [ ] Can explain the shallow-copy semantics of `copy` and why it re-runs `init` validation.
-- [ ] Can state why array properties break `equals` / `hashCode` and give two fixes.
-- [ ] Know what happens when a `data class` with `var` fields is put into a `HashSet`, and the corresponding design change.
-
-## Further Reading
-
-- Back to section index [Kotlin Language Basics](/docs/kotlin)
-- Back to home overview [Knowledge Base](/)
+Put every field that belongs to the value's identity in the primary constructor. Prefer immutable `val` properties and types with value equality. Use a regular class when identity, controlled mutation, or custom copying is the real design.

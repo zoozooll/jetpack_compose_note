@@ -5,177 +5,51 @@ sidebar_label: "File Downloads"
 description: "Explains the difference between ResponseBody.byteStream and source, the wire details of Range resume, and the correct implementation of download progress and cancellation."
 ---
 
-# File Downloads
+A download should stream the response body to disk instead of buffering the whole file in memory. `ResponseBody` exposes both `byteStream()` and `source()`. Resume uses HTTP `Range`. Progress and cancellation sit on the same read loop, and the `Response` must be closed when the loop ends.
 
-> Home entry: **File Downloads — ResponseBody.byteStream, Range resume, writing to disk**
+## ResponseBody.byteStream and source
 
-## 1. Key Takeaways
+`source()` returns Okio's `BufferedSource`, the native stream behind the body. `byteStream()` returns `source().inputStream()`, a `java.io.InputStream` adapter over that same source. Prefer `source()` in Kotlin when you already use Okio (`read`, `readAll`, `readByteArray`). Prefer `byteStream()` when an API expects `InputStream`. Both read the same bytes; mixing them on one body is unnecessary.
 
-1. Large files must be **read as a stream**: `response.body!!.byteStream()` or `body.source()` moves chunks to disk one at a time; `body.bytes()` / `body.string()` read the whole file into memory, and a few tens of MB is enough to trigger OOM.
-2. Resume relies on `Range: bytes=<downloaded bytes>-`; when the server supports it, it returns **206 Partial Content** with `Content-Range: bytes 12-99/100`; if you receive 200, the server ignored the Range, and you must **overwrite from the beginning** rather than append.
-3. Downloads must explicitly send `Accept-Encoding: identity`: OkHttp's transparent gzip changes the byte stream length, making Range offsets and `Content-Length` all mismatch.
-
-## 2. How It Works
-
-Cost comparison of the ways to read a response body:
-
-| Approach | Return type | Memory usage | Use case |
-| --- | --- | --- | --- |
-| `body.string()` | `String` | Whole body in memory | Small JSON / text (under 1 MB) |
-| `body.bytes()` | `ByteArray` | Whole body in memory | Small images, signature verification |
-| `body.byteStream()` | `InputStream` | Constant-size buffer | Downloading large files, compatible with Java IO |
-| `body.source()` | `BufferedSource` | Constant-size buffer | When you need okio capabilities such as `readAll` / `peek` |
-
-Range-related message semantics:
-
-| Header / status code | Direction | Meaning |
-| --- | --- | --- |
-| `Accept-Ranges: bytes` | Response | The server declares support for byte-range requests |
-| `Range: bytes=1024-` | Request | From byte 1024 to the end; `bytes=0-99` means the first 100 bytes |
-| `Content-Range: bytes 1024-9999/10000` | Response | The range returned this time and the total resource length |
-| `206 Partial Content` | Response | Range hit; safe to append |
-| `200 OK` | Response | The server does not support Range or the validator did not match; rewrite the whole file |
-| `416 Range Not Satisfiable` | Response | The start offset is out of bounds; the local file is most likely already complete |
-| `If-Range: <ETag>` | Request | If the resource changed, respond with a full 200 to avoid assembling a corrupt file |
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Start download"] --> B["Check the length of the temporary .part file"]
-    B --> C{"Is there partial data already"}
-    C -->|"No"| D["Plain GET starting from 0"]
-    C -->|"Yes"| E["Request with Range and If-Range"]
-    D --> F["Receive response"]
-    E --> F
-    F --> G{"Status code"}
-    G -->|"200 full body"| H["Truncate temporary file and write from the start"]
-    G -->|"206 partial"| I["Seek to the existing length and append"]
-    G -->|"416"| J["Local file already complete, proceed to verification"]
-    H --> K["Loop reading byteStream and writing to disk"]
-    I --> K
-    K --> L["Verify total length against Content-Length"]
-    L --> M["Rename to the final file"]
-```
-
-## 4. Code: From Problematic to Correct
-
-Anti-pattern: starting the download on the main thread, reading the entire response into a ByteArray, and never checking the status code.
+`bytes()` and `string()` consume the entire body into memory. Use them only for small payloads. Always close the `Response` or body so the connection can return to the pool.
 
 ```kotlin
-// Anti-pattern: whole body in memory + no status check
-fun downloadBad(url: String, target: File) {
-    val response = client.newCall(Request.Builder().url(url).build()).execute()
-    // Calling bytes() directly on a 200MB file: a prime OOM hotspot
-    target.writeBytes(response.body!!.bytes())
-    // A 404 HTML error page is also written as a "successful download"
-}
-```
-
-Correct approach 1: stream into a temporary file, atomically rename on success, and report progress.
-
-```kotlin
-// Good 1: streaming download with constant memory
-fun download(url: String, target: File, onProgress: (Long, Long) -> Unit): Boolean {
-    val request = Request.Builder()
-        .url(url)
-        .header("Accept-Encoding", "identity")   // Disable transparent gzip so lengths are trustworthy
-        .build()
-
-    val partFile = File(target.parentFile, "${target.name}.part")
-    client.newCall(request).execute().use { response ->
-        if (!response.isSuccessful) return false
-
-        val body = response.body ?: return false
-        val total = body.contentLength()          // -1 when chunked
-        var written = 0L
-
-        body.byteStream().use { input ->
-            FileOutputStream(partFile, false).use { output ->
-                val buffer = ByteArray(8 * 1024)
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read == -1) break
-                    output.write(buffer, 0, read)
-                    written += read
-                    onProgress(written, total)
-                }
-            }
-        }
-
-        // When the length is known, check integrity once so a truncated file is not treated as success
-        if (total > 0 && partFile.length() != total) return false
-        return partFile.renameTo(target)
+client.newCall(request).execute().use { response ->
+    if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+    val body = response.body ?: throw IOException("empty body")
+    file.sink().buffer().use { sink ->
+        sink.writeAll(body.source())
     }
 }
 ```
 
-Correct approach 2: Range resume, correctly handling the 206 / 200 / 416 responses.
+## Range resume on the wire
+
+To resume, record how many bytes are already on disk and send `Range: bytes=<offset>-`. A server that honors the range replies `206 Partial Content` and `Content-Range: bytes <start>-<end>/<total>`. Append the new bytes to the existing file. A `200` reply means the server ignored the range and sent the full entity; truncate the file and write from the start. A `416` reply means the offset is past the end of the current entity; restart or revalidate with `ETag` or `Last-Modified`.
+
+Send `If-Range` with the stored validator when the server provides one, so a changed file does not produce a corrupt append.
+
+## Download progress and cancellation
+
+Count bytes in the read loop. `contentLength()` is the remaining body size, or `-1` when the length is unknown. For a resumed download, add the starting offset so the UI shows absolute progress.
+
+Cancel by calling `Call.cancel()` from any thread. The blocked read then throws `IOException`, typically with a canceled message. Check `Call.isCanceled()` in the loop if you need a clean stop without relying only on the exception. Close the response in `finally` or `use`.
 
 ```kotlin
-// Good 2: resume, keeping in mind that 200 must overwrite the whole file
-fun resumeDownload(url: String, target: File, etag: String?): Boolean {
-    val partFile = File(target.parentFile, "${target.name}.part")
-    val existing = if (partFile.exists()) partFile.length() else 0L
-
-    val request = Request.Builder()
-        .url(url)
-        .header("Accept-Encoding", "identity")
-        .apply {
-            if (existing > 0) {
-                header("Range", "bytes=$existing-")
-                if (etag != null) header("If-Range", etag)   // Fall back to a full response if the resource changed
-            }
+val call = client.newCall(
+    Request.Builder().url(url).header("Range", "bytes=$offset-").build()
+)
+call.execute().use { response ->
+    val body = response.body ?: return@use
+    body.source().use { source ->
+        val buffer = Buffer()
+        while (true) {
+            val read = source.read(buffer, 8_192)
+            if (read == -1L) break
+            output.write(buffer, read)
+            offset += read
+            onProgress(offset, total)
         }
-        .build()
-
-    client.newCall(request).execute().use { response ->
-        val append = when (response.code) {
-            206 -> true                       // Range hit, append
-            416 -> return true                // Offset out of bounds, local data is already complete
-            200 -> false                      // Server does not support Range, must rewrite
-            else -> return false
-        }
-
-        val body = response.body ?: return false
-        RandomAccessFile(partFile, "rw").use { raf ->
-            if (!append) raf.setLength(0)     // Truncate first in the 200 case
-            raf.seek(if (append) existing else 0L)
-
-            body.byteStream().use { input ->
-                val buffer = ByteArray(8 * 1024)
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read == -1) break
-                    raf.write(buffer, 0, read)
-                }
-            }
-        }
-        return partFile.renameTo(target)
     }
 }
 ```
-
-To cancel a download, call `call.cancel()`; the read loop will throw `IOException: Canceled`. Be sure to keep the `.part` file in `finally` so the next attempt can resume.
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Using `body.string()` / `body.bytes()` to download files | The entire content stays in memory; a few tens of MB causes OOM. Use `byteStream()` or `source()` |
-| Treating a `try` that did not throw as a completed download | You must check `response.isSuccessful`, otherwise a 404 page gets written as the file |
-| Continuing to `append` after receiving 200 | 200 means the server ignored the Range; appending produces a corrupt concatenated file |
-| Leaving gzip enabled on the download request | After transparent decompression, `Content-Length` no longer matches the actual byte count and all Range offsets are wrong |
-| Writing directly to the target file instead of a temporary file | A failure midway leaves a truncated file that still looks present, and resume logic misjudges it. Write to `.part` and rename |
-| Calling `execute()` on the main thread | On Android this throws `NetworkOnMainThreadException`; move it to a background thread or use `enqueue` |
-
-## 6. Self-Check List
-
-- [ ] Can explain the memory differences and use cases of `byteStream()`, `source()`, and `bytes()`.
-- [ ] Can write the format of `Range: bytes=<offset>-` and `Content-Range`.
-- [ ] Can correctly handle the three responses: 206 append, 200 rewrite, 416 already complete.
-- [ ] Knows why downloads should send `Accept-Encoding: identity`, and how to cancel a download.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)

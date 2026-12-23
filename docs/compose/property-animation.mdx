@@ -5,188 +5,46 @@ sidebar_label: "Property Animation"
 description: "Explains the return value semantics of the animateFloatAsState family, how to choose an animationSpec, and how to defer animation reads to the draw phase with lambda-based modifiers."
 ---
 
-# Property Animation
+The `animate*AsState` functions turn a target value into a `State` that interpolates toward that target. When the target changes, the animation starts from the current animated value and runs toward the new target. The composable reads the `State` and applies it to layout, drawing, or color. `animateContentSize` is the layout-side companion: it animates a size change after the child's measured size changes.
 
-> Home entry: **Property Animation — animate*AsState, animateContentSize, animateFloatAsState**
+## Return values of the animate*AsState family
 
-## 1. Core Conclusions
-
-1. The `animate*AsState` family (`animateFloatAsState` / `animateDpAsState` / `animateColorAsState` / `animateIntAsState` / `animateOffsetAsState` ...) takes a target value and returns `State<T>`. **Changing the target value does not recreate the animation; it only changes its endpoint**, so changing the target value every frame on a button will not make the animation stutter.
-2. Its return value is a `State` rather than a value, and that is deliberate: recomposition is only triggered where it is actually read. Writing `Modifier.offset(dy = offset.dp)` recomposes the whole function on every animation frame; writing `Modifier.offset { IntOffset(0, offset.roundToInt()) }` reads only in the layout phase and causes zero recompositions.
-3. `animateContentSize()` is a `Modifier`, not a `State`; it transitions card height changes, but it must be applied to a container whose **size actually changes**. Pairing it with `AnimatedContent` or `Crossfade` makes child content overlap at the same time, causing height jitter, so the two are generally not used together.
-
-## 2. How It Works
-
-### The animate*AsState Family
-
-| API | Target type | Return | Typical scenario |
-| --- | --- | --- | --- |
-| `animateFloatAsState` | `Float` | `State<Float>` | Alpha, rotation angle, progress |
-| `animateDpAsState` | `Dp` | `State<Dp>` | Spacing, corner radius, translation |
-| `animateColorAsState` | `Color` | `State<Color>` | Background color, text color transitions |
-| `animateIntAsState` | `Int` | `State<Int>` | Counter values, elevation |
-| `animateOffsetAsState` | `Offset` | `State<Offset>` | 2D translation |
-| `animateIntOffsetAsState` | `IntOffset` | `State<IntOffset>` | Pixel-level translation |
-| `animateValueAsState` | Any `T` | `State<T>` | Custom type + custom `TwoWayConverter` |
-
-Common parameters: `targetValue`, `animationSpec` (default `spring()`), `visibilityThreshold` (the precision threshold for "animation finished"), `label` (an identifier for Android Studio's animation preview), `finishedListener: ((T) -> Unit)?`.
-
-### How to Choose animationSpec
-
-| Spec | Key parameters | Feel | Suitable for |
-| --- | --- | --- | --- |
-| `spring()` (default for every `animate*AsState`) | `dampingRatio`, `stiffness` | Slight bounce, interruptible mid-flight | The vast majority of interaction animations |
-| `tween()` | `durationMillis`, `delayMillis`, `easing` | Controllable, fixed duration | Aligning with a controlled duration, transitions |
-| `keyframes()` | `durationMillis` + per-frame `KeyframesSpecConfig` | Precise segment-by-segment control | Complex keyframes, waveforms |
-| `snap()` | None | Instant jump | Turning animations off, reduced motion for accessibility |
-
-`spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow)` is a common "steady but not sluggish" combination; only `Spring.DampingRatioHighBouncy` brings bounce, so don't enable it by default on list items.
-
-### Three Read Locations
-
-| Approach | Where the read happens | Cost |
-| --- | --- | --- |
-| `Modifier.alpha(alpha)` / `Modifier.offset(x.dp)` | Composition phase | Recomposes the current composable on every animation frame |
-| `Modifier.offset { IntOffset(...) }` / `Modifier.graphicsLayer { alpha = ... }` | Layout / draw phase | Only reruns layout or draw, skipping composition |
-| Read inside `painter` / `drawBehind` | Draw phase | Same as above, the cheapest |
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Call animateFloatAsState with targetValue"] --> B{"Is targetValue the same as the current animation endpoint"}
-    B -- "Same" --> C["Return the existing animation object; no recreation"]
-    B -- "Different" --> D{"Is there already a running animation"}
-    D -- "Yes" --> E["Update the animation endpoint and continue from the current velocity"]
-    D -- "No" --> F["Create a new Animatable using animationSpec"]
-    E --> G["Animation frames drive writes to the internal State"]
-    F --> G
-    G --> H{"Where is this State read"}
-    H -- "Composition phase" --> I["Recompose the current composable, then layout and draw"]
-    H -- "Layout lambda" --> J["Only rerun layout and draw"]
-    H -- "Draw lambda" --> K["Only rerun draw, the cheapest"]
-    I --> L["Stop at visibilityThreshold and invoke finishedListener"]
-    J --> L
-    K --> L
-```
-
-## 4. Code: From Problematic to Correct
-
-The bad example reads animation values in the composition phase and uses `animateFloatAsState` to drive a height that should be handled by `animateContentSize`.
+`animateFloatAsState`, `animateDpAsState`, `animateIntAsState`, `animateColorAsState`, `animateOffsetAsState`, `animateSizeAsState`, and `animateValueAsState` all return `State<T>`. The generic form needs a `TwoWayConverter`. Read the state with `by` or `.value` during composition, or defer the read as described below.
 
 ```kotlin
-// Bad: animation values are read during composition, recomposing the whole function every frame
-@Composable
-fun BadExpandCard(expanded: Boolean) {
-    val padding by animateDpAsState(
-        targetValue = if (expanded) 24.dp else 8.dp,
-        animationSpec = tween(durationMillis = 800)   // Duration too long; interaction doesn't feel responsive
-    )
-    val alpha by animateFloatAsState(if (expanded) 1f else 0f)
-
-    Column(
-        modifier = Modifier
-            .padding(padding)                        // Reads padding in the composition phase
-            .alpha(alpha)                            // Another composition-phase read
-            .height(if (expanded) 200.dp else 80.dp) // Hard-switches height with no transition
-    ) {
-        Text("Content")
-    }
-}
+val alpha by animateFloatAsState(
+    targetValue = if (enabled) 1f else 0.4f,
+    animationSpec = tween(durationMillis = 200),
+    label = "enabledAlpha"
+)
+Box(Modifier.graphicsLayer { this.alpha = alpha })
 ```
 
-Good example 1 moves the reads into lambda-based modifiers and hands height changes to `animateContentSize`.
+The returned value is the current animated value, not the target. During the first composition the animated value equals the initial target, so there is no intro animation unless you start from a different remembered target. `finishedListener` runs when the animation reaches the target. `label` appears in tooling.
+
+`animateContentSize` is a `Modifier`. After a recomposition changes the child's size, the modifier animates the parent's size toward the new measurement. Pass an `animationSpec` and an optional `finishedListener`. Clip the parent if the child should not draw outside the animating bounds.
+
+## Choosing an animationSpec
+
+`spring` is the default for most `animate*AsState` calls. It is interruptible and feels physical. Tune `stiffness` and `dampingRatio` when the default is too slow or too bouncy.
+
+`tween` runs for a fixed `durationMillis` with an `Easing`, such as `FastOutSlowInEasing`. Use it when the duration must match a design spec.
+
+`keyframes` assigns values at timestamps inside a duration. Use it for multi-step motion.
+
+`snap` jumps to the target with an optional delay. Use it when animation is disabled, for example when the user prefers reduced motion.
+
+`repeatable` and `infiniteRepeatable` wrap another spec. Prefer them for looping indicators, and cancel them when the indicator leaves the screen.
+
+Pass the spec as `animationSpec`. A new target during a running animation retargets from the current value; you do not need to reset the state.
+
+## Defer reads to the draw phase
+
+Reading `alpha` in composition invalidates composition on every animation frame. Lambda-based modifiers read state later. `Modifier.graphicsLayer { this.alpha = animatedAlpha }` runs in the layer phase. `Modifier.offset { IntOffset(x.roundToInt(), 0) }` runs in the layout phase. `Modifier.drawBehind { drawRect(color, alpha = animatedAlpha) }` runs in the draw phase.
 
 ```kotlin
-// Good 1: reads are deferred to the layout and draw phases, resulting in 0 recompositions
-@Composable
-fun ExpandCard(expanded: Boolean) {
-    // When expanded the whole card lifts; use Dp to express the offset
-    val lift by animateDpAsState(
-        targetValue = if (expanded) 12.dp else 0.dp,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = Spring.StiffnessMediumLow
-        ),
-        label = "cardLift"
-    )
-    val alpha by animateFloatAsState(
-        targetValue = if (expanded) 1f else 0f,
-        label = "cardAlpha"
-    )
-
-    Column(
-        modifier = Modifier
-            // Read lift in the layout phase; only triggers relayout, not recomposition
-            .offset { IntOffset(0, -lift.roundToPx()) }
-            // Read alpha in the draw phase; only triggers redraw
-            .graphicsLayer { this.alpha = alpha }
-            // Content size changes are tweened automatically; no manual height needed
-            .animateContentSize(
-                animationSpec = spring(stiffness = Spring.StiffnessMediumLow)
-            )
-    ) {
-        Text("Content")
-    }
-}
+val offsetX by animateDpAsState(targetValue = if (open) 0.dp else (-48).dp, label = "drawer")
+Box(Modifier.offset { IntOffset(offsetX.roundToPx(), 0) })
 ```
 
-Good example 2 demonstrates the right approach when a button's target value changes at high frequency: drive it with an `InteractionSource`, animate with `animateColorAsState`, and allow the animation to be interrupted.
-
-```kotlin
-// Good 2: the target value is determined by interaction state; spring handles interruptions automatically, no manual cancellation
-@Composable
-fun PrimaryButton(text: String, onClick: () -> Unit) {
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-
-    val backgroundColor by animateColorAsState(
-        targetValue = if (pressed) {
-            MaterialTheme.colorScheme.primaryContainer
-        } else {
-            MaterialTheme.colorScheme.primary
-        },
-        animationSpec = tween(durationMillis = 120),   // Press feedback must be fast
-        label = "buttonBackground"
-    )
-    val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.96f else 1f,
-        animationSpec = spring(stiffness = Spring.StiffnessHigh),
-        label = "buttonScale"
-    )
-
-    Button(
-        onClick = onClick,
-        interactionSource = interactionSource,
-        modifier = Modifier.graphicsLayer {
-            scaleX = scale
-            scaleY = scale
-        },
-        colors = ButtonDefaults.buttonColors(containerColor = backgroundColor)
-    ) {
-        Text(text)
-    }
-}
-```
-
-## 5. Common Pitfalls
-
-| Myth | Fact |
-| --- | --- |
-| Every target value change recreates the animation | `animate*AsState` reuses an internal `Animatable` and only updates the endpoint, so interruption is smooth too |
-| The return value of `animate*AsState` can be used directly as a value | It returns `State<T>`; you must read it with `by` or `.value`, and the read location determines the recomposition scope |
-| `animateContentSize` can replace all size animations | It only tweens content size; it has no effect with `fillMaxHeight` or a fixed-size parent container |
-| `tween` is more "stable" than `spring` and therefore more common | Every `animate*AsState` defaults to `spring`, which is interruptible and follows gestures better; use `tween` only when a fixed duration is needed |
-| The longer the animation, the "smoother" | Interaction animations longer than 300ms feel noticeably laggy; press feedback should be 100–150ms |
-| `Modifier.alpha(Float)` is simpler than `graphicsLayer` | `alpha` is a composition-phase parameter, so the animation recomposes every frame; `graphicsLayer` only reads in the draw phase |
-
-## 6. Self-Check Checklist
-
-- [ ] You can explain why `animateFloatAsState` returns `State<Float>`, and the recomposition cost at different read locations.
-- [ ] You can choose correctly among `spring` / `tween` / `keyframes` / `snap` for a scenario and explain why.
-- [ ] You can rewrite `Modifier.offset(dp)` as `Modifier.offset { }` and explain why it is cheaper.
-- [ ] You know the boundaries of `animateContentSize` and how it differs from `AnimatedContent`.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Keep the `animate*AsState` call in composition so the animation can run. Move only the read of the animated value into the lambda. That split keeps the animation smooth and avoids recomposing the whole subtree on every frame.

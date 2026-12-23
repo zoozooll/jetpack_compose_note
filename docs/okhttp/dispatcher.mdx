@@ -5,150 +5,42 @@ sidebar_label: "Dispatcher Concurrency"
 description: "Explains OkHttp Dispatcher's two-level queue and default concurrency limits, and the differences in concurrency control among async, sync, and coroutine request styles."
 ---
 
-# Dispatcher Concurrency Control
+OkHttp's `Dispatcher` schedules asynchronous calls onto a shared executor. It keeps waiting work and running work in separate queues, and it admits a ready call only when both the global and per-host limits allow it. Synchronous and coroutine styles interact with those limits differently.
 
-> Home entry: **Dispatcher Concurrency Control — maxRequests, maxRequestsPerHost, and request queuing**
+## Two-level queue
 
-## 1. Core Takeaways
+`enqueue()` first places a call in `readyAsyncCalls` when it cannot start immediately. When a slot is free, the dispatcher moves the call to `runningAsyncCalls` and submits it to the executor. Finished calls leave `runningAsyncCalls`, and the dispatcher scans `readyAsyncCalls` again to promote the next eligible work.
 
-1. `Dispatcher` manages concurrency for **asynchronous requests**: `maxRequests = 64` caps global concurrency and `maxRequestsPerHost = 5` caps concurrency per host; excess `AsyncCall`s enter `readyAsyncCalls` to queue and are promoted once a slot is free.
-2. Synchronous `execute()` is **completely unaffected by these two limits** because it runs on the calling thread; "switching to synchronous to bypass the rate limit" looks workable but actually shifts the pressure onto thread pools and can fire hundreds of connections at once.
-3. The same `OkHttpClient` shares its `dispatcher`, connection pool, and thread pool. Every `new OkHttpClient()` effectively creates a new set of rate limiters, which is the most common cause of "rate limiting not working".
-
-## 2. How It Works
-
-### 2.1 Two-Level Queue and Promotion Mechanism
-
-`Dispatcher` maintains three collections internally:
-
-- `readyAsyncCalls`: requests that have been `enqueue`d but have not yet obtained a slot;
-- `runningAsyncCalls`: asynchronous requests currently executing;
-- `runningSyncCalls`: synchronous requests currently executing, used for statistics only.
-
-Every `enqueue` calls `promoteAndExecute()`: it iterates `readyAsyncCalls`, and when `runningAsyncCalls.size < maxRequests` and the per-host concurrency is less than `maxRequestsPerHost`, it moves the request from ready to running and submits it to the thread pool. When each request finishes, `promoteAndExecute()` is triggered again, so the queue is continuously "backfilled".
-
-The thread pool itself is `ThreadPoolExecutor(0, Int.MAX_VALUE, 60s, SynchronousQueue())` with no fixed size—what actually limits concurrency is the two counters above, not the number of threads.
-
-### 2.2 Parameter Semantics and Tuning
-
-| Parameter | Default | Scope | How to set | Tuning advice |
-| --- | --- | --- | --- | --- |
-| `maxRequests` | 64 | Async requests across the whole Dispatcher | `dispatcher.maxRequests = n` | On mobile, generally lower it to 8–16 to reduce memory and traffic spikes |
-| `maxRequestsPerHost` | 5 | Async requests to a single host | `dispatcher.maxRequestsPerHost = n` | When images and APIs share a domain, lower it to 2–4 based on the server's QPS capacity |
-| `executorService` | Unbounded cached thread pool | Threads that run async callbacks | `dispatcher.executorService` | Do not replace it with a single thread, or queuing gets worse |
-| Synchronous requests | Unlimited | Calling thread | — | Guard them yourself with `Semaphore` or coroutine `Semaphore` |
-
-The "host" in `maxRequestsPerHost` is `Request.url.host`, excluding port and scheme, so multi-domain CDN sharding naturally amplifies concurrency.
-
-### 2.3 Differences Among Async, Sync, and Coroutines
-
-`enqueue` goes through the full two-level queue; `execute` only registers in `runningSyncCalls` and does not queue; Retrofit's `suspend fun` ultimately is still `enqueue` + `suspendCancellableCoroutine`, so it inherits the async rate-limiting semantics. This means calling the same API with `suspend` can be throttled by `maxRequestsPerHost`—if a screen fires 20 requests to the same domain at once, the last 15 queue silently, appearing as "the API is slow" rather than "an error"; watch `queuedCallsCount()` in monitoring.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["call.enqueue submits the request"] --> B["AsyncCall joins readyAsyncCalls"]
-    B --> C["promoteAndExecute iterates the ready queue"]
-    C --> D{"runningAsyncCalls count is less than maxRequests"}
-    D -- "No" --> E["Stay in readyAsyncCalls and keep queuing"]
-    D -- "Yes" --> F{"This host's concurrency is less than maxRequestsPerHost"}
-    F -- "No" --> E
-    F -- "Yes" --> G["Move into runningAsyncCalls"]
-    G --> H["Submit to executorService for execution"]
-    H --> I["Interceptor chain and network IO"]
-    I --> J["Callback onResponse or onFailure"]
-    J --> K["finished removes this Call"]
-    K --> L["promoteAndExecute runs again to backfill"]
-    L --> C
-    E --> M["queuedCallsCount exposes queue depth"]
-```
-
-## 4. Code: From the Problematic Approach to the Correct Approach
-
-The most common failure mode is creating a new client for each request in a loop, which replicates the 64/5 rate limiters N times.
+Synchronous `execute()` calls are tracked in `runningSyncCalls` so `dispatcher.runningCallsCount()` and `cancelAll()` can see them. They never sit in `readyAsyncCalls`.
 
 ```kotlin
-// Counter-example: creating a new OkHttpClient per request defeats both rate limiting and the connection pool
-fun burstWrong(urls: List<String>) {
-    urls.forEach { url ->
-        val client = OkHttpClient()                    // Each client has its own Dispatcher and connection pool
-        client.newCall(Request.Builder().url(url).build()).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) = Unit
-            override fun onResponse(call: Call, response: Response) {
-                response.use { it.body.string() }
-            }
-        })
-    }
-}
+val dispatcher = client.dispatcher
+println(dispatcher.queuedCallsCount())
+println(dispatcher.runningCallsCount())
+dispatcher.cancelAll()
 ```
 
-Correct approach 1: a global singleton client with explicitly lowered concurrency limits.
+`queuedCalls()` returns async calls still waiting. `runningCalls()` returns both running async calls and running sync calls.
+
+## Default concurrency limits
+
+The defaults are `maxRequests = 64` and `maxRequestsPerHost = 5`. A ready async call starts only when `runningAsyncCalls.size < maxRequests` **and** the number of running async calls for that host is below `maxRequestsPerHost`. The per-host key is the URL host.
+
+These limits apply only to asynchronous execution. They bound worker threads and concurrent sockets toward one origin. Raise `maxRequestsPerHost` only when the server and the device can sustain more parallel calls; HTTP/2 multiplexing already shares one connection among many streams.
 
 ```kotlin
-// Correct: share one client and tighten concurrency to match business capacity
-val imageClient: OkHttpClient = OkHttpClient.Builder()
-    .dispatcher(
-        Dispatcher().apply {
-            maxRequests = 16          // Global async concurrency limit, default 64
-            maxRequestsPerHost = 4    // Per-host concurrency limit, default 5
-        }
-    )
-    .build()
-
-fun burst(urls: List<String>, onDone: (String) -> Unit) {
-    urls.forEach { url ->
-        imageClient.newCall(Request.Builder().url(url).build()).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) = onDone("")
-            override fun onResponse(call: Call, response: Response) {
-                response.use { onDone(it.body.string()) }
-            }
-        })
-    }
-    // Observable queue depth: a non-empty queue means the limit is in effect
-    Log.d("Dispatcher", "queued=${imageClient.dispatcher.queuedCallsCount()}")
-}
+client.dispatcher.maxRequests = 32
+client.dispatcher.maxRequestsPerHost = 4
 ```
 
-Correct approach 2: a coroutine wrapper that preserves async queue semantics while remaining cancellable.
+You may also pass a custom `ExecutorService` to `Dispatcher(executorService)`. Idle threads in the default pool time out after 60 seconds.
 
-```kotlin
-// Correct: adapt enqueue to suspend and propagate coroutine cancellation to Call.cancel
-suspend fun OkHttpClient.executeAsync(request: Request): Response =
-    suspendCancellableCoroutine { continuation ->
-        val call = newCall(request)
-        continuation.invokeOnCancellation { call.cancel() }   // Cancelling the coroutine cancels the request
-        call.enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                if (continuation.isCancelled) return            // Deliberate cancellation is not a failure
-                continuation.resumeWithException(e)
-            }
+## Async, sync, and coroutine styles
 
-            override fun onResponse(call: Call, response: Response) {
-                // Note: this still runs on a Dispatcher thread; don't do heavy work or switch to main here
-                continuation.resume(response)
-            }
-        })
-    }
-```
+**Async (`enqueue`)** is fully under dispatcher control. Extra calls queue. Callbacks run on dispatcher threads.
 
-## 5. Common Pitfalls
+**Sync (`execute`)** runs on the caller thread and ignores `maxRequests` and `maxRequestsPerHost`. Concurrency equals the number of threads that block in `execute()`. A burst of sync calls can open far more connections than the async caps would allow.
 
-| Misconception | Reality |
-| --- | --- |
-| Raising `maxRequests` increases throughput | The real bottleneck is usually server QPS, connection pool, and bandwidth; over-provisioning only causes timeouts and memory spikes |
-| Using `execute()` to bypass concurrency limits | Synchronous requests skip the two-level queue and directly occupy calling threads and connections, which is riskier |
-| Creating a new client per screen or module | Each client has its own Dispatcher, connection pool, and thread pool, so both rate limiting and connection reuse fail |
-| Treating `maxRequestsPerHost` as "concurrency per connection" | It counts Calls per host and is unrelated to HTTP/2 stream multiplexing |
-| Blaming the server for latency caused by queuing | While queued in `Dispatcher` the request has not been sent at all; diagnose with `queuedCallsCount()` and `EventListener` |
+**Coroutines** follow the API they wrap. The OkHttp `Call.await()` extension uses `enqueue()`, so dispatcher limits apply and cancellation can call `Call.cancel()`. Wrapping `execute()` in `withContext(Dispatchers.IO)` behaves like sync: the dispatcher does not queue the work, and coroutine cancellation does not interrupt the blocked thread.
 
-## 6. Self-Check List
-
-- [ ] Can state the defaults `maxRequests = 64` and `maxRequestsPerHost = 5` and their scopes.
-- [ ] Can describe the promotion conditions and triggers from `readyAsyncCalls` to `runningAsyncCalls`.
-- [ ] Know why synchronous `execute()` is not constrained by these two limits.
-- [ ] Can write a cancellation-safe wrapper using `suspendCancellableCoroutine` + `invokeOnCancellation`.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Choose `enqueue()` or `await()` when many calls may overlap and you want OkHttp to queue them. Use `execute()` only on a bounded background thread pool that you control yourself.

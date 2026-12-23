@@ -5,207 +5,57 @@ sidebar_label: "Icons"
 description: "Explains the differences among the five Material icon variants, Icon's sizing and tint rules, and how to hand-write a reusable ImageVector."
 ---
 
-# Icons
+Material icons ship as `ImageVector` values on the `Icons` object. Compose draws them with the `Icon` composable, which applies size and tint at the call site. A custom glyph uses the same `ImageVector` type, so product icons and Material icons share one drawing path.
 
-> Homepage entry: **Icons — Icons.Filled / Outlined / Rounded, custom ImageVector**
+## Five Material icon variants
 
-## 1. Key Takeaways
+The Material icon set is grouped by visual style:
 
-1. `Icon` is just a drawing box that defaults to 24dp: its size is decided by `Modifier.size`, and its color defaults to `LocalContentColor.current`, so inside a `TopAppBar` or `Button` it automatically follows the foreground color; hard-coding `tint` actually breaks light/dark theming.
-2. Material icons come in five variants: `Filled / Outlined / Rounded / Sharp / TwoTone`; `Icons.Default` is fully equivalent to `Icons.Filled`. `material-icons-extended` bundles thousands of vector icons and must be used together with R8/minify, otherwise the package size climbs steeply.
-3. A custom icon should be written as a **top-level `val` (or `by lazy`) `ImageVector`**, or exported as a `vector drawable` and loaded with `painterResource`; if you call `ImageVector.Builder(...).build()` inside a `@Composable` function body, it reconstructs the path data every frame and breaks skipping.
+- `Icons.Filled` is the solid default, used for high-emphasis actions.
+- `Icons.Outlined` uses strokes and reads lighter on dense toolbars.
+- `Icons.Rounded` uses filled shapes with rounded corners.
+- `Icons.Sharp` uses filled shapes with square corners.
+- `Icons.TwoTone` combines a primary fill with a secondary translucent layer.
 
-## 2. How It Works
+Each style is a nested object. `Icons.Filled.Add` and `Icons.Outlined.Add` are different vectors for the same metaphor. The core set lives in `androidx.compose.material:material-icons-core`. The extended set lives in `material-icons-extended` and is large; depend on it only when you need glyphs outside the core set. Prefer one style across a screen so weight and contrast stay even.
 
-### How to choose among the five variants
+## Icon sizing and tint
 
-| Variant | Visual traits | Typical use | Access |
-| --- | --- | --- | --- |
-| `Filled` | Solid fill, highest recognizability | Selected bottom nav state, emphasized actions | `Icons.Filled.X` / `Icons.Default.X` |
-| `Outlined` | Stroke only, visually lighter | Unselected bottom nav state, dense lists | `Icons.Outlined.X` |
-| `Rounded` | Rounded solid, soft | Lively consumer-facing products | `Icons.Rounded.X` |
-| `Sharp` | Right-angle solid, crisp | Tool-like, professional interfaces | `Icons.Sharp.X` |
-| `TwoTone` | Two-layer translucent fill | Decorative illustration spots | `Icons.TwoTone.X` |
-| `AutoMirrored` | Automatically flips horizontally in RTL languages | Back, forward, send, list item arrows | `Icons.AutoMirrored.Filled.X` |
+`Icon` requires an `imageVector` (or a `painter` / `bitmap`) and a `contentDescription`. Pass `null` for `contentDescription` only when a parent already exposes the same meaning to accessibility services.
 
-Key point: don't randomly switch between `Filled` and `Outlined` within the same UI. The conventional approach is **`Filled` for selected, `Outlined` for unselected**, so that when switching tabs users can perceive the state rather than just a color change.
-
-### Icon's two overloads
-
-| Parameter | `Icon(imageVector, ...)` | `Icon(painter, ...)` |
-| --- | --- | --- |
-| Graphic source | `ImageVector` (a Kotlin object, pure code vector) | `Painter` (`painterResource` loads a vector drawable / png) |
-| Parameter order | `imageVector: ImageVector, contentDescription: String?` | `painter: Painter, contentDescription: String?` |
-| Subsequent parameters | `modifier: Modifier = Modifier, tint: Color = LocalContentColor.current` | Same as above |
-| Use for | Built-in Material icons, inline code icons | SVG exported from the design and converted to XML, bitmap icons |
-| Packaging cost | Goes into the dex; unused ones are stripped by R8 | Goes into res; unused ones are stripped by shrinkResources |
-
-`tint` is implemented by applying `ColorFilter.tint` to the drawn content, so **monochrome vector icons get tinted as a whole**. For multicolor icons (such as brand logos), don't use `Icon`; use `Image(painterResource(...), contentDescription = ...)`, otherwise the colors get flattened into one.
-
-### Sizing and semantics
-
-| Concern | Rule |
-| --- | --- |
-| Default size | `IconDefaults.Size` (24.dp); without `Modifier.size` it draws at 24dp |
-| Icon-to-text ratio | Icons next to body text use 16–20dp, standalone buttons use 24dp, and emphasized areas can use 32dp |
-| Touch area | `Icon` itself has no minimum touch size; you must wrap it in `IconButton` (48dp) or give it `Modifier.size(48.dp)` yourself |
-| Accessibility semantics | Purely decorative icons (where text is already next to them) must set `contentDescription = null`, otherwise screen readers announce it twice |
-| Semantic description content | Describe "what it does" rather than "what it is": `"Go back"` is better than `"Left arrow"` |
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Need an icon"] --> B{"Is it a standard Material icon?"}
-    B -- "Yes" --> C{"Is this spot in an emphasized or normal state?"}
-    C -- "Emphasized" --> D["Icons.Filled, i.e. Icons.Default"]
-    C -- "Normal" --> E["Icons.Outlined"]
-    B -- "No" --> F{"Will the icon be reused in many places?"}
-    F -- "Yes" --> G["Export a vector drawable and use painterResource"]
-    F -- "No" --> H["Hand-write ImageVector.Builder as a top-level val"]
-    D --> I["Icon composable, 24dp by default"]
-    E --> I
-    G --> I
-    H --> I
-    I --> J{"Is there text next to the icon?"}
-    J -- "Yes" --> K["Pass null for contentDescription"]
-    J -- "No" --> L["Write an action semantics description"]
-    K --> M["tint is applied automatically from LocalContentColor"]
-    L --> M
-    M --> N{"Does it need to be clickable?"}
-    N -- "Yes" --> O["Wrap in IconButton to guarantee a 48dp touch target"]
-    N -- "No" --> P["Keep it purely presentational"]
-```
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-The counter-example puts the `ImageVector` construction inside the composable function body, hard-codes `tint`, and wraps a tiny 24dp icon with `Modifier.clickable`.
+Default size comes from the vector's `defaultWidth` and `defaultHeight`, commonly `24.dp`. Override size with `Modifier.size`. `tint` defaults to `LocalContentColor.current`, so an icon inside a `Button` inherits the button content color. Pass `Color.Unspecified` to keep the vector's own colors, which matters for `TwoTone` and for multi-color brand marks.
 
 ```kotlin
-// Counter-example: rebuilds ImageVector every frame, hard-codes the color, and the touch target is only 24dp
-@Composable
-fun BadRefreshEntry(onRefresh: () -> Unit) {
-    Row(modifier = Modifier.clickable { onRefresh() }) {
-        Icon(
-            imageVector = ImageVector.Builder(
-                name = "Refresh",
-                defaultWidth = 24.dp,
-                defaultHeight = 24.dp,
-                viewportWidth = 24f,
-                viewportHeight = 24f
-            ).path(fill = SolidColor(Color.Black)) {
-                moveTo(17.65f, 6.35f)
-                lineTo(19f, 5f)
-                // This segment of path data is re-parsed on every recomposition
-            }.build(),
-            contentDescription = "Refresh",
-            tint = Color.Blue            // Blue has insufficient contrast in dark mode
-        )
-        Text("Refresh")                     // There is already text next to it, so screen readers read "Refresh" twice
-    }
-}
+Icon(
+    imageVector = Icons.Filled.Favorite,
+    contentDescription = "Favorite",
+    modifier = Modifier.size(24.dp),
+    tint = MaterialTheme.colorScheme.primary
+)
 ```
 
-Correct example 1 lifts the custom icon to the top level so it is built only once on first access, leaving color and size to the caller.
+Decorative icons next to a labeled control should usually set `contentDescription = null` and let the label carry the name.
+
+## Hand-writing a reusable ImageVector
+
+Build a vector once, cache it, and reuse it. `ImageVector.Builder` takes a name, default size, and viewport. Inside `path`, issue path commands such as `moveTo`, `lineTo`, and `close`.
 
 ```kotlin
-// Correct example 1: top-level val + lazy; the path is parsed once and the color follows the content color
-private val RefreshIcon: ImageVector by lazy {
-    ImageVector.Builder(
-        name = "Refresh",
-        defaultWidth = 24.dp,
-        defaultHeight = 24.dp,
-        viewportWidth = 24f,
-        viewportHeight = 24f
-    ).path(
-        fill = SolidColor(Color.Black),      // Placeholder color, actually overridden by tint
-        pathFillType = PathFillType.NonZero
-    ) {
-        moveTo(17.65f, 6.35f)
-        lineTo(19f, 5f)
-        curveTo(17.99f, 3.74f, 16.61f, 3f, 15f, 3f)
-        // Translate the remaining path commands one by one from the design's SVG
+val AppMark: ImageVector = ImageVector.Builder(
+    name = "AppMark",
+    defaultWidth = 24.dp,
+    defaultHeight = 24.dp,
+    viewportWidth = 24f,
+    viewportHeight = 24f
+).apply {
+    path(fill = SolidColor(Color.Black)) {
+        moveTo(4f, 4f)
+        lineTo(20f, 4f)
+        lineTo(20f, 20f)
+        lineTo(4f, 20f)
         close()
-    }.build()
-}
-
-// Stroke-style icons use stroke instead of fill to stay crisp at small sizes
-private val OutlineCheckIcon: ImageVector by lazy {
-    ImageVector.Builder(
-        name = "OutlineCheck",
-        defaultWidth = 24.dp,
-        defaultHeight = 24.dp,
-        viewportWidth = 24f,
-        viewportHeight = 24f
-    ).path(
-        stroke = SolidColor(Color.Black),
-        strokeLineWidth = 1.6f,
-        strokeLineCap = StrokeCap.Round
-    ) {
-        moveTo(5f, 12.5f)
-        lineTo(10f, 17.5f)
-        lineTo(19f, 6.5f)
-    }.build()
-}
-
-@Composable
-fun RefreshEntry(onRefresh: () -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Icon(
-            imageVector = RefreshIcon,
-            contentDescription = null,            // Decorative; semantics are carried by the text
-            modifier = Modifier.size(20.dp)       // Matches the body text baseline
-        )
-        Spacer(Modifier.width(8.dp))
-        Text("Refresh")
     }
-}
+}.build()
 ```
 
-Correct example 2 shows automatic RTL mirroring and the `IconButton` touch target, plus using `painterResource` to take an SVG exported from the design.
-
-```kotlin
-// Correct example 2: automatic RTL mirroring + a sufficiently large touch target
-@Composable
-fun BackButton(onBack: () -> Unit) {
-    IconButton(onClick = onBack) {                       // Comes with a 48dp minimum touch target and ripple
-        Icon(
-            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-            contentDescription = "Go back",            // Screen readers announce the action
-            tint = MaterialTheme.colorScheme.onSurface
-        )
-    }
-}
-
-// Once the design's SVG is converted to a vector drawable, load it with painterResource
-@Composable
-fun BrandBadge(modifier: Modifier = Modifier) {
-    Image(                                               // Use Image for multicolor icons, not Icon
-        painter = painterResource(R.drawable.ic_brand_badge),
-        contentDescription = "Brand badge",
-        modifier = modifier.size(32.dp)
-    )
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| `Icons.Default` is a separate icon set | `Icons.Default` is just an alias for `Icons.Filled`; the two are completely equivalent |
-| Importing `material-icons-extended` has no cost | It contains thousands of `ImageVector`s; without R8/minify it adds several MB to the package |
-| Building `ImageVector` inside composition is fine | Every recomposition re-parses the path data, and non-equal objects break caching |
-| `Icon`'s `tint` can be set to any brand color | Hard-coded colors lose theme and disabled-state behavior; the default `LocalContentColor` is the right choice |
-| Multicolor icons can also go through `Icon` | `Icon`'s `tint` flattens everything drawn into one color; use `Image` for multicolor |
-| The more detailed `contentDescription`, the better | Descriptions duplicating the text make screen readers announce twice; decorative icons should pass `null` |
-
-## 6. Self-Check Checklist
-
-- [ ] You can describe the usage convention for `Filled` and `Outlined`, and the relationship between `Icons.Default` and `Icons.Filled`.
-- [ ] You can explain where `Icon`'s default `tint` comes from and why you should not hard-code colors.
-- [ ] You can write a top-level `val` `ImageVector.Builder` and translate a path into `path { }` commands.
-- [ ] You know when to use `contentDescription = null` and when an action semantic description is required.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Store the result in a top-level `val` or a remembered holder so composition does not rebuild the path. Draw it with the same `Icon` call used for Material icons. Keep the viewport square and the default size at `24.dp` unless the glyph is designed for another optical size.

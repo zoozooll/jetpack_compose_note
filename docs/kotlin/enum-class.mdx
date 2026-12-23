@@ -5,160 +5,62 @@ sidebar_label: "Enum Classes"
 description: "Explains enum class constructor parameters, abstract members, and the allocation cost difference between values() and entries from the JVM compilation output, plus the compile-time protection brought by when exhaustiveness."
 ---
 
-# Enum Classes
+An **enum class** defines a fixed set of named instances, called entries. Each entry is a singleton created when the class is initialized. Enums can carry constructor data, implement methods, and participate in exhaustive `when` checks. On the JVM they compile to Java enums, which affects how `values()` and `entries` allocate memory.
 
-> Home entry: **Enum Classes — enums with properties and methods, values(), when exhaustiveness**
+## Constructor parameters and abstract members
 
-## 1. Core Conclusions
-
-1. An `enum class` compiles to a `final` class extending `java.lang.Enum`, and each enum constant is a **static singleton instance** of that class; therefore enums can have constructor parameters, properties, and methods, rather than being just a series of integer constants.
-2. `values()` returns a **defensive copy of the array** on every call, so calling `values()` in a loop condition causes continuous allocation; since Kotlin 1.9, `entries` is recommended because it returns a cached read-only `EnumEntries` view.
-3. When a `when` covers all enum constants without an `else` branch, the compiler performs an **exhaustiveness check**; adding a new constant makes every related `when` fail to compile — this is the biggest engineering benefit of enums over `Int` constants.
-
-## 2. How It Works
-
-### What the Compiled Output Looks Like
+An enum constructor works like a class constructor. Each entry passes arguments that become properties of that singleton. Use `val` parameters so every entry exposes the same named data.
 
 ```kotlin
-enum class Status(val code: Int) { ACTIVE(1), FROZEN(2) }
-```
-
-is equivalent to a `final class Status extends Enum<Status>` containing:
-
-- Two `public static final Status` fields `ACTIVE` / `FROZEN`;
-- A private constructor `Status(String name, int ordinal, int code)`, where `name` and `ordinal` are injected automatically by the compiler;
-- A `private static final Status[] $VALUES` array; `values()` returns a clone of it, and `valueOf(String)` performs a linear search over it.
-
-The capabilities built into `java.lang.Enum` can be used directly:
-
-| Member | Returns | Notes |
-| --- | --- | --- |
-| `name` | `String` | The declared constant name; `toString()` returns it by default |
-| `ordinal` | `Int` | Declaration order, starting from 0; **do not persist ordinal**, reordering declarations shifts the mapping |
-| `compareTo(other)` | `Int` | Compares by ordinal, usable directly with `sortedBy` |
-| `values()` | `Array<T>` | Copies the array on every call, O(n) allocation |
-| `valueOf(s)` | `T` | Throws `IllegalArgumentException` if not found |
-| `entries` | `EnumEntries<T>` | Read-only cached view since Kotlin 1.9+, no copying |
-
-### How to Choose Between Enum / Sealed Class / Constant Object
-
-| Approach | Can carry data | Branch exhaustiveness check | Typical scenario |
-| --- | --- | --- | --- |
-| `const val` integer constants | No | No | Magic numbers in a protocol |
-| `enum class` | Yes, but each constant's parameters are fixed | Yes | State machines, error codes, configuration option enums |
-| `sealed class` | Yes, each subclass can have a different structure | Yes | UI states whose branches carry different fields |
-| `value class` wrapper | A single value | No | Type-safe IDs |
-
-Key difference: **all constants of an enum share the same property signature**, differing only in parameter values; as soon as one branch needs extra fields (for example, "Success" carrying data and "Failure" carrying an exception), switch to a `sealed class`.
-
-### Why when Exhaustiveness Is Valuable
-
-When `when` is in an **expression position** (has a return value) and has no `else`, the compiler determines "whether the remaining branches are already covered". The set of enum constants is closed at compile time, so it can be decided; once someone adds `DELETED` to the enum, every `when` missing a branch immediately fails to compile, pinning the error at compile time instead of a runtime `else -> throw IllegalStateException()`.
-
-## 3. Execution Flowchart
-
-```mermaid
-flowchart TD
-    A["Call when to evaluate a Status"] --> B{"Is there an else branch"}
-    B -- "Has else" --> C["New enum constants silently go into else, no compile error"]
-    B -- "No else" --> D{"Does every constant have a branch"}
-    D -- "Yes" --> E["Compiles, result type can be inferred as non-null"]
-    D -- "No" --> F["Compile fails: when expression must be exhaustive"]
-    F --> G["Developer is forced to handle the new constant"]
-    C --> H["Missing-branch bug only surfaces at runtime"]
-```
-
-## 4. Code: From Problematic to Correct
-
-First look at a counterexample using `String` constants with an `else` fallback, which loses all compile-time protection.
-
-```kotlin
-// Counterexample: representing status with string constants; typos can only be discovered at runtime
-object OrderStatus {
-    const val PAID = "PAID"
-    const val SHIPPED = "SHIPPED"
-}
-
-fun handle(status: String) {
-    when (status) {
-        OrderStatus.PAID -> ship()
-        OrderStatus.SHIPPED -> finish()
-        // Typos and newly added statuses all fall into else, silently swallowing the problem
-        else -> throw IllegalArgumentException("unknown status: $status")
-    }
+enum class Direction(val degrees: Int) {
+    NORTH(0),
+    EAST(90),
+    SOUTH(180),
+    WEST(270)
 }
 ```
 
-Good example 1: an enum with constructor parameters and derived properties, keeping "display text" and "whether terminal" cohesive inside the enum.
+An enum may declare **abstract** members. Every entry must then implement those members, often with an entry-specific body. This is useful when each fixed case has different behavior but the set of cases is closed.
 
 ```kotlin
-enum class OrderStatus(val code: Int, val label: String) {
-    PAID(1, "Paid"),
-    SHIPPED(2, "Shipped"),
-    FINISHED(3, "Completed"),
-    CANCELED(4, "Canceled");
-
-    // Derived property: the status's own semantics live inside the enum, avoiding scattered ifs
-    val isTerminal: Boolean
-        get() = this == FINISHED || this == CANCELED
-
-    companion object {
-        // External protocols send the code, so a reverse lookup is needed; entries is a cached read-only list
-        fun fromCode(code: Int): OrderStatus =
-            entries.firstOrNull { it.code == code }
-                ?: throw IllegalArgumentException("Unknown order status code=$code")
-    }
-}
-
-// Good: no else; adding a constant makes this fail to compile, forcing a new branch
-fun handle(status: OrderStatus): String = when (status) {
-    OrderStatus.PAID -> "ship()"
-    OrderStatus.SHIPPED -> "finish()"
-    OrderStatus.FINISHED, OrderStatus.CANCELED -> "ignore()"
-}
-```
-
-Good example 2: each constant implements the abstract member itself, replacing repetitive checks in `when` with polymorphism.
-
-```kotlin
-enum class Planet(val massKg: Double) {
-    MERCURY(3.303e23) {
-        // Each constant can override the abstract member, defining behavior together with its data
-        override fun describe(): String = "Closest to the Sun"
+enum class Op {
+    ADD {
+        override fun apply(a: Int, b: Int) = a + b
     },
-    EARTH(5.976e24) {
-        override fun describe(): String = "The only known planet with life"
+    MUL {
+        override fun apply(a: Int, b: Int) = a * b
     };
 
-    abstract fun describe(): String
-
-    // Note: anonymous subclasses inside constants cannot access the outer enum's abstract member implementations
-    fun pretty(): String = "${name}: ${describe()}"
-}
-
-fun main() {
-    // entries iterates with zero copying; do not write for (p in Planet.values()) and call values() again
-    for (p in Planet.entries) println(p.pretty())
+    abstract fun apply(a: Int, b: Int): Int
 }
 ```
 
-## 5. Common Pitfalls
+Keep entries as stable as possible. Every use of `Direction.NORTH` refers to the same object. Mutable state on an entry is shared across the whole program.
 
-| Misconception | Reality |
-| --- | --- |
-| Enum constants can have different numbers of constructor parameters | All constants share the same constructor signature and must supply every parameter; scenarios with very different structures need a `sealed class` |
-| `values()` is cached, call it freely | It clones the array every time; calling it in a loop condition allocates on every iteration, so use `entries` or store it in a local variable first |
-| Serializing enums by ordinal saves space | Reordering or inserting constants shifts all historical data; always persist `name` or a custom `code` |
-| Writing `else` in `when` counts as exhaustive | `else` masks the exhaustiveness check; adding a constant produces no error and just falls into the fallback branch at runtime |
-| Enum constants can reference `companion object` members for initialization | Constant initialization happens before the companion is initialized, so you may read `null` or default values; move such initialization into `lazy` or outside |
+## `values()` versus `entries`: allocation on the JVM
 
-## 6. Self-Check List
+On the JVM, a Kotlin enum compiles to a Java enum. The compiler also generates a static `values()` method that returns an **array** of all entries. That method clones the internal array on each call, so repeated `values()` calls allocate a new array every time.
 
-- [ ] Can state which superclass an `enum class` inherits from after compilation, and who injects `name` / `ordinal`.
-- [ ] Can explain the allocation difference between `values()` and `entries`, and why `values()` should not be called in a loop.
-- [ ] Can write an enum with constructor parameters, an abstract member, and a `companion object` reverse-lookup method.
-- [ ] Can explain when to abandon an enum in favor of a `sealed class`, with a concrete example.
+Modern Kotlin provides `entries`, which returns an `EnumEntries` list. The compiler generates a private static field that holds one shared list. Iterating `entries` does not allocate a fresh array on each access. Prefer `entries` in current Kotlin code, especially in loops that run often.
 
-## Further Reading
+| API | Result type | Allocation |
+| --- | --- | --- |
+| `values()` | Array of entries | New array on each call |
+| `entries` | `EnumEntries` list | Shared list, no per-call array clone |
 
-- Back to [Knowledge Base overview](/docs/)
+Use `values()` when you must support older Kotlin versions or when an API specifically requires an array. For ordinary iteration, mapping, and membership checks, `entries` is the lower-allocation choice.
+
+## Compile-time protection from `when` exhaustiveness
+
+A `when` used as an expression over an enum must cover every entry, unless it has an `else` branch. If you add a new entry later, the compiler reports a missing branch at every exhaustive `when`. That compile-time check is the main safety benefit of enums over string constants.
+
+```kotlin
+fun label(direction: Direction): String = when (direction) {
+    Direction.NORTH -> "N"
+    Direction.EAST -> "E"
+    Direction.SOUTH -> "S"
+    Direction.WEST -> "W"
+}
+```
+
+Avoid an unnecessary `else` when you want that protection. An `else` branch silences the missing-entry error and can hide a new case. Use `else` only when a default is truly correct for unknown future entries. Prefer exhaustive `when` for mapping, serialization labels, and UI text that must stay aligned with the enum.

@@ -5,207 +5,50 @@ sidebar_label: "WebSocket"
 description: "Explains the OkHttp WebSocket handshake, WebSocketListener callback semantics, pingInterval heartbeats, and a practical implementation of disconnect reconnection."
 ---
 
-# WebSocket
+OkHttp opens a WebSocket with `OkHttpClient.newWebSocket`. The client performs an HTTP Upgrade handshake, then delivers frames through `WebSocketListener`. Heartbeats use `pingInterval`. Reconnection is application logic: a closed socket is finished, and a new `newWebSocket` call starts the next session.
 
-> Home entry: **WebSocket — newWebSocket, WebSocketListener, ping/pong heartbeats, and reconnection**
+## The WebSocket handshake
 
-## 1. Key Takeaways
-
-1. Establishing a connection takes one line: `client.newWebSocket(request, listener)`. The request method must be **GET** and the URL must use `ws://` or `wss://`; OkHttp performs the `Upgrade: websocket` handshake and calls `onOpen` after the server responds with **101 Switching Protocols**.
-2. Heartbeats rely on `OkHttpClient.Builder.pingInterval(...)`: once set, OkHttp **automatically sends ping frames** and waits for pong; on timeout it declares the connection dead and triggers `onFailure`. The application layer doesn't need to write a heartbeat timer.
-3. Reconnection must be implemented by you, and you must distinguish close codes: **do not reconnect on `1000` (normal closure); reconnect on `1006` (abnormal closure) and network errors**, paired with exponential backoff + jitter to avoid all clients hitting the server at once when it restarts.
-
-## 2. How It Works
+Build a `Request` with a `ws://` or `wss://` URL. `newWebSocket(request, listener)` sends an HTTP/1.1 GET with `Upgrade: websocket`, `Connection: Upgrade`, and `Sec-WebSocket-Key`. A successful peer replies `101 Switching Protocols` and `Sec-WebSocket-Accept`. After that, the same connection carries WebSocket frames. `wss://` runs the upgrade inside TLS, so the usual certificate and hostname checks still apply.
 
 ```kotlin
-fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket
-fun pingInterval(interval: Duration): Builder   // Must be greater than 0; default 0 means no ping
+val request = Request.Builder().url("wss://echo.example.com/socket").build()
+val socket = client.newWebSocket(request, listener)
 ```
 
-`WebSocketListener` callback semantics:
+The returned `WebSocket` can `send` text or `ByteString` messages, `close` with a code and reason, or `cancel` immediately.
 
-| Callback | When it fires | Notes |
-| --- | --- | --- |
-| `onOpen(webSocket, response)` | Received the 101 response; connection is usable | Only now is `send` safe; earlier sends are queued |
-| `onMessage(webSocket, text: String)` | Received a text frame | Runs on OkHttp's reader thread; don't block |
-| `onMessage(webSocket, bytes: ByteString)` | Received a binary frame | Implement both overloads, otherwise binary messages are ignored |
-| `onClosing(webSocket, code, reason)` | Received a close frame from the peer | Respond with `webSocket.close(code, null)` as soon as possible |
-| `onClosed(webSocket, code, reason)` | Closure complete | The connection is released; you can trigger reconnect decisions here |
-| `onFailure(webSocket, t, response)` | Handshake failed or connection errored | The connection is unusable; a new WebSocket must be created |
+## WebSocketListener callback semantics
 
-Engineering meaning of close codes:
+`onOpen` means the handshake succeeded and messages may flow. `onMessage` delivers a complete text or binary message. `onClosing` means the peer started a close handshake; reply with `close` so `onClosed` can run. `onClosed` means both sides finished and the connection is released. `onFailure` means the socket died from a network or protocol error; `response` may be present if the failure happened during the handshake.
 
-| Close code | Meaning | Should reconnect? |
-| --- | --- | --- |
-| `1000` | Normal Closure | No; intentional close |
-| `1001` | Going Away (server restart, page unload) | Yes, with backoff |
-| `1002` / `1003` | Protocol error / unsupported data type | No; reconnecting will keep failing |
-| `1006` | Abnormal Closure (no close frame received) | **Yes**; typical network drop |
-| `1011` | Server internal error | Yes, but with backoff |
-| `4000`–`4999` | Private meaning (e.g. session expired) | Per business convention; usually no reconnect |
+After `onClosed` or `onFailure`, OkHttp makes no further callbacks on that listener. Do not send on a socket that already failed.
 
-Other constraints:
+## pingInterval heartbeats
 
-- `send()` returns `Boolean` and returns `false` when the queue exceeds `16 MiB` (the message is dropped); don't assume it always succeeds.
-- WebSocket is a long-lived connection, so **reuse the same `OkHttpClient` instance**; otherwise connection pools and thread pools grow with each reconnect.
-- Once connected, read timeouts are no longer a heartbeat mechanism; `pingInterval` is the only way to detect a dead connection.
-
-## 3. Execution Flow
-
-```mermaid
-sequenceDiagram
-    participant App as Application layer
-    participant WS as OkHttp WebSocket
-    participant S as Server
-
-    App->>WS: newWebSocket with GET request and Upgrade header
-    WS->>S: HTTP handshake
-    S-->>WS: 101 Switching Protocols
-    WS-->>App: onOpen
-    loop Heartbeat interval
-        WS->>S: ping frame
-        S-->>WS: pong frame
-    end
-    S-->>WS: text frame
-    WS-->>App: onMessage text
-    App->>WS: send message
-    S-->>WS: close frame 1006 abnormal
-    WS-->>App: onFailure or onClosed
-    App->>App: rebuild WebSocket after exponential backoff
-```
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-Counter-example: calling `new OkHttpClient()` on every reconnect, with no heartbeat, no backoff, and blocking work inside callbacks.
+`OkHttpClient.Builder.pingInterval` sets how often OkHttp sends a WebSocket ping. The default `0` disables automatic pings. A positive interval makes OkHttp expect a pong; a missing pong fails the connection and triggers `onFailure`. Use this on mobile networks where idle sockets are dropped silently.
 
 ```kotlin
-// Counter-example: creating a new client each time, no heartbeat, no backoff
-fun connectBad(url: String) {
-    val client = OkHttpClient()                    // Created every time, leaking thread pools and connection pools
-    val request = Request.Builder().url(url).build()
+val client = OkHttpClient.Builder()
+    .pingInterval(30, TimeUnit.SECONDS)
+    .build()
+```
+
+## Disconnect reconnection
+
+Treat `onFailure` and unexpected `onClosed` as a signal to reconnect. Use jittered backoff, cap the delay, and stop when the screen or process no longer needs the socket. Create a new `Request` and call `newWebSocket` again; a finished `WebSocket` cannot be reused. Guard reconnect with a generation counter so a late callback from the old socket cannot spawn a second connection.
+
+```kotlin
+fun connect() {
     client.newWebSocket(request, object : WebSocketListener() {
-        override fun onFailure(w: WebSocket, t: Throwable, r: Response?) {
-            connectBad(url)                        // Reconnects immediately, causing a reconnect storm when the server is down
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            scheduleReconnect()
         }
-
-        override fun onMessage(w: WebSocket, text: String) {
-            Thread.sleep(2000)                     // Blocks the reader thread, piling up all subsequent messages
-            handle(text)
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            if (code != 1000) scheduleReconnect()
         }
     })
 }
 ```
 
-Good example 1: reuse a single client, enable `pingInterval`, and dispatch messages to a business thread.
-
-```kotlin
-// Good example 1: single client + built-in heartbeat
-val wsClient: OkHttpClient = OkHttpClient.Builder()
-    .pingInterval(Duration.ofSeconds(30))    // Send a ping every 30 seconds; no pong means the connection is dead
-    .build()
-
-class ChatSocket(
-    private val url: String,
-    private val onText: (String) -> Unit,
-    private val onClosed: (Int, String) -> Unit,
-) : WebSocketListener() {
-
-    @Volatile
-    var socket: WebSocket? = null
-        private set
-
-    fun connect() {
-        val request = Request.Builder().url(url).build()   // ws or wss; the method must be GET
-        socket = wsClient.newWebSocket(request, this)
-    }
-
-    fun send(text: String): Boolean = socket?.send(text) ?: false
-
-    override fun onOpen(webSocket: WebSocket, response: Response) {
-        // The 101 handshake is complete; sending is safe only now
-        webSocket.send("{\"type\":\"hello\"}")
-    }
-
-    override fun onMessage(webSocket: WebSocket, text: String) = onText(text)
-
-    override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-        onText(String(bytes.toByteArray(), Charsets.UTF_8))
-    }
-
-    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-        webSocket.close(1000, null)      // Respond to the close frame for a graceful shutdown
-    }
-
-    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = onClosed(code, reason)
-
-    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-        socket = null
-        onClosed(1006, t.message.orEmpty())    // Treat all abnormal disconnects as 1006
-    }
-}
-```
-
-Good example 2: decide whether to reconnect based on the close code, with exponential backoff + jitter.
-
-```kotlin
-// Good example 2: reconnecting controller
-class ReconnectingSocket(private val url: String) {
-
-    private var attempt = 0
-    private var manuallyClosed = false
-    private var chat: ChatSocket? = null
-    private val handler = Handler(Looper.getMainLooper())
-
-    fun start() {
-        manuallyClosed = false
-        chat = ChatSocket(
-            url = url,
-            onText = { /* update UI after switching to the main thread */ },
-            onClosed = { code, _ -> if (shouldReconnect(code)) scheduleReconnect() },
-        ).also { it.connect() }
-    }
-
-    fun stop() {
-        manuallyClosed = true                 // Intentional close: do not reconnect
-        handler.removeCallbacksAndMessages(null)
-        chat?.socket?.close(1000, "bye")
-    }
-
-    private fun shouldReconnect(code: Int): Boolean {
-        if (manuallyClosed) return false
-        // 1000 normal closure, 1002/1003 protocol errors: reconnecting is pointless
-        return code != 1000 && code != 1002 && code != 1003
-    }
-
-    private fun scheduleReconnect() {
-        val base = minOf(30_000L, 1_000L * (1 shl minOf(attempt, 5)))   // Starts at 1s, capped at 30s
-        val delay = base + Random.nextLong(0, 1_000)                    // Jitter to avoid simultaneous reconnects
-        attempt++
-        handler.postDelayed({ if (!manuallyClosed) start() }, delay)
-    }
-}
-```
-
-Remember to reset `attempt` to zero after a successful connection, otherwise the backoff time stays stuck at its maximum.
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Calling `new OkHttpClient()` on every reconnect | The connection pool and Dispatcher thread pool are recreated too; resource leaks are inevitable over time, so reuse a singleton |
-| Thinking you need to write your own periodic ping | `pingInterval` already includes ping/pong and timeout detection; a hand-written timer easily conflicts with OkHttp's internal state |
-| Doing slow or blocking work in `onMessage` | Callbacks run on OkHttp's reader thread; blocking prevents subsequent messages (including pong) from being handled, and the heartbeat times out right after |
-| Calling `close(1006, ...)` to close intentionally | `1006` is a reserved code that applications aren't allowed to send; use `1000` for intentional closes |
-| Only overriding `onMessage(text)` | Binary frames go to the `onMessage(bytes)` overload; not implementing it means silently dropping messages |
-| Sending before receiving `101` | When `newWebSocket` returns, the handshake isn't complete; messages are queued but the state is unknown, so the safe approach is to send first in `onOpen` |
-
-## 6. Self-Check List
-
-- [ ] Be able to write the preconditions for calling `newWebSocket(request, listener)`: GET method, `ws`/`wss` URL, 101 response.
-- [ ] Be able to describe when each of the six `WebSocketListener` callbacks fires, especially the difference between `onClosing` and `onClosed`.
-- [ ] Know what `pingInterval` does and what the default value of 0 means.
-- [ ] Be able to distinguish "should reconnect" from "should not reconnect" by close code, and implement jittered exponential backoff.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Replay only messages the server protocol marks as safe to resend, and restore subscriptions after `onOpen`.

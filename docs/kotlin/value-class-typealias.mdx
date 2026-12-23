@@ -5,208 +5,59 @@ sidebar_label: "Value Classes & Type Aliases"
 description: "Explains the single-property constraint of value classes, the scenarios where boxing escapes and the cost of method name mangling, and compares that typealias is only a compile-time alias and introduces no type-safety difference."
 ---
 
-# Value Classes & Type Aliases
+A **value class** wraps one underlying value in a distinct type. At runtime the wrapper is often omitted, so the program stores the underlying value directly. A **type alias** gives an existing type another name. The alias does not create a new type.
 
-> Home entry: **Value Classes & Type Aliases — value class zero-overhead wrapping, typealias for semantic clarity**
+## Single-property constraint
 
-## 1. Core Takeaways
-
-1. `@JvmInline value class` is unboxed to the underlying type (such as `Long`) at **most use sites**, producing no extra object allocation after compilation while gaining compile-time type isolation — something `typealias` cannot do.
-2. `typealias` is only a **compile-time substitute name**, fully identical to the original type once expanded: the two can be assigned to each other, and it cannot be used to distinguish overloads. It solves "too verbose to read", not "type confusion".
-3. Once a value class enters the five positions of **nullable, generic, `Any`, interface reference, and collection element**, it is boxed and the zero-overhead promise immediately fails. These are the scenarios to be careful with, not the value class itself.
-
-## 2. How It Works
-
-### 1. What the Compiler Produces for a value class
+A value class is declared with `value class` and, on the JVM, `@JvmInline`. The primary constructor must have exactly one property, and that property must be `val`. The class may add methods, an `init` block, and interface implementations. It may not add a second stored property.
 
 ```kotlin
 @JvmInline
-value class UserId(val raw: Long)
-```
-
-The compiler generates an ordinary class `UserId` (with a `raw` field and `box-impl` / `unbox-impl` static methods), but passes `long` directly at **parameters, return values, and local variables**. So `fun load(id: UserId)` compiles to a signature close to `fun load(id: long)`, with no object allocation.
-
-The cost is that method names are "mangled": because `load(long)` might conflict with an existing `load(userId: Long)`, the compiler adds a suffix to the signature, turning it into `load-<hash>`. As a result, **Java callers cannot call it directly** and need `@JvmName("load")`; reflection and AIDL / JNI are also affected.
-
-### 2. The Five Boxing Escape Scenarios
-
-| Use position | Boxed? | Reason |
-| --- | --- | --- |
-| Function parameter / return value / local variable | No | The compiler uses the underlying type directly |
-| Nullable type `UserId?` | Yes | `null` cannot be represented by a primitive type; a wrapper object is needed |
-| Generic type parameter `List<UserId>` | Yes | After generic erasure it is `Object`, so it must be boxed into an object |
-| Assigned to `Any` or an implemented interface | Yes | A real class instance is needed to satisfy polymorphism |
-| As a property of another value class | Yes | When nested, the inner one cannot be flattened directly |
-
-So the return on investment of "use it instead of `String` for IDs" depends on the call sites: if IDs flow through generic collections all the way, the boxing cost may offset the benefit.
-
-### 3. Constraint Checklist
-
-| Constraint | Notes |
-| --- | --- |
-| Primary constructor can have only one `val` property | And it cannot be `var`; this is its only stored field |
-| Other properties cannot have a backing field | They can only be computed properties written as `get() = ...` |
-| Can have an `init` block | Commonly used for parameter validation, e.g. `require(raw.isNotBlank())` |
-| Can implement interfaces | But referencing it by interface type causes boxing |
-| Cannot inherit classes | It can only implement interfaces and cannot be inherited from (implicitly final) |
-| Cannot be `inner` | Nor can an inner class hold an outer reference |
-| `equals` / `hashCode` / `toString` are generated automatically | Based on the single property, with semantics consistent with `data class` |
-
-### 4. Where typealias Really Stands
-
-```kotlin
-typealias UserId = Long
-typealias Callback = (Result) -> Unit
-typealias UserMap = Map<UserId, MutableList<String>>
-```
-
-`typealias` only affects **source readability**; it produces no new type file, does not change bytecode, and cannot distinguish overloads. It is also invisible to Java — the Java side sees the expanded original type.
-
-The two serve completely different purposes:
-
-| Dimension | `@JvmInline value class` | `typealias` |
-| --- | --- | --- |
-| Does it produce a new type? | Yes, strongly isolated at the compiler level | No, fully equivalent to the original type |
-| Can it prevent passing the wrong argument? | Yes, `UserId` and `Long` are compile-time incompatible | No, they can be assigned to each other |
-| Runtime overhead | Zero overhead where unboxed; allocation in boxing scenarios | Zero overhead (no artifact at all) |
-| Can it add methods and validation? | Yes, methods and `init` validation are allowed | No, it can only alias |
-| Can it be used for overloads? | Yes | No (signatures conflict after expansion) |
-| Java visibility | Needs `@JvmName` to handle method name mangling | Completely invisible |
-
-## 3. Execution Flow Diagram
-
-```mermaid
-flowchart TD
-    A["Declare @JvmInline value class UserId"] --> B["Compiler generates a wrapper class and unboxing static methods"]
-    B --> C{"Where is it used?"}
-    C -- "Parameters, return values, local variables" --> D["Use underlying type long directly, zero allocation"]
-    C -- "Nullable type" --> E["Box into a wrapper object, because null needs a reference"]
-    C -- "Generic collection element" --> F["Box into Object, generic erasure requires objects"]
-    C -- "Assigned to Any or an interface" --> G["Box to satisfy polymorphism"]
-    D --> H["Compiled method signatures are mangled with a suffix"]
-    E --> H
-    F --> H
-    G --> H
-    H --> I["Java callers need @JvmName to specify the original name"]
-```
-
-## 4. Code: From Problematic to Correct
-
-### Anti-pattern 1: Pretending typealias Gives Type Safety
-
-```kotlin
-// Anti-pattern: thinking an alias prevents mix-ups; it is fully equivalent, with zero compile-time protection
-typealias UserId = Long
-typealias OrderId = Long
-
-fun cancel(userId: UserId) { /* ... */ }
-
-cancel(orderId)   // Compiles; a type alias provides no isolation at all
-```
-
-### Anti-pattern 2: Putting a value class into a generic collection, paying boxing costs for nothing
-
-```kotlin
-@JvmInline
-value class UserId(val raw: Long)
-
-// Anti-pattern: every element is boxed; it saves no allocation and adds boxing/unboxing overhead
-val ids: List<UserId> = users.map { UserId(it.id) }
-```
-
-### Good Pattern 1: value class as a real domain type
-
-```kotlin
-@JvmInline
-value class UserId(val raw: Long)
+value class UserId(val value: String)
 
 @JvmInline
-value class Email private constructor(val raw: String) {
+value class Password(val value: String)
+```
 
-    // Validation lives in init and the companion factory, so any instance is valid by construction
-    init {
-        require(raw.contains("@")) { "Invalid email format: $raw" }
-    }
+`UserId` and `Password` are different types even though both wrap `String`. The compiler rejects a call that passes a `Password` where a `UserId` is required. That is the type-safety gain. The single-property rule is what allows the compiler to replace the wrapper with the underlying value in many call sites.
 
-    // Computed properties cannot have a backing field and must be written as get()
-    val domain: String get() = raw.substringAfter("@")
+## Boxing escapes and name mangling
 
-    companion object {
-        fun of(input: String): Email = Email(input.trim().lowercase())
-    }
+**Boxing** means the compiler allocates a real wrapper object because the underlying value alone is not enough. Boxing happens when a value class is used as another type:
+
+- The value is stored or passed as an interface that the value class implements.
+- The value is used as a generic type argument, such as `List<UserId>`.
+- The value is nullable, as in `UserId?`.
+- The value is assigned to `Any` or passed where `Any` is expected.
+- Reflection or some Java interop paths need a real object.
+
+In those cases the runtime cost is a wrapper allocation, plus later unboxing when the underlying value is needed again. Unboxed uses avoid that allocation. Prefer unboxed parameters and return types on hot paths.
+
+On the JVM, methods that take or return a value class receive **mangled** names. `fun login(id: UserId)` does not keep the source name `login` in bytecode. Mangling prevents a clash with an overload that takes the underlying type, such as `fun login(id: String)`. The cost is interop: Java callers see the mangled name and cannot call the function by the Kotlin source name unless `@JvmName` supplies a stable Java name. Mangling also makes stack traces and some debugging tools harder to read.
+
+## Type aliases introduce no type-safety difference
+
+`typealias` creates a compile-time alias only. After compilation, the alias and the original type are the same type. There is no runtime wrapper and no distinct identity.
+
+```kotlin
+typealias UserName = String
+
+fun greet(name: UserName) {
+    println(name)
 }
 
-fun loadUser(id: UserId) { /* parameter is long, no object allocation */ }
-
-// loadUser(userId = email) is a compile error; this is protection typealias cannot give
-loadUser(UserId(1L))
-```
-
-### Good Pattern 2: Fixing Java interop with @JvmName
-
-```kotlin
-@JvmInline
-value class Token(val value: String)
-
-class AuthClient {
-    // Without @JvmName the method name is mangled with a hash suffix, and Java cannot call it by the original name
-    @JvmName("sendWithToken")
-    fun send(token: Token) { /* ... */ }
+fun demo() {
+    greet("Mina")          // Valid: UserName is String
+    val id: UserId = UserId("Mina")
+    // greet(id)           // Compile error: UserId is not String
 }
 ```
 
-### Good Pattern 3: typealias simplifies long generic types
+A `UserName` can be passed wherever a `String` is expected, and a `String` can be passed wherever a `UserName` is expected. The alias can shorten a long generic signature, such as a nested map type. It cannot prevent mixing two concepts that share one underlying representation.
 
-```kotlin
-// Deeply nested generics; an alias makes the signature readable at a glance
-typealias FileTree = Map<String, MutableMap<String, MutableList<Path>>>
-typealias ResultCallback<T> = (Result<T>) -> Unit
+| Construct | New type | Runtime wrapper | Mixable with the underlying type |
+| --- | --- | --- | --- |
+| `value class` | Yes | Only when boxed | No |
+| `typealias` | No | No | Yes |
 
-fun scan(root: Path): FileTree = buildMap { /* ... */ }
-
-fun load(onDone: ResultCallback<List<File>>) { /* ... */ }
-```
-
-### Good Pattern 4: typealias names function types for better semantics
-
-```kotlin
-// More expressive than the raw signature, with no effect on runtime behavior
-typealias Reducer<S> = (S, Action) -> S
-
-fun createStore(initial: State, reducer: Reducer<State>): Store = Store(initial, reducer)
-```
-
-### Good Pattern 5: Patterns that avoid boxing
-
-```kotlin
-@JvmInline
-value class Level(val value: Int)
-
-// When a collection is needed, store the underlying type in bulk and wrap at the boundary
-val rawLevels: IntArray = levels.map { it.value }.toIntArray()
-
-// When nullability semantics are needed, use a sentinel value or an explicit boolean flag instead of a nullable value class
-fun findLevel(): Level? = null    // This boxes; on a hot path return Int with -1 meaning missing
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| `typealias` provides type safety | It is a purely compile-time alias; once expanded it is fully equivalent to the original type, mutually assignable, and cannot distinguish overloads |
-| value classes are always zero-overhead | They box when nullable, generic, assigned to `Any`, referenced by an interface, or used as another value class property |
-| A value class can declare multiple properties | The primary constructor can have only one `val` property; all other properties must be computed properties |
-| A value class can be called directly from Java | Method names are mangled with a suffix; `@JvmName` is required to keep the original name |
-| `typealias` also works for Java | Aliases exist only in Kotlin source; Java always sees the expanded type |
-| `inline class` and `value class` are just a rename | `inline class` has been deprecated since Kotlin 1.5; you must write `@JvmInline value class` |
-
-## 6. Self-Check Checklist
-
-- [ ] Can describe what a compiled value class looks like and where "unboxing" happens.
-- [ ] Can list at least four scenarios that trigger boxing and explain why.
-- [ ] Can compare value class and `typealias` in terms of type safety, overloads, and Java visibility.
-- [ ] Knows about the value class method name mangling problem and how to use `@JvmName`.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Use a value class when two values of the same underlying type must not be mixed, and when the wrapper should usually cost nothing. Use a type alias when the only goal is a shorter or clearer name. Avoid a type alias when the goal is type safety. Avoid a value class on a path that always boxes, unless the type distinction is worth the allocation.

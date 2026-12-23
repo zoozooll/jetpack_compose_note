@@ -5,162 +5,45 @@ sidebar_label: "rememberUpdatedState"
 description: "Long-lived effects capture the closure from the moment they start; rememberUpdatedState provides a container that exposes the latest value without restarting the effect."
 ---
 
-# rememberUpdatedState
+A long-lived effect is a coroutine or listener that starts once and keeps running across many recompositions. Kotlin closures capture the values that were in scope when the effect started. If those values later change, the effect still holds the old copies. `rememberUpdatedState` stores the latest value in a remembered `State` object so the effect can read the current value without being restarted.
 
-> Home entry: **rememberUpdatedState — access the latest lambda inside a long-lived effect without restarting it**
+## Long-lived effects capture the starting closure
 
-## 1. Core Conclusions
+`LaunchedEffect(Unit)` and `DisposableEffect(Unit)` start when the composable enters composition and keep the same job or listener until the composable leaves. The lambda closes over parameters and remembered values from that first run.
 
-1. `rememberUpdatedState(newValue)` returns a `State<T>` whose `value` is **updated to the new value on every composition**, while the container instance itself stays the same. As long as an effect holds this container, it can read the latest value at any time.
-2. It solves a specific tension: `LaunchedEffect(Unit)` wants to start only once, yet the coroutine body needs to call an externally passed lambda. Putting the lambda directly into `LaunchedEffect`'s key restarts the effect on every recomposition; leaving it out of the keys means the coroutine forever holds a stale closure. `rememberUpdatedState` is the third option.
-3. The rule of thumb is simple: **if the effect lives longer than the callback, use it**. Typical scenarios are carousel timers, countdowns, listeners registered in `DisposableEffect`, and the collection block of `snapshotFlow`.
-
-## 2. How It Works
-
-### 2.1 The Implementation Is a Single Line
-
-```text
-@Composable
-fun <T> rememberUpdatedState(newValue: T): State<T> =
-    remember { mutableStateOf(newValue) }.apply { value = newValue }
-```
-
-`remember` keeps the container reused across recompositions, and `.apply` overwrites `value` with the new value on every composition. Thus "stable container + latest content" hold at the same time. This also explains why it takes an ordinary value with a notion of a default, instead of returning mutable state for you to modify.
-
-### 2.2 Trade-Offs of the Three Approaches
-
-| Approach | Does the effect restart | Can it read the latest value | Use Case |
-| --- | --- | --- | --- |
-| Put the lambda directly in the key | Restarts on every recomposition | Yes | When a callback change itself should restart the effect (rare) |
-| Capture it only once inside the effect | No restart | No, always the stale closure | Only when you are sure the callback never changes |
-| `rememberUpdatedState` | No restart | Yes | Timers, listeners, long-lived coroutines |
-
-### 2.3 Difference from `derivedStateOf`
-
-Both return a `State`, but their responsibilities are opposite: `rememberUpdatedState` **passively receives new external values** and performs no computation itself; `derivedStateOf` **actively derives from other state** and is responsible for comparing results to suppress notifications. The former cares about "is the closure fresh", the latter cares about "did the derived value change".
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Parent passes a new onTimeout callback"] --> B["Composable recomposes and calls rememberUpdatedState"]
-    B --> C["Container instance stays the same, value is overwritten with the latest callback"]
-    C --> D["LaunchedEffect still holds the old coroutine"]
-    D --> E{"Timer fires"}
-    E --> F["Read container.value and get the latest callback"]
-    F --> G["Run the latest logic, the coroutine never restarted"]
-    H["If the lambda is used as the key instead"] --> I["Cancel the old coroutine and restart on every recomposition"]
-    I --> J["Timer keeps resetting and never fires"]
-```
-
-## 4. Code: From Bad to Good
-
-The bad examples show errors in both directions: capturing a stale closure, and using the lambda as a key that causes repeated restarts.
+If a parent later passes a new `onTimeout` lambda, the running effect does not automatically see it. Restarting the effect on every callback change would cancel useful work, such as a timer or a subscription. Ignoring the change would call a stale callback.
 
 ```kotlin
-// Bad example 1: captured onTimeout from the moment of start, so all later callbacks are ignored
 @Composable
-fun BadCountdown(onTimeout: () -> Unit) {
-    LaunchedEffect(Unit) {              // starts only once
-        delay(3_000)
-        onTimeout()                     // always the lambda from the first composition
-    }
-}
-
-// Bad example 2: putting the lambda in the key restarts the countdown on every parent recomposition
-@Composable
-fun BadCountdown2(onTimeout: () -> Unit) {
-    LaunchedEffect(onTimeout) {         // the parent creates a new lambda on each recomposition → restart
-        delay(3_000)
-        onTimeout()                     // the 3 seconds never finish
-    }
-}
-
-// Bad example 3: the listener in DisposableEffect only captures the old callback
-@Composable
-fun BadListener(onShake: () -> Unit) {
-    DisposableEffect(Unit) {
-        val listener = object : ShakeListener {
-            override fun onShake() = onShake()   // stale closure
-        }
-        register(listener)
-        onDispose { unregister(listener) }
-    }
-}
-```
-
-Good example 1: the countdown starts only once on entry, but invokes the latest callback every time it fires.
-
-```kotlin
-// Good example 1: stable container, latest content, the effect starts only once
-@Composable
-fun Countdown(onTimeout: () -> Unit, onTick: (Int) -> Unit) {
-    // The container is reused across recompositions; value is overwritten with the latest lambda on every frame
-    val currentOnTimeout by rememberUpdatedState(onTimeout)
-    val currentOnTick by rememberUpdatedState(onTick)
-
+fun TimeoutBanner(onTimeout: () -> Unit) {
     LaunchedEffect(Unit) {
-        var remaining = 3
-        while (remaining > 0) {
-            currentOnTick(remaining)     // reads the latest callback
-            delay(1_000)
-            remaining--
-        }
-        currentOnTimeout()               // also reads the latest callback
+        delay(5_000)
+        onTimeout()
     }
 }
 ```
 
-Good example 2 demonstrates two typical carriers of long-lived callbacks: listeners registered by `DisposableEffect` and the collection chain of `snapshotFlow`.
+If `onTimeout` changes during those five seconds, this effect still invokes the lambda from the first composition.
+
+## A container that exposes the latest value
+
+`rememberUpdatedState` returns a `State` whose `value` is updated on every recomposition. The `State` instance itself is remembered, so an effect can capture that instance once. Each later read of `value` returns the newest input.
+
+The effect should capture the `State`, not the raw parameter. Reading `.value` at the moment the callback is needed yields the current lambda or data.
 
 ```kotlin
-// Good example 2: registration happens only once, and the callback is always the latest
 @Composable
-fun ShakeSensor(enabled: Boolean, onShake: () -> Unit) {
-    val currentOnShake by rememberUpdatedState(onShake)
-
-    // Re-register only when enabled changes; callback changes do not affect registration
-    DisposableEffect(enabled) {
-        if (!enabled) return@DisposableEffect onDispose { }
-
-        val listener = object : ShakeListener {
-            override fun onShake() = currentOnShake()    // always the latest
-        }
-        register(listener)
-        onDispose { unregister(listener) }
-    }
-}
-
-// Extension: the snapshotFlow collection chain is built only once, and reporting always follows the latest callback
-@Composable
-fun ScrollReporter(listState: LazyListState, onScrollChanged: (Int) -> Unit) {
-    val currentOnScrollChanged by rememberUpdatedState(onScrollChanged)
-
-    LaunchedEffect(listState) {
-        snapshotFlow { listState.firstVisibleItemIndex }
-            .collect { index -> currentOnScrollChanged(index) }
+fun TimeoutBanner(onTimeout: () -> Unit) {
+    val currentOnTimeout by rememberUpdatedState(onTimeout)
+    LaunchedEffect(Unit) {
+        delay(5_000)
+        currentOnTimeout()
     }
 }
 ```
 
-## 5. Common Pitfalls
+## Without restarting the effect
 
-| Misconception | Reality |
-| --- | --- |
-| "`rememberUpdatedState` can replace `remember` for storing state" | It is only for "reading the latest value"; the right to write remains with the caller; using it as mutable state loses the source of updates |
-| "Putting the callback in the effect key is safer" | Lambdas are usually new instances on each recomposition, causing the effect to restart endlessly and the timer to never finish |
-| "With `rememberUpdatedState` you can omit keys entirely" | Data dependencies still belong in the keys; it only solves "callback freshness", not "rerun when dependencies change" |
-| "It works for ordinary variables too" | It only works for values passed in during composition; local variables computed inside the effect are unaffected |
-| "`DisposableEffect` does not need it" | Listeners are a classic long-lived callback; without updating, they keep invoking stale logic |
-| "Using it avoids recomposition" | It does not reduce recompositions; it only prevents the effect from restarting when the callback changes |
+The `LaunchedEffect` key remains `Unit`, so the delay is not reset when `onTimeout` changes. Only the remembered state is updated. When the timer finishes, it calls the latest callback.
 
-## 6. Self-Check List
-
-- [ ] Can restate the implementation of `rememberUpdatedState` in one line of code, and explain what "stable container, latest content" means.
-- [ ] Can tell whether a piece of `LaunchedEffect` code is missing a key or should use `rememberUpdatedState`.
-- [ ] Can explain why putting the lambda in the effect key causes the timer to restart repeatedly.
-- [ ] Can apply it correctly inside a `DisposableEffect` listener or a `snapshotFlow` collection block.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Use `rememberUpdatedState` for values that a long-lived effect must observe but that should not restart the effect. If a change should cancel and relaunch the work, put that value in the effect key list instead. Do not use `rememberUpdatedState` as a general substitute for effect keys.

@@ -5,155 +5,68 @@ sidebar_label: "Input & Focus"
 description: "Explains the two BasicTextField overloads, how ImeAction and KeyboardActions work together, and the right time to request focus with FocusRequester."
 ---
 
-# Input and Focus
+`BasicTextField` has two value overloads: one takes a `String`, and one takes a `TextFieldValue`. `ImeAction` only changes the keyboard action key. `KeyboardActions` performs the matching work. `FocusRequester.requestFocus()` belongs after the target node is attached, typically inside `LaunchedEffect`.
 
-> Overview entry: **Input and Focus — FocusRequester, KeyboardOptions / Actions, ImeAction, BasicTextField**
+## Two BasicTextField overloads
 
-## 1. Key Takeaways
+`BasicTextField(value: String, onValueChange: (String) -> Unit)` is the controlled string overload. The caller stores the text and writes each change back. Cursor and selection are managed internally. This overload fits simple forms.
 
-1. `BasicTextField` comes with no decoration at all: no border, no placeholder, no label. You have to build all of that yourself through `decorationBox`. For something usable out of the box, use Material3's `TextField` / `OutlinedTextField`; but if you want full control over the visuals, you can't avoid `BasicTextField`.
-2. `KeyboardOptions(imeAction = ImeAction.Next)` only **changes the bottom-right key on the keyboard to a "Next" icon**. What actually decides "which input field to jump to when pressed" is `KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) })`. If you set only the former, pressing the key does nothing.
-3. `FocusRequester` must **first be attached via `Modifier.focusRequester(...)`, and only then can `requestFocus()` be called inside a `LaunchedEffect`**. Calling it directly in the composable body throws `FocusRequester is not initialized`. Attaching it to the `Modifier` and calling it after `LaunchedEffect` starts is the minimal safe pattern.
+`BasicTextField(value: TextFieldValue, onValueChange: (TextFieldValue) -> Unit)` carries `text`, `selection`, and `composition`. Use it when the screen must read or set the cursor, replace a selection, or keep IME composition in sync with other UI.
 
-## 2. How It Works
-
-### The two overloads
-
-| Dimension | `BasicTextField(value, onValueChange, ...)` | `BasicTextField(state: TextFieldState, ...)` |
-| --- | --- | --- |
-| State source | External `String` + callback | Held internally by `rememberTextFieldState()` |
-| Cursor / selection | Managed implicitly by the framework, may be lost across recompositions | Held by `TextFieldState`, readable and writable programmatically |
-| Sync cost | Every input must flow the `String` back, with noticeable overhead on long text | Changes write directly to the state, no write-back needed |
-| Best for | Simple input fields, controlled forms | Complex editing, scenarios that need to read and write selection |
-
-The state-based version also offers capabilities such as `OutputTransformation` (for currency formatting), but it requires Compose Foundation 1.7 or higher; older projects should choose by version.
-
-### Four focus-related modifiers
-
-| Modifier / API | Purpose | Notes |
-| --- | --- | --- |
-| `Modifier.focusRequester(requester)` | Binds a `FocusRequester` to the node | Must be attached to the target node, otherwise the request throws |
-| `Modifier.focusable()` | Makes the node focusable | Implied by `clickable`, no need to add it again |
-| `Modifier.onFocusChanged { }` | Observes focus changes, with a `FocusState` parameter | Called during layout, good for switching border colors |
-| `Modifier.focusProperties { }` | Customizes `next` / `previous` / `canFocus`, etc. | Used to reorder the default focus order |
-| `Modifier.focusGroup()` | Treats a group of controls as one focus unit | `@OptIn(ExperimentalFoundationApi::class)` |
-
-`LocalFocusManager` provides two capabilities that container-based focus navigation doesn't affect: `moveFocus(FocusDirection)` and `clearFocus(force = true)`. `clearFocus(true)` also removes focus from the entire subtree and hides the keyboard; you must call it after form submission.
-
-### ImeAction and KeyboardActions correspondence
-
-| `ImeAction` | Keyboard key label | Corresponding `KeyboardActions` callback |
-| --- | --- | --- |
-| `Default` | Determined by the system (usually newline) | None |
-| `Next` | "Next" | `onNext` |
-| `Previous` | "Previous" | `onPrevious` |
-| `Done` | "Done" | `onDone` |
-| `Go` | "Go" | `onGo` |
-| `Search` | "Search" | `onSearch` |
-| `Send` | "Send" | `onSend` |
-
-The remaining `KeyboardOptions` parameters: `keyboardType` (`Text` / `Number` / `Email` / `Phone` / `Password` / `Decimal` / `Uri`), `capitalization` (`None` / `Characters` / `Words` / `Sentences`), `autoCorrectEnabled` (replaces the old `autoCorrect` since 1.7).
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Page is shown or user taps an input field"] --> B{"Who initiates focus"}
-    B -- "Code" --> C["FocusRequester.requestFocus called inside LaunchedEffect"]
-    B -- "User tap" --> D["focusable node enters the focus tree"]
-    C --> E{"Is FocusRequester bound to a node"}
-    E -- "Not bound" --> F["Throws FocusRequester is not initialized"]
-    E -- "Bound" --> G["Focus system hands focus to that node"]
-    D --> G
-    G --> H["onFocusChanged reports isFocused as true"]
-    H --> I["System shows the soft keyboard, layout decided by keyboardType"]
-    I --> J{"User presses the bottom-right key"}
-    J --> K["Key label is decided by imeAction"]
-    K --> L{"Has KeyboardActions implemented the matching callback"}
-    L -- "Yes" --> M["Runs moveFocus or clearFocus or submit logic"]
-    L -- "No" --> N["Key does nothing, keyboard stays visible"]
-    M --> O{"Move to the next focusable node"}
-    O --> P["onFocusChanged: old node false, new node true"]
-```
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-The counterexample requests focus directly in the composable body, sets only `imeAction` without implementing `onNext`, and lacks `singleLine` on the input fields.
+`BasicTextField` draws no label, border, or placeholder. Supply those through `decorationBox`. Set `singleLine = true` for one-line fields. Use `visualTransformation` such as `PasswordVisualTransformation` to mask secrets. Material `TextField` and `OutlinedTextField` wrap this foundation when the default decoration is enough.
 
 ```kotlin
-// Counterexample: requesting focus during composition, empty IME key handling, multi-line input causes newline on Enter
 @Composable
-fun BadLoginForm() {
-    val focusRequester = remember { FocusRequester() }
-    var account by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-
-    focusRequester.requestFocus()   // Called during composition, node not attached yet, throws immediately
-
-    Column {
-        BasicTextField(
-            value = account,
-            onValueChange = { account = it },
-            modifier = Modifier.focusRequester(focusRequester),
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next)
-            // No keyboardActions, pressing "Next" does nothing
-        )
-        BasicTextField(
-            value = password,
-            onValueChange = { password = it },
-            keyboardOptions = KeyboardOptions(
-                keyboardType = KeyboardType.Password,
-                imeAction = ImeAction.Done
-            )
-            // No singleLine, the "Done" key behaves abnormally
-        )
-    }
+fun NameField(value: String, onValueChange: (String) -> Unit) {
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+        decorationBox = { inner ->
+            Column(Modifier.border(1.dp, MaterialTheme.colorScheme.outline).padding(12.dp)) {
+                Text("Name", style = MaterialTheme.typography.labelSmall)
+                inner()
+            }
+        },
+    )
 }
 ```
 
-Correct example 1 draws its own border with `decorationBox`, switches the accent color with `onFocusChanged`, and chains focus with `FocusRequester`.
+## ImeAction and KeyboardActions
+
+`KeyboardOptions.imeAction` chooses the action key: `Default`, `Next`, `Previous`, `Done`, `Go`, `Search`, or `Send`. `keyboardType`, `capitalization`, and `autoCorrectEnabled` configure the rest of the keyboard.
+
+`KeyboardActions` supplies the callback for that key: `onNext`, `onPrevious`, `onDone`, `onGo`, `onSearch`, or `onSend`. Setting `imeAction = ImeAction.Next` without `onNext` changes the key icon and leaves the press with no handler. A typical form moves focus in `onNext` and submits in `onDone`. `LocalFocusManager.current.moveFocus(FocusDirection.Down)` advances focus. `clearFocus(force = true)` drops focus and hides the keyboard after submit.
+
+## When to request focus with FocusRequester
+
+Create a `FocusRequester` with `remember`, attach it with `Modifier.focusRequester(requester)`, then call `requestFocus()`. Calling `requestFocus()` in the composable body runs before the node is attached and throws because the requester is not initialized.
+
+`LaunchedEffect(Unit)` runs after the first composition, which is the usual time to focus the first field on entry. Later requests can follow a user action, still through the attached requester. `Modifier.onFocusChanged` observes `FocusState`. `Modifier.focusProperties` can override next and previous targets.
 
 ```kotlin
-// Correct example 1: custom-drawn input field + focus chain + auto-focus on first frame
 @Composable
 fun LoginForm(onSubmit: (String, String) -> Unit) {
     var account by rememberSaveable { mutableStateOf("") }
     var password by rememberSaveable { mutableStateOf("") }
-    var accountFocused by remember { mutableStateOf(false) }
-    var passwordFocused by remember { mutableStateOf(false) }
-
     val focusManager = LocalFocusManager.current
     val accountRequester = remember { FocusRequester() }
     val passwordRequester = remember { FocusRequester() }
 
     LaunchedEffect(Unit) {
-        // Request after the first frame, when the node is already in the focus tree
         accountRequester.requestFocus()
     }
 
-    Column(modifier = Modifier.padding(16.dp)) {
+    Column(Modifier.padding(16.dp)) {
         BasicTextField(
             value = account,
             onValueChange = { account = it },
             singleLine = true,
-            keyboardOptions = KeyboardOptions(
-                keyboardType = KeyboardType.Text,
-                imeAction = ImeAction.Next,
-                autoCorrectEnabled = false
-            ),
-            // imeAction only changes the icon, you implement the jump yourself
-            keyboardActions = KeyboardActions(
-                onNext = { passwordRequester.requestFocus() }
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .focusRequester(accountRequester)
-                .onFocusChanged { accountFocused = it.isFocused },
-            decorationBox = { inner -> FieldBox("Account", accountFocused, inner) }
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+            keyboardActions = KeyboardActions(onNext = { passwordRequester.requestFocus() }),
+            modifier = Modifier.fillMaxWidth().focusRequester(accountRequester),
         )
-
-        Spacer(Modifier.height(12.dp))
-
         BasicTextField(
             value = password,
             onValueChange = { password = it },
@@ -161,57 +74,16 @@ fun LoginForm(onSubmit: (String, String) -> Unit) {
             visualTransformation = PasswordVisualTransformation(),
             keyboardOptions = KeyboardOptions(
                 keyboardType = KeyboardType.Password,
-                imeAction = ImeAction.Done
+                imeAction = ImeAction.Done,
             ),
             keyboardActions = KeyboardActions(
                 onDone = {
-                    focusManager.clearFocus(force = true)   // Hide the keyboard and clear focus
+                    focusManager.clearFocus(force = true)
                     onSubmit(account, password)
-                }
+                },
             ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .focusRequester(passwordRequester)          // Bind first
-                .onFocusChanged { passwordFocused = it.isFocused },
-            decorationBox = { inner -> FieldBox("Password", passwordFocused, inner) }
+            modifier = Modifier.fillMaxWidth().focusRequester(passwordRequester),
         )
     }
 }
-
-// Decoration box: handles the border, label, and padding
-@Composable
-private fun FieldBox(label: String, focused: Boolean, content: @Composable () -> Unit) {
-    val color = if (focused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(1.dp, color, RoundedCornerShape(8.dp))
-            .padding(horizontal = 12.dp, vertical = 10.dp)
-    ) {
-        Text(label, style = MaterialTheme.typography.labelSmall, color = color)
-        content()
-    }
-}
 ```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Setting `imeAction` automatically jumps to the next field | `imeAction` only changes the keyboard icon; the jump logic must be written manually in `KeyboardActions` |
-| `requestFocus()` can be written in the composable body | The node isn't attached at that point, so it throws `FocusRequester is not initialized` |
-| `FocusRequester` doesn't need to be attached to a `Modifier` | It must be bound via `Modifier.focusRequester(...)`; after `remember` you still have to bind it |
-| `BasicTextField` is single-line by default | It is multi-line by default; without `singleLine = true`, Enter inserts a newline and the "Done" key misbehaves |
-| `clearFocus()` always hides the keyboard | You need `clearFocus(force = true)` to remove focus from the whole subtree and hide the IME |
-| `KeyboardOptions.autoCorrect` is always available | Since 1.7 it is renamed to `autoCorrectEnabled`; the old parameter is deprecated |
-
-## 6. Self-Check Checklist
-
-- [ ] Can explain what `imeAction` and `KeyboardActions` are each responsible for, and what happens when one is missing.
-- [ ] Can implement auto-focus on page entry using `FocusRequester` + `LaunchedEffect`, and explain why it can't be written in the composable body.
-- [ ] Can draw borders and labels yourself with `decorationBox`, and use `onFocusChanged` to switch accent colors.
-- [ ] Knows the purpose of `singleLine`, `visualTransformation`, and `clearFocus(force = true)`.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)

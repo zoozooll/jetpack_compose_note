@@ -5,179 +5,45 @@ sidebar_label: "Interceptor Chain"
 description: "Explains OkHttp's interceptor chain through the recursive calls of RealInterceptorChain, plus the execution position, invocation count, and use cases of application and network interceptors."
 ---
 
-# Interceptor Chain
+OkHttp executes a call as a chain of interceptors. Each interceptor receives a `Chain`, inspects or rewrites the request, calls `chain.proceed(request)`, and inspects or rewrites the response on the way back. `RealInterceptorChain` implements that recursion: `proceed()` advances the index and invokes the next interceptor until `CallServerInterceptor` talks to the socket.
 
-> Home entry: **Interceptor Chain — `RealInterceptorChain`, the chain-of-responsibility model of `proceed(request)`**
+## Recursive calls of `RealInterceptorChain`
 
-## 1. Key Takeaways
-
-1. An OkHttp request is not "a single method call" but **a recursive sequence of interceptors each calling `proceed()` in turn**: each interceptor finishes its own logic, hands the request to the next interceptor, and then processes the response on the way back.
-2. Interceptors come in two kinds: **application interceptors** (`addInterceptor`) run only once at the outermost layer of the chain; **network interceptors** (`addNetworkInterceptor`) sit after the connection is established and **run multiple times across redirects and retries**.
-3. Real network I/O happens only at the very end of the chain: `CallServerInterceptor` writes the request to the socket. All earlier interceptors are "processing the request / processing the response".
-
-## 2. How the Chain of Responsibility Is Wired Together
-
-Internally `RealInterceptorChain` holds an `interceptors: List<Interceptor>` and an `index`. The core logic is a single statement:
+`RealCall` builds the chain and calls `proceed()` on the first interceptor. Inside an interceptor, `chain.proceed(request)` constructs the next `RealInterceptorChain` with `index + 1` and calls `intercept()` on the next element. The last interceptor returns a `Response`, which then unwinds through every earlier interceptor.
 
 ```kotlin
-// Simplified core implementation
-fun proceed(request: Request): Response {
-    val next = RealInterceptorChain(
-        interceptors = interceptors,
-        index = index + 1, // Key: advance the index to point at the next interceptor
-        request = request,
-        // ... connection, timeout, and other context
-    )
-    val interceptor = interceptors[index]
-    return interceptor.intercept(next)
-}
-```
-
-Therefore the `chain` each interceptor receives is a chain object "**pointing at its own next position**", and calling `chain.proceed(request)` is equivalent to "handing the request to the next one".
-
-```kotlin
-class HeaderInterceptor : Interceptor {
+class TimingInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
-        val newRequest = chain.request().newBuilder()
-            .header("X-Client", "android")
-            .build()
-
-        val response = chain.proceed(newRequest)   // Pass it along and wait for the return here
-        return response.newBuilder()               // Process the response on the way back
-            .header("X-Trace", "intercepted")
-            .build()
-    }
-}
-```
-
-The code after `chain.proceed()` is the moment "the response flows back" — which is also the most natural place to measure elapsed time.
-
-## 3. A Request's Full Journey Through the Chain
-
-```mermaid
-sequenceDiagram
-    participant App as Application code
-    participant AC as Application interceptor
-    participant RF as RetryAndFollowUp
-    participant BR as Bridge
-    participant CA as Cache
-    participant CN as Connect
-    participant NC as Network interceptor
-    participant SR as CallServer
-    participant S as Server
-
-    App->>AC: newCall(request)
-    AC->>RF: proceed()
-    RF->>BR: proceed()
-    BR->>CA: proceed()
-    CA->>CN: proceed()
-    CN->>NC: proceed()
-    NC->>SR: proceed()
-    SR->>S: write HTTP message
-    S-->>SR: response message
-    SR-->>NC: Response
-    NC-->>CN: Response
-    CN-->>CA: Response
-    CA-->>BR: Response
-    BR-->>RF: Response
-    RF-->>AC: Response
-    AC-->>App: Response
-```
-
-Note where `RetryAndFollowUpInterceptor` and `CacheInterceptor` sit:
-
-- They are **inside the application interceptors and outside the network interceptors**, so when redirects and retries happen, network interceptors are invoked repeatedly while application interceptors run only once.
-- On a cache hit the chain ends early at `Cache` and **never reaches the network interceptors**.
-
-## 4. Application Interceptor vs Network Interceptor
-
-| Dimension | Application interceptor `addInterceptor` | Network interceptor `addNetworkInterceptor` |
-| --- | --- | --- |
-| Execution position | Outermost layer of the chain | After the connection is established, before writing the message |
-| Invocation count | Once per `Call` | **Multiple times** on redirects, retries, and reconnects |
-| Can it see intermediate redirect requests | No, only the final request | Yes, every hop passes through |
-| Does it run on a cache hit | Yes | **No** |
-| Can it access real connection info | Incomplete | Can obtain `connection`, protocol, and TLS info |
-| Good for | Unified headers, auth, encryption/decryption, Mock, global logging | Traffic stats, network quality monitoring, packet capture analysis |
-| Risk of modifying the body | Low | High (it may be read multiple times; use `peekBody`) |
-
-**Rule of thumb**: put business logic (auth, signing, retry policy) in application interceptors; put observability and diagnostics (traffic, timing, protocol) in network interceptors.
-
-## 5. Code: Two Typical Interceptors
-
-### Application Interceptor: Unified Auth and 401 Fallback
-
-```kotlin
-class AuthInterceptor(private val tokenProvider: TokenProvider) : Interceptor {
-    override fun intercept(chain: Interceptor.Chain): Response {
-        val request = chain.request().newBuilder()
-            .header("Authorization", "Bearer ${tokenProvider.current()}")
-            .build()
-
-        val response = chain.proceed(request)
-
-        // 401 means the token expired: refresh it, rebuild the request, and retry at most once
-        if (response.code == 401 && !request.url.encodedPath.contains("refresh")) {
-            response.close()   // Must close the old response, otherwise the connection leaks
-            val newToken = tokenProvider.refreshBlocking()
-            val retried = request.newBuilder()
-                .header("Authorization", "Bearer $newToken")
-                .build()
-            return chain.proceed(retried)
-        }
+        val start = System.nanoTime()
+        val response = chain.proceed(chain.request())
+        val elapsedMs = (System.nanoTime() - start) / 1_000_000
+        println("${chain.request().url} took ${elapsedMs} ms")
         return response
     }
 }
 ```
 
-### Network Interceptor: Measure Real Traffic and Latency
+An interceptor that never calls `proceed()` short-circuits the chain and must return a synthetic `Response`. An interceptor that calls `proceed()` twice sends the request twice. Always close a response you replace, or the original body leaks.
+
+The built-in order is: application interceptors, `RetryAndFollowUpInterceptor`, `BridgeInterceptor`, `CacheInterceptor`, `ConnectInterceptor`, network interceptors, then `CallServerInterceptor`.
+
+## Application interceptors: position, count, use cases
+
+Interceptors added with `addInterceptor` sit at the **start** of the chain. They run **once** per call from the application's point of view, even if OkHttp later follows redirects or retries the connection. They see the original request, including headers you set, and they do not receive a `Connection`.
+
+Use application interceptors for concerns that belong to the logical call: default headers, authentication tokens, logging the request the app intended, rewriting URLs, or returning a mock response without opening a socket. Because they wrap retry and redirect, a single `proceed()` still covers the whole follow-up sequence.
+
+## Network interceptors: position, count, use cases
+
+Interceptors added with `addNetworkInterceptor` sit **after** `ConnectInterceptor` and **before** `CallServerInterceptor`. They run **once per network exchange**. A redirect or a connection retry invokes them again. `chain.connection()` is available, so they can observe the TLS handshake and the selected route.
+
+Use network interceptors when you must see bytes as they go on the wire: wire-level logging, measuring a single hop, or inspecting headers that `BridgeInterceptor` added, such as `Accept-Encoding` and `Host`. Do not use them for a cache of logical API results; a redirect would look like a second independent call.
 
 ```kotlin
-class TrafficInterceptor(private val onStats: (Stats) -> Unit) : Interceptor {
-    override fun intercept(chain: Interceptor.Chain): Response {
-        val request = chain.request()
-        val startNs = System.nanoTime()
-
-        val response = chain.proceed(request)
-
-        val costMs = (System.nanoTime() - startNs) / 1_000_000
-        onStats(
-            Stats(
-                url = request.url.host,
-                code = response.code,
-                protocol = response.protocol,           // h2 / http/1.1
-                costMs = costMs,
-                bytes = response.header("Content-Length")?.toLongOrNull() ?: -1L,
-            )
-        )
-        return response
-    }
-}
-
-// Registration: application interceptors first, network interceptors after
 val client = OkHttpClient.Builder()
-    .addInterceptor(AuthInterceptor(tokenProvider))
-    .addNetworkInterceptor(TrafficInterceptor(::recordStats))
+    .addInterceptor(TimingInterceptor())
+    .addNetworkInterceptor(TimingInterceptor())
     .build()
 ```
 
-## 6. Common Pitfalls
-
-1. **Not closing the response body**: an interceptor that reads or replaces a `ResponseBody` without `close()` prevents the connection from returning to the pool, which shows up as "requests getting slower and occasional timeouts". Using `use { }` or `response.peekBody(maxBytes)` is safer.
-2. **Doing business retries in a network interceptor**: network interceptors sit inside redirects, so retries stack with `RetryAndFollowUpInterceptor`, easily multiplying traffic exponentially and triggering server rate limits.
-3. **Running blocking operations inside an interceptor**: interceptors run on the calling thread (for async requests, the Dispatcher thread pool); database or disk writes slow down the entire chain.
-4. **Reversed logging interceptor order**: when `HttpLoggingInterceptor` is placed at the outermost layer it cannot see intermediate redirect hops; use `addNetworkInterceptor` to observe every hop.
-5. **Modifying encrypted requests**: in HTTPS scenarios, network interceptors still see a plaintext Request; to truly operate at the TLS layer you need `SSLSocketFactory` or `EventListener`.
-
-## 7. Self-Check List
-
-- [ ] Can describe the recursive nature of `RealInterceptorChain.proceed()` and explain the role of `index`.
-- [ ] Can explain how many times application and network interceptors each run during a redirect, and why.
-- [ ] Knows why network interceptors do not run on a cache hit.
-- [ ] Can correctly measure elapsed time in an interceptor and ensure the `ResponseBody` is closed.
-
-## Further Reading
-
-- Adjacent entries (detail pages to be added): Interceptor Types, Custom Interceptors, `EventListener` Monitoring, Always Close Response Bodies
-- Back to section index [OkHttp Network Layer](/docs/okhttp)
-- Back to home overview [Knowledge Base](/)
+If both interceptors are installed, the application timing includes redirects and retries as one span. The network timing prints once per actual HTTP exchange.

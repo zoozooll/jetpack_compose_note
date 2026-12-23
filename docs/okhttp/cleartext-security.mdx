@@ -5,153 +5,42 @@ sidebar_label: "Cleartext Traffic & Security Config"
 description: "Starts from Android 9's default cleartext traffic policy and walks through OkHttp's CLEARTEXT check, then shows the right way to allow per-domain exceptions and configure certificate pinning."
 ---
 
-# Cleartext Traffic & Security Config
+Cleartext HTTP sends requests without TLS. Android 9 and later block that traffic by default for apps that target API 28 or higher. OkHttp then applies its own `CLEARTEXT` connection-spec check, so both the platform policy and the client configuration must allow a given `http://` host.
 
-> Home entry: **Cleartext Traffic & Security Config — networkSecurityConfig, cleartextTrafficPermitted**
+## Android 9 default cleartext policy
 
-## 1. Key Takeaways
+On Android 9+, `android:usesCleartextTraffic` defaults to false when `targetSdkVersion` is 28 or above. The platform `NetworkSecurityPolicy` rejects cleartext sockets for hosts that are not explicitly permitted. Debug builds still need a deliberate exception; a forgotten `http://` base URL fails before OkHttp can send the request.
 
-1. Starting with Android 9 (API 28), `cleartextTrafficPermitted` defaults to `false`. In this case, an `http://` request from OkHttp throws `UnknownServiceException` with the message `CLEARTEXT communication to <host> not permitted by network security policy`.
-2. Allowing cleartext must be **minimal per domain**: use `<domain-config>` in `network_security_config.xml` to allow only debug domains (such as `10.0.2.2` or internal test machines), instead of setting `android:usesCleartextTraffic="true"` in the Manifest to open a global backdoor.
-3. To determine cleartext, OkHttp calls `Platform.isCleartextTrafficPermitted(host)`, which ultimately asks the system `NetworkSecurityPolicy`; it **does not parse** the `pin-set` in the config file — certificate pinning must be added separately with `CertificatePinner`.
-
-## 2. How It Works
-
-### 2.1 The check happens before establishing a connection
-
-Before `RealConnection.connectSocket()`, OkHttp checks: if `protocol == Protocol.HTTP` and `!client.isCleartextTrafficPermitted(url.host)`, it throws `UnknownServiceException` directly. In other words, this restriction blocks the request before the network layer, so retries inside interceptors are completely useless — which is why "nothing shows up in the event log, only the exception".
-
-The Android implementation of `isCleartextTrafficPermitted` is:
-
-```text
-NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted(hostname)
-```
-
-The system uses this to read the Manifest's `networkSecurityConfig` or `usesCleartextTraffic`, performs domain matching, and returns a boolean.
-
-### 2.2 Priority and scope of the three switches
-
-| Config item | Location | Default | Effect |
-| --- | --- | --- | --- |
-| `android:usesCleartextTraffic` | `<application>` in `AndroidManifest.xml` | `false` on API 28+ | Global switch, coarsest granularity |
-| `android:networkSecurityConfig` | Same place, pointing to a `res/xml` file | None | Fine-grained config, **takes priority over** `usesCleartextTraffic` |
-| `<domain-config cleartextTrafficPermitted>` | Config file | Inherits `base-config` | Per-domain exception, supports `includeSubdomains` |
-| `<debug-overrides>` | Config file | Only effective in debug | Can only configure `<trust-anchors>`, cannot allow cleartext |
-| `CertificatePinner` | OkHttp client | None | OkHttp's own certificate pinning, unrelated to NSC's `pin-set` |
-
-### 2.3 Recommended config file shape
+Declare a Network Security Config when only some hosts need HTTP:
 
 ```xml
-<!-- res/xml/network_security_config.xml -->
 <network-security-config>
-    <!-- Deny all cleartext by default -->
-    <base-config cleartextTrafficPermitted="false">
-        <trust-anchors>
-            <certificates src="system" />
-        </trust-anchors>
-    </base-config>
-    <!-- Allow only explicitly listed debug or internal domains -->
     <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="true">10.0.2.2</domain>
-        <domain includeSubdomains="true">localhost</domain>
+        <domain includeSubdomains="true">legacy.example.com</domain>
     </domain-config>
 </network-security-config>
 ```
 
-In the Manifest you only need `android:networkSecurityConfig="@xml/network_security_config"`.
+Point the application at that file with `android:networkSecurityConfig`. Keep the base config HTTPS-only, and list each cleartext host by name.
 
-Two easy-to-miss details: `<debug-overrides>` only allows configuring `<trust-anchors>` (for debug certificates) and **does not support** `cleartextTrafficPermitted`. To make cleartext exceptions apply only in debug, the correct approach is to put a looser resource with the same name in `src/debug/res/xml/network_security_config.xml`; the release variant automatically uses the one under `src/main`. Also, domains in `<domain>` cannot include `http://`, a port, or a path — only a hostname.
+## OkHttp's CLEARTEXT check
 
-### 2.4 TLS hardening on the OkHttp side
+OkHttp's default `connectionSpecs` are `MODERN_TLS` and `CLEARTEXT`. For an `http://` URL the client selects `ConnectionSpec.CLEARTEXT`. On Android, OkHttp also asks the platform whether cleartext is permitted for that host. If the platform denies it, the call fails even though `CLEARTEXT` is in the client list.
 
-`ConnectionSpec.MODERN_TLS` keeps only TLS 1.2+ and modern cipher suites; combined with `CertificatePinner`, it can pin certificate public keys. When pinning, provide **both the current certificate and a backup certificate** as pins; otherwise all users lose connectivity on the day the certificate rotates.
+A client whose specs contain only TLS entries cannot open `http://` URLs. A client that lists `CLEARTEXT` still honors Android's per-host policy. Treat the two layers as a pair: the manifest or Network Security Config grants the host, and OkHttp's specs allow the cleartext protocol.
 
-## 3. Execution Flow
+## Per-domain exceptions and certificate pinning
 
-```mermaid
-flowchart TD
-    A["OkHttp sends request"] --> B{"Is scheme http"}
-    B -- "No" --> C["Go through TLS handshake"]
-    B -- "Yes" --> D["Platform checks isCleartextTrafficPermitted"]
-    D --> E["Ask system NetworkSecurityPolicy"]
-    E --> F{"Is this host permitted"}
-    F -- "No" --> G["Throw UnknownServiceException, cleartext not permitted"]
-    F -- "Yes" --> H["Establish TCP connection"]
-    C --> I{"Does CertificatePinner check pass"}
-    I -- "No" --> J["Throw SSLPeerUnverifiedException"]
-    I -- "Yes" --> K["Complete handshake and send request"]
-    H --> K
-```
+Permit cleartext only for named domains that cannot offer HTTPS, such as a lab device on a closed network. Prefer `domain-config` over a global `usesCleartextTraffic="true"`. After the host is allowed, keep the rest of the app on `https://`.
 
-## 4. Code: From the Problematic Version to the Correct Version
-
-The approach below turns on the global cleartext switch, effectively giving up HTTPS protection for all domains — and is a frequent reason for app store rejection.
+Certificate pinning is independent of cleartext. Pin HTTPS hosts with `CertificatePinner` on `OkHttpClient.Builder`, or with `pin-set` in the Network Security Config. Pins apply to TLS handshakes; they do not encrypt an `http://` call. Use pinning on production HTTPS APIs, and keep cleartext exceptions narrow and documented.
 
 ```kotlin
-// Anti-pattern: globally allow cleartext + hard-coded http base URL
-// In AndroidManifest: android:usesCleartextTraffic="true"
 val client = OkHttpClient.Builder()
-    // Production also uses http "to make debugging work"; a man-in-the-middle can tamper with responses freely
-    .build()
-
-val retrofit = Retrofit.Builder()
-    .baseUrl("http://api.example.com/")
-    .client(client)
+    .certificatePinner(
+        CertificatePinner.Builder()
+            .add("**.example.com", "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+            .build()
+    )
     .build()
 ```
-
-Correct version 1: check the policy at runtime first, then decide between https or failing explicitly.
-
-```kotlin
-// Correct: query the current policy per host to avoid failing silently in release builds
-fun resolveBaseUrl(host: String): String {
-    val permitted = NetworkSecurityPolicy.getInstance()
-        .isCleartextTrafficPermitted(host)      // Consistent with OkHttp's internal check
-    return if (permitted) {
-        "http://$host/"                          // Only reached in debug or internal network scenarios
-    } else {
-        "https://$host/"                         // Force TLS in production
-    }
-}
-
-val client = OkHttpClient.Builder()
-    .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS, ConnectionSpec.CLEARTEXT))
-    .build()
-```
-
-Correct version 2: pin certificates with `CertificatePinner`, configuring both primary and backup pins.
-
-```kotlin
-// Correct: pin public key digests for both the primary and backup certificates to reduce rotation risk
-val certificatePinner = CertificatePinner.Builder()
-    .add("api.example.com", "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")  // Current certificate
-    .add("api.example.com", "sha256/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=")  // Backup certificate
-    .build()
-
-val client = OkHttpClient.Builder()
-    .certificatePinner(certificatePinner)
-    .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))   // Disable cleartext and legacy TLS
-    .build()
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| Thinking `usesCleartextTraffic="true"` overrides everything | Once `networkSecurityConfig` is configured, the config file wins; the Manifest's global switch is no longer the final authority |
-| Allowing cleartext directly in `<base-config>` | It takes effect globally, equivalent to disabling HTTPS protection; only write `<domain-config>` for specific domains |
-| Writing `cleartextTrafficPermitted` in `<debug-overrides>` | That node doesn't support the attribute and silently has no effect; use `src/debug/res/xml` to override the config for debug-only exceptions |
-| Thinking NSC's `pin-set` works for OkHttp | OkHttp only uses the system `TrustManager` trust chain; pinning public keys requires `CertificatePinner` |
-| Pinning only one certificate | After rotation, every request throws `SSLPeerUnverifiedException`; always pre-load a backup pin and leave a rollout window |
-| Relying on an interceptor to "redirect to https" | The check happens before the connection is established; interceptors cannot rescue requests rejected by policy |
-
-## 6. Self-Check List
-
-- [ ] Can state the default value of `cleartextTrafficPermitted` from API 28 onward, plus the corresponding exception type and message.
-- [ ] Can write a `network_security_config.xml` structure with per-domain exceptions, and explain how to allow them only in debug.
-- [ ] Know that OkHttp's cleartext check goes through `NetworkSecurityPolicy` and is separate from `CertificatePinner`.
-- [ ] Can configure both primary and backup pins on `CertificatePinner` and explain why.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)

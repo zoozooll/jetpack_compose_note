@@ -5,189 +5,40 @@ sidebar_label: "UI Testing"
 description: "Compose tests revolve around the semantics tree: locate with finders, assert with asserters, act with actions, and rely on testTag and automatic synchronization instead of brittle text matching and manual waits."
 ---
 
-# UI Testing
+A Compose UI test drives the same semantics tree that accessibility services read. `createComposeRule` or `createAndroidComposeRule` hosts the content, waits for idle, and exposes finders. The test locates a node, asserts its properties, and performs actions. Synchronization is built into the rule: after `setContent` and after each action, the test waits until recomposition and animations under the test clock are idle. Manual `Thread.sleep` fights that model and flakes.
 
-> Overview entry: **UI Testing — createComposeRule, onNodeWithText, assertIsDisplayed, and the right way to perform actions**
+## The semantics tree as the test surface
 
-## 1. Core Conclusions
+`composeTestRule.setContent { }` installs the UI. Finders query semantics nodes: `onNodeWithText`, `onNodeWithContentDescription`, `onNodeWithTag`, `onNodeWithRole`, and `onNode(matcher)`. A finder returns a `SemanticsNodeInteraction`. If zero or several nodes match, the interaction fails when you use it, which keeps the test honest.
 
-1. Compose tests operate on the **semantics tree**, not the View tree. The three API families have clear roles: finders (`onNodeWithText` / `onNodeWithTag`) locate nodes, assertions (`assertIsDisplayed` / `assertIsEnabled`) assert state, and actions (`performClick` / `performTextInput`) apply operations.
-2. Prefer `Modifier.testTag("...")` for locating nodes: text changes when copy is revised, `contentDescription` changes with accessibility improvements, and only testTag is a stable contract that exists solely for tests.
-3. The Compose test rule **automatically waits for idle** after every operation, so there's no need for `Thread.sleep`. When you need to wait for network or animations, use `waitUntil { }`; for infinite animations, control `mainClock` manually.
+Visible text is a valid finder when the string is stable and unique. Localized copy, duplicated labels, and decorative text make text matching brittle. Prefer `Modifier.testTag` for structural targets, and keep text finders for assertions that the user-visible string is correct.
 
-## 2. How It Works
+## Finders, asserters, and actions
 
-### 2.1 The three API families at a glance
-
-| Category | Common APIs | Notes |
-| --- | --- | --- |
-| Finder | `onNodeWithText`, `onNodeWithTag`, `onNodeWithContentDescription`, `onAllNodesWithTag`, `onNode(matcher)` | Returns a `SemanticsNodeInteraction`; fails immediately if nothing is found |
-| Asserter | `assertIsDisplayed`, `assertExists`, `assertDoesNotExist`, `assertIsEnabled`, `assertIsSelected`, `assertTextEquals`, `assertHasClickAction` | Chainable; failure messages include a snippet of the semantics tree |
-| Action | `performClick`, `performTextInput`, `performTextClearance`, `performScrollTo`, `performImeAction`, `performTouchInput` | Automatically waits for recomposition to finish after triggering interaction |
-
-### 2.2 Effect of the merged semantics tree
-
-By default, Compose **merges** a clickable container and its child text into a single semantics node. So on `Button { Text("Submit") }`, `onNodeWithText("Submit")` hits the button directly and you can call `performClick()`. When you need to inspect individual text inside (such as an icon description inside a button), pass `useUnmergedTree = true`.
-
-| Scenario | Need `useUnmergedTree`? |
-| --- | --- |
-| Clicking a button / list item | No, the merged node is clickable |
-| Asserting the `contentDescription` of an `Icon` inside a button | Yes |
-| Inspecting child text of a single item in a `LazyColumn` | Depends on merging; usually yes |
-| Locating an outer container by `testTag` | No |
-
-### 2.3 setContent and hosts
-
-| Rule | Use case | Characteristics |
-| --- | --- | --- |
-| `createComposeRule()` | Pure Compose content | Ships with a `ComponentActivity`; no access to the Activity |
-| `createAndroidComposeRule<ComponentActivity>()` | Need `activity` or `ActivityScenario` | Can drive a real Activity, permissions, and results |
-| `createEmptyComposeRule()` | Composing with other rules | Doesn't call `setContent` automatically |
-
-### 2.4 Why control the clock
-
-`composeTestRule.mainClock` controls the test clock. By default `autoAdvance = true`, so animations advance automatically to the end; when testing infinite animations (such as `rememberInfiniteTransition`), auto-advance can never reach idle and the test times out. In that case set `autoAdvance = false` and use `advanceTimeBy(ms)` to manually advance to a specific moment before asserting.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Test method creates a ComposeTestRule"] --> B["setContent composes the UI under test"]
-    B --> C["Rule waits for composition and layout to be idle"]
-    C --> D["Finder locates a node on the semantics tree"]
-    D --> E{"Does the node exist?"}
-    E -- "No" --> F["Assertion fails and prints the semantics tree"]
-    E -- "Yes" --> G["Asserter asserts visibility and enabled state"]
-    G --> H["Action performs a click or input"]
-    H --> I["Rule automatically advances recomposition and animations and waits for idle"]
-    I --> J{"Is extra waiting needed?"}
-    J -- "Yes" --> K["waitUntil polls the condition, or advance mainClock manually"]
-    J -- "No" --> D
-    K --> D
-```
-
-## 4. Code: From Problematic to Correct
-
-The counter-example locates nodes by volatile copy, uses `Thread.sleep` instead of synchronization, and with an infinite animation can never reach idle.
+Asserters check state: `assertExists`, `assertDoesNotExist`, `assertIsDisplayed`, `assertIsEnabled`, `assertIsOn`, `assertTextEquals`, `assertContentDescriptionEquals`. Actions change state: `performClick`, `performTextInput`, `performScrollTo`, `performTouchInput`.
 
 ```kotlin
-// Counter-example: brittle text-based locating, unreliable sleep waiting
 @get:Rule
 val composeTestRule = createComposeRule()
 
 @Test
-fun badLoginTest() {
-    composeTestRule.setContent { LoginScreen() }
-
-    // The test breaks as soon as the copy changes; there may also be a second "Sign in" on the screen
-    composeTestRule.onNodeWithText("Sign in").performTextInput("user@example.com")
-    Thread.sleep(2000)                        // Hand-written wait: fails randomly on a slow machine
-    composeTestRule.onNodeWithText("Sign in").performClick()  // Which node gets hit is uncertain
-}
-```
-
-Correct example 1 builds a stable contract with testTag, keeping assertions and actions separate.
-
-```kotlin
-// Correct example 1: testTag locating + explicit assertions
-@Composable
-fun LoginScreen(onSubmit: (String) -> Unit) {
-    var email by rememberSaveable { mutableStateOf("") }
-    Column {
-        OutlinedTextField(
-            value = email,
-            onValueChange = { email = it },
-            modifier = Modifier.testTag("emailField"),   // A contract that exists only for tests
-        )
-        Button(
-            onClick = { onSubmit(email) },
-            enabled = email.contains("@"),
-            modifier = Modifier.testTag("submitButton"),
-        ) { Text("Sign in") }
-    }
-}
-
-@Test
-fun loginButtonEnablesOnlyWithValidEmail() {
-    composeTestRule.setContent { AppTheme { LoginScreen(onSubmit = {}) } }
-
-    // Initial state: the button is disabled while the email is empty
-    composeTestRule.onNodeWithTag("submitButton")
-        .assertIsDisplayed()
-        .assertIsNotEnabled()
-
-    composeTestRule.onNodeWithTag("emailField").performTextInput("a@b.com")
-
-    // After valid input the button should become enabled, with no sleep needed
-    composeTestRule.onNodeWithTag("submitButton").assertIsEnabled()
-    composeTestRule.onNodeWithTag("submitButton").performClick()
-}
-```
-
-Correct example 2 hoists state into the test and verifies callbacks by asserting on rendered results instead of mocking the ViewModel.
-
-```kotlin
-// Correct example 2: testing a stateless component — hold state yourself, assert the UI follows it
-@Test
-fun errorMessageShowsAfterFailure() {
+fun saveButton_writesTitle() {
     composeTestRule.setContent {
-        var error by remember { mutableStateOf<String?>(null) }
-        SubmitForm(
-            errorMessage = error,
-            onSubmit = { error = "Network unavailable" },   // Simulate a failure result
-        )
+        AppTheme { EditorScreen(onSave = { saved = it }) }
     }
 
-    composeTestRule.onNodeWithTag("submit").performClick()
-    composeTestRule.onNodeWithText("Network unavailable").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("title_field").performTextInput("Inbox")
+    composeTestRule.onNodeWithTag("save_button").performClick()
+    composeTestRule.onNodeWithTag("save_button").assertIsNotEnabled()
 }
 ```
 
-Correct example 3 shows list scrolling and async waiting with `performScrollToNode` and `waitUntil`.
+Chain only when it stays readable. After an action, assert the new semantics. For lists, `onNodeWithTag("note_list").performScrollToNode(hasText("Archive"))` brings an item into composition before you click it.
 
-```kotlin
-// Correct example 3: the right way to wait on long lists and async data
-@Test
-fun itemAppearsAfterLoad() {
-    composeTestRule.mainClock.autoAdvance = false    // Disable auto-advance when ongoing animations exist
-    composeTestRule.setContent { FeedScreen() }
+## testTag and automatic synchronization
 
-    composeTestRule.mainClock.advanceTimeBy(500)     // Manually advance to the target moment
+`testTag` is a semantics property. It does not appear on screen. Merged parents can hide a child's tag from the default merged tree; `onNodeWithTag("child", useUnmergedTree = true)` searches the unmerged tree when the tag lives on an inner node.
 
-    // Poll until the condition holds; the test framework controls the timeout
-    composeTestRule.waitUntil(timeoutMillis = 3_000) {
-        composeTestRule.onAllNodesWithTag("feedItem").fetchSemanticsNodes().isNotEmpty()
-    }
+The rule's `waitForIdle` runs automatically around actions and assertions. For a condition that becomes true after work outside composition, use `composeTestRule.waitUntil { }` with a timeout, and keep the condition a semantics or state check. Disable the automatic clock only when you must control animation time with `mainClock`. In ordinary tests, leave auto-advance on and let the rule synchronize.
 
-    composeTestRule.onNodeWithTag("feedList")
-        .performScrollToNode(hasTestTag("feedItem").and(hasText("Item 20")))
-        .assertIsDisplayed()
-
-    // Touch gestures: swipe directly on the node
-    composeTestRule.onNodeWithTag("feedList").performTouchInput { swipeUp() }
-}
-```
-
-Don't forget the dependencies: `implementation("androidx.compose.ui:ui-test-junit4")` paired with `debugImplementation("androidx.compose.ui:ui-test-manifest")`, otherwise `createComposeRule` can't find a host Activity.
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| "Locating by text is the most intuitive" | Copy changes with product changes and differs across languages; the stable contract should be `testTag` |
-| "You need `Thread.sleep` to wait for the UI" | The test rule automatically waits for idle after each step; hand-written waits only introduce flaky failures |
-| "You can still reach idle with an infinite animation" | It will never be idle; you must set `mainClock.autoAdvance = false` and advance manually |
-| "Not finding a child node in the merged tree means it wasn't rendered" | Try `useUnmergedTree = true` first; the default tree merges child nodes |
-| "Asserting existence equals asserting visibility" | `assertExists` only checks the semantics tree; use `assertIsDisplayed` for visibility |
-| "Creating a new ViewModel inside the test is more realistic" | Dependency graphs and network are uncontrollable in the test environment; test stateless components or inject fake implementations |
-
-## 6. Self-Check Checklist
-
-- [ ] Can name the three API families — finder, asserter, action — and give two method names for each.
-- [ ] Can explain how the merged semantics tree affects `onNodeWithText`, and know when to use `useUnmergedTree`.
-- [ ] Can correctly use `mainClock` and `advanceTimeBy` in infinite animation scenarios.
-- [ ] Know the difference in dependency placement between `ui-test-junit4` and `ui-test-manifest`.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Print the tree with `composeTestRule.onRoot().printToLog("TAG")` when a finder fails. The log shows tags, text, and merge boundaries, which is faster than guessing why a text matcher missed.

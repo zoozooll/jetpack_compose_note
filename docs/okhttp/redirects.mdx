@@ -5,162 +5,58 @@ sidebar_label: "Redirects"
 description: "Explains OkHttp's rules for automatically following redirects, the limit and cross-origin handling, and how to write a custom policy after turning off automatic following."
 ---
 
-# Redirects
+By default OkHttp follows HTTP redirects for you. `followRedirects` is true, and `followSslRedirects` is true, so a call may complete at a different URL from the one you requested. `RetryAndFollowUpInterceptor` implements that policy. Turn following off when the application must inspect `Location` and decide itself.
 
-> Home entry: **Redirects — followRedirects / followSslRedirects, custom redirect policies**
+## Rules for automatically following redirects
 
-## 1. Core Conclusions
+When following is enabled, OkHttp treats **300**, **301**, **302**, **303**, **307**, and **308** as redirect statuses if a `Location` header is present. It builds a follow-up request to the resolved URL and continues the same `Call`.
 
-1. `OkHttpClient.Builder.followRedirects(true)` and `followSslRedirects(true)` are **both enabled by default**. OkHttp automatically follows 3xx responses and reads `Location` for you; the follow-up chain is managed centrally by `RetryAndFollowUpInterceptor`, with a limit of `MAX_FOLLOW_UPS = 21`; exceeding it throws `ProtocolException: Too many follow-up requests`.
-2. `followRedirects` controls whether to follow **3xx**; `followSslRedirects` separately controls **HTTPS ↔ HTTP cross-protocol jumps**. When the latter is off, a 302 from an HTTPS site to HTTP is not followed automatically (preventing downgrade).
-3. 301/302/303 **rewrite non-GET requests to GET and discard the request body**; only 307/308 preserve the original method and body. If the body is a one-shot stream with `isOneShot()`, following 307/308 throws `ProtocolException` directly.
-
-## 2. How It Works
+For **301**, **302**, and **303**, OkHttp changes the method to `GET` and drops the request body, matching common browser behavior. For **307** and **308**, the method and body are preserved, so the follow-up must be able to resend the body. One-shot bodies cannot be redirected this way.
 
 ```kotlin
-fun followRedirects(followRedirects: Boolean): Builder      // default true
-fun followSslRedirects(followRedirects: Boolean): Builder   // default true
-```
-
-How `RetryAndFollowUpInterceptor.followUpRequest()` handles 3xx:
-
-| Status Code | Meaning | OkHttp Follow Behavior |
-| --- | --- | --- |
-| 300 | Multiple Choices | Follows when `Location` is present; semantics are ambiguous and rarely used in practice |
-| 301 | Moved Permanently | Follows; non-GET/HEAD is rewritten to GET and the body is discarded |
-| 302 | Found | Same as above; a POST login redirecting as GET is the most common source of "missing parameters" |
-| 303 | See Other | Forcibly rewritten to GET, used to redirect to a result page after POST |
-| 307 | Temporary Redirect | Preserves the original method and body; requires the body to be repeatable |
-| 308 | Permanent Redirect | Same as 307, but with permanent semantics |
-| 304 | Not Modified | **Not a redirect**; it belongs to cache negotiation and does not enter this logic |
-
-A few implicit behaviors during following:
-
-| Behavior | Description |
-| --- | --- |
-| `Location` parsing | Uses `request.url.resolve(location)`, supporting relative paths like `../v2/user` |
-| Removing auth headers across hosts | When the host changes, OkHttp removes `Authorization` to avoid leaking credentials to third-party domains |
-| Application interceptors run only once | Redirects happen **inside** application interceptors, while network interceptors run multiple times |
-| Intermediate responses are closed automatically | Before each follow, OkHttp calls `closeQuietly(response.body)`; no manual close needed |
-| Request body reuse limits | 307/308 need to resend the body; a one-shot stream throws `ProtocolException` |
-
-## 3. Execution Flow Diagram
-
-```mermaid
-flowchart TD
-    A["Send request"] --> B["Receive response"]
-    B --> C{"Is the status code 3xx?"}
-    C -->|"No"| D["Return response normally"]
-    C -->|"Yes"| E{"Is followRedirects enabled?"}
-    E -->|"No"| F["Return 3xx as-is to the business layer"]
-    E -->|"Yes"| G{"Does Location exist?"}
-    G -->|"No"| D
-    G -->|"Yes"| H["resolve to get the absolute URL"]
-    H --> I{"Crosses HTTPS and HTTP with followSslRedirects off"}
-    I -->|"Yes"| F
-    I -->|"No"| J{"Does followUpCount exceed 21?"}
-    J -->|"Yes"| K["Throw ProtocolException"]
-    J -->|"No"| L{"Is the status code 301 302 303?"}
-    L -->|"Yes"| M["Rewrite to GET and discard body"]
-    L -->|"No"| N["Keep original method and body"]
-    M --> O["Remove Authorization if host changed, then resend"]
-    N --> O
-```
-
-## 4. Code: From Problematic to Correct
-
-Bad example: default following plus a POST form. After the server responds with 302, the request turns into a GET, all parameters are lost, and you might think it's a server bug.
-
-```kotlin
-// Bad example: relying on default redirects; POST is rewritten to GET by 302
-fun submit(form: FormBody) {
-    val request = Request.Builder()
-        .url("$BASE/submit")     // the server is configured to 302 redirect to /submit/result
-        .post(form)
-        .build()
-    client.newCall(request).execute().use { response ->
-        // The server actually receives a GET with an empty body, which manifests as "missing parameters"
-        log("final url = ${response.request.url}, method = ${response.request.method}")
-    }
-}
-```
-
-Good example 1: turn off automatic following, manually control the hop count and request method, and actively drop auth headers across origins.
-
-```kotlin
-// Good example 1: explicit control of redirects
-val noRedirectClient = OkHttpClient.Builder()
-    .followRedirects(false)        // 3xx returned as-is, leaving the decision to the caller
-    .followSslRedirects(false)     // do not allow HTTPS downgrade to HTTP
-    .build()
-
-fun executeFollowing(request: Request, maxHops: Int = 5): Response {
-    var current = request
-    var hops = 0
-    while (true) {
-        val response = noRedirectClient.newCall(current).execute()
-        if (response.code !in setOf(301, 302, 303, 307, 308)) return response
-
-        val location = response.header("Location") ?: return response
-        if (++hops > maxHops) {
-            response.close()
-            throw ProtocolException("Redirect count exceeded $maxHops")
-        }
-
-        val next = current.url.resolve(location) ?: return response
-
-        val keepMethod = response.code == 307 || response.code == 308
-        current = if (keepMethod) {
-            current.newBuilder().url(next).build()          // keep method and body
-        } else {
-            current.newBuilder().url(next).get().build()    // 301/302/303 become GET
-        }
-        response.close()   // intermediate responses must be closed
-    }
-}
-```
-
-Good example 2: keep automatic following but add a "same host only" guard to prevent being redirected to an unexpected domain.
-
-```kotlin
-// Good example 2: same-host guard + forbid HTTPS downgrade
-class SameHostGuard(private val allowedHost: String) : Interceptor {
-    override fun intercept(chain: Interceptor.Chain): Response {
-        val response = chain.proceed(chain.request())
-        val finalHost = response.request.url.host
-        if (finalHost != allowedHost) {
-            response.close()   // close before throwing to avoid connection leaks
-            throw IOException("Refusing cross-origin redirect to $finalHost")
-        }
-        return response
-    }
-}
-
 val client = OkHttpClient.Builder()
     .followRedirects(true)
-    .followSslRedirects(false)                 // HTTPS sites will not be redirected to HTTP
-    .addInterceptor(SameHostGuard("api.example.com"))
+    .followSslRedirects(true)
     .build()
 ```
 
-## 5. Common Pitfalls
+`followSslRedirects(false)` refuses redirects that change the scheme between HTTP and HTTPS. The final `Response.request.url` is the URL after the last followed hop. `priorResponse` links back to the redirect responses.
 
-| Misconception | Fact |
-| --- | --- |
-| Thinking `followRedirects(false)` can be reverted via an interceptor | Whether to follow is determined by client configuration and cannot be changed in an interceptor; use `client.newBuilder().followRedirects(false)` |
-| Thinking 302 preserves the POST body | 301/302/303 are always rewritten to GET; only 307/308 preserve the method and body |
-| Following 307 with a one-shot stream body | OkHttp needs to resend the body; an `isOneShot()` body throws `ProtocolException` |
-| Thinking redirects preserve `Authorization` | The header is removed across hosts; you need to add it back in the new request yourself |
-| Hand-writing redirects but forgetting to close intermediate responses | Not calling `close()` exhausts the connection pool, eventually showing up as "requests hang after a few redirects" |
-| Thinking `followSslRedirects` controls all HTTP/HTTPS mixing | It only governs protocol switches during redirects; cleartext access for the request itself is still constrained by `ConnectionSpec.CLEARTEXT` |
+Network interceptors run once per hop. Application interceptors run once for the whole call.
 
-## 6. Self-Check List
+## Limit and cross-origin handling
 
-- [ ] Can state the default values of `followRedirects` and `followSslRedirects` and what each governs.
-- [ ] Can list the differences between 301/302/303 and 307/308 in request method and body.
-- [ ] Knows the relationship between `MAX_FOLLOW_UPS = 21` and `ProtocolException: Too many follow-up requests`.
-- [ ] Can hand-write a redirect loop with a hop limit, auth-header removal across origins, and closing of intermediate responses.
+OkHttp allows at most **20** follow-ups, counting redirects and authentication retries together. A longer chain fails with a protocol error rather than looping.
 
-## Further Reading
+On a **cross-origin** redirect, OkHttp removes the `Authorization` header from the follow-up request so credentials for the first host are not sent to another host. Same-host redirects keep `Authorization`. Other headers are generally copied; do not assume every sensitive header is stripped. Put secrets in `Authorization` or handle redirects yourself if a custom header must not travel.
 
-- Back to [Knowledge Base overview](/docs/)
+HTTPS-to-HTTP redirects are allowed only while `followSslRedirects` remains true. Leaving that default can downgrade a secure call.
+
+## Custom policy after turning off automatic following
+
+Set `followRedirects(false)` so OkHttp returns the 3xx response to the caller. Read `Location`, resolve it against the request URL, and issue a new call if your policy allows it.
+
+```kotlin
+val client = OkHttpClient.Builder()
+    .followRedirects(false)
+    .build()
+
+fun executeWithPolicy(start: Request): Response {
+    var request = start
+    repeat(5) {
+        val response = client.newCall(request).execute()
+        if (response.code !in 300..399) return response
+        val location = response.header("Location") ?: return response
+        val next = response.request.url.resolve(location) ?: run {
+            response.close()
+            error("invalid Location")
+        }
+        response.close()
+        if (next.host != request.url.host) error("refusing cross-origin redirect")
+        request = request.newBuilder().url(next).get().build()
+    }
+    error("too many redirects")
+}
+```
+
+Close every intermediate 3xx response; each one has a body that holds a connection. Enforce your own hop limit, scheme rules, and header policy. A custom loop should use `GET` after 303, and should resend the body only for 307 and 308 when that is intended.

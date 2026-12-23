@@ -5,154 +5,36 @@ sidebar_label: "HTTP/2 & Multiplexing"
 description: "Explains the conditions under which ALPN negotiates h2, how same-host concurrent streams share one connection, and the current status and limits of HTTP/3 and QUIC in OkHttp."
 ---
 
-# HTTP/2 and Multiplexing
+OkHttp prefers HTTP/2 when the peer agrees to it. HTTP/2 multiplexes many concurrent streams on one TLS connection, so same-host calls share a socket after the first handshake. HTTP/3 over QUIC is outside OkHttp 4.x's native transport.
 
-> Home entry: **HTTP/2 and Multiplexing — protocol negotiation, same-host concurrent stream reuse, HTTP/3 (QUIC) support**
+## When ALPN negotiates h2
 
-## 1. Key Takeaways
+HTTP/2 in browsers and in OkHttp runs over TLS. During the handshake, Application-Layer Protocol Negotiation offers protocol identifiers. OkHttp advertises `h2` and `http/1.1` when `OkHttpClient.protocols` includes `Protocol.HTTP_2` and `Protocol.HTTP_1_1`, which is the default. If the server selects `h2`, the connection speaks HTTP/2. If the server selects `http/1.1` or omits ALPN, OkHttp falls back to HTTP/1.1.
 
-1. OkHttp's `protocols` defaults to `listOf(Protocol.HTTP_2, Protocol.HTTP_1_1)`; HTTP/2 can only be negotiated through **TLS + ALPN**, and cleartext `http://` requests are not upgraded to h2.
-2. HTTP/2 runs multiple streams in parallel over **a single TCP connection**, sharing the handshake, TLS, and congestion control, so the more same-host requests there are, the bigger the payoff; the only way to tell whether h2 was really used is `response.protocol`.
-3. HTTP/3 is built on QUIC/UDP; OkHttp 5 exposes it as `Protocol.QUIC` and it must be added to `protocols` explicitly; if negotiation fails it automatically falls back to h2 or http/1.1, so business code needs no branching.
-
-## 2. How It Works
-
-The differences in how the three protocols use connections determine completely different concurrency models:
-
-| Dimension | HTTP/1.1 | HTTP/2 | HTTP/3 |
-| --- | --- | --- | --- |
-| Transport | TCP | TCP + TLS | UDP + QUIC |
-| Concurrency | Multiple connections to the same host, typically 5 to 6 | Multiple streams on one connection | Multiple streams on one connection |
-| Head-of-line blocking | Yes; a slow earlier response blocks later ones | Still present at the TCP layer | Largely eliminated |
-| Setup cost | TCP three-way handshake + TLS | TCP + TLS + ALPN negotiation | QUIC 1-RTT, resumable with 0-RTT |
-| OkHttp protocol constant | `Protocol.HTTP_1_1` | `Protocol.HTTP_2` | `Protocol.QUIC` |
-| Cleartext support | Supported | Not supported; requires TLS | Not supported |
-
-Negotiation happens in the ALPN extension of the TLS handshake: the client declares its preferences in the order of `protocols`, and the server picks one. So whenever the server has not enabled h2, or a middlebox rewrites ALPN, the connection naturally falls back to http/1.1, and `response.protocol` is the only trustworthy check.
-
-Two details directly related to performance:
-
-- `Dispatcher`'s `maxRequestsPerHost = 5` is a pure limitation for HTTP/2. With h2, all same-host requests share one connection, and the theoretical limit is the server's `MAX_CONCURRENT_STREAMS` in its SETTINGS frame (commonly 100+); capping the client at 5 is shooting yourself in the foot.
-- Conversely, if you create a new `OkHttpClient` for every request, the connection pool is empty and every request performs a fresh handshake; the premise of "one same-host connection with multiple multiplexed streams" doesn't exist, and all of h2's benefits vanish.
-
-The status of HTTP/3 needs to be stated conservatively: it depends on platform support for QUIC. In OkHttp 5 it participates in negotiation through `Protocol.QUIC`, but adding it to `protocols` does not guarantee it will be used; both the server and the network path (whether UDP is allowed) affect the outcome. In production, "allow it but don't depend on it" is the recommended stance, and leave the judgment to `response.protocol`.
-
-### New Problems Introduced by Multiplexing
-
-- Head-of-line blocking is only weakened, not gone: when the TCP layer drops packets, all streams wait together for retransmission, so h2's advantage over h1 on weak networks is not as large as you might imagine.
-- One connection carries all traffic; if it is reset by a middlebox, every in-flight request to that host fails at the same time, at which point `RouteDatabase` records the failure and triggers a route change.
-- Observability has to change too: `EventListener` associates multiple `Call`s on the same connection with one `connectionAcquired`, so looking only at "connection count" cannot reflect real concurrency.
-- Retries must be more conservative: after a stream fails the server may already have processed the request, so non-idempotent requests still must not be retried.
-
-| Observation | Meaning | Conclusion |
-| --- | --- | --- |
-| `connectionAcquired` count is far lower than the request count | Multiplexing is working | Normal |
-| `response.protocol` is `HTTP_1_1` | Negotiation did not succeed | Check server ALPN and the protocol list |
-| Same-host concurrency tops out at 5 | Limited by the default `maxRequestsPerHost` | Raise it according to your traffic |
-| Connection count grows linearly with requests | The connection pool is being bypassed | Check whether a new client is created per request |
-
-## 3. Execution Flow
-
-```mermaid
-sequenceDiagram
-    participant C as "OkHttp client"
-    participant S as "Server"
-    participant P as "Connection pool"
-    C->>S: "TCP three-way handshake"
-    C->>S: "TLS ClientHello carrying ALPN list h2 and http 1 1"
-    S-->>C: "ServerHello selects h2"
-    C->>S: "Send connection-level SETTINGS frame"
-    S-->>C: "Return MAX_CONCURRENT_STREAMS"
-    C->>P: "Register this connection as an h2 long-lived connection"
-    C->>S: "stream 1 request A"
-    C->>S: "stream 3 request B reuses the same connection"
-    C->>S: "stream 5 request C needs no new connection"
-    S-->>C: "Responses for each stream return in completion order"
-    C->>C: "Read response.protocol to confirm HTTP_2"
-```
-
-## 4. Code: From Problematic to Correct
-
-Anti-patterns: not declaring protocols explicitly, and creating a new client for every request, which makes multiplexing completely ineffective.
+Cleartext HTTP/2 needs prior knowledge: `Protocol.H2_PRIOR_KNOWLEDGE` on a client that already knows the server speaks HTTP/2 without TLS. Ordinary `http://` URLs stay on HTTP/1.1. HTTP/2 also expects modern cipher suites; a weak TLS configuration can fail with an `INADEQUATE_SECURITY` style handshake error.
 
 ```kotlin
-// Anti-pattern 1: a new client per request leaves the connection pool empty; every request handshakes again, no reuse at all
-fun load(url: String) {
-    val client = OkHttpClient.Builder().build()
-    client.newCall(Request.Builder().url(url).build()).execute().close()
-}
-
-// Anti-pattern 2: assuming https always means h2 and never checking response.protocol
-// and never observing whether the server really supports ALPN; performance tuning by guesswork
-```
-
-Correct approach 1: declare protocol preferences explicitly and record whether h2 was actually used.
-
-```kotlin
-// Good 1: singleton client + explicit protocol list
 val client = OkHttpClient.Builder()
     .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
-    .dispatcher(Dispatcher().apply {
-        maxRequests = 64
-        maxRequestsPerHost = 16      // Raise per-host concurrency so h2 can make full use of multiple streams
-    })
-    .build()
-
-// Record the protocol after each request to confirm the negotiation result
-fun load(url: String): Response {
-    val request = Request.Builder().url(url).build()
-    val response = client.newCall(request).execute()
-    println("protocol=${response.protocol} status=${response.code}")
-    return response
-}
-```
-
-Correct approach 2: use `EventListener` to observe connection establishment and stream assignment, and judge whether multiplexing is in effect.
-
-```kotlin
-// Good 2: the connection is established once and reused by later requests, showing multiplexing works
-val client = OkHttpClient.Builder()
-    .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
-    .eventListener(object : EventListener() {
-        override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
-            println("starting connection to ${inetSocketAddress.hostName}")
-        }
-
-        override fun connectionAcquired(call: Call, connection: Connection) {
-            // The same connection shared by multiple calls is exactly what multiplexing means
-            println("holding connection ${connection.route().socketAddress} protocol=${connection.protocol()}")
-        }
-
-        override fun requestHeadersEnd(call: Call, request: Request) {
-            println("request sent ${request.url.encodedPath}")
-        }
-    })
-    .build()
-
-// When HTTP/3 becomes available, add QUIC to the list so negotiation gets a chance to pick it
-val h3Client = client.newBuilder()
-    .protocols(listOf(Protocol.QUIC, Protocol.HTTP_2, Protocol.HTTP_1_1))
     .build()
 ```
 
-## 5. Common Pitfalls
+## Same-host concurrent streams on one connection
 
-| Misconception | Reality |
-| --- | --- |
-| Using HTTPS guarantees HTTP/2 | The server must also enable h2 and ALPN negotiation must succeed; otherwise it falls back to http/1.1 |
-| Cleartext `http` can be upgraded to h2 | OkHttp's h2 relies on TLS ALPN; cleartext requests are not upgraded |
-| Under h2 the concurrency limit is decided only by the server | The client's `maxRequestsPerHost` defaults to 5, capping you first |
-| Creating a client per request does not affect the protocol | An empty connection pool means repeated handshakes, no stream reuse, and zero h2 benefit |
-| Adding `Protocol.QUIC` guarantees HTTP/3 | The platform and network path must both support it; otherwise it falls back automatically |
-| You can tell h3 support from the OkHttp version alone | Check the constants in `protocols` and platform capabilities, and verify with `response.protocol` |
+After a successful HTTP/2 handshake, OkHttp keeps the connection in the pool. Later calls to the same address can acquire that connection and open new streams. Each stream carries one request and response. Streams share the socket, header compression state, and flow-control windows, so a second call skips DNS, TCP, and TLS when the pooled connection is healthy.
 
-## 6. Self-Check List
+`Dispatcher` still limits concurrency: the default is 64 calls overall and 5 per host. HTTP/2 multiplexing means those concurrent calls often occupy streams on one connection rather than five separate TCP sockets. HTTP/1.1 reuse is different: one connection carries one request at a time, and extra concurrency opens extra connections.
 
-- [ ] Can state the default value of `protocols` and why h2 must go through TLS ALPN.
-- [ ] Can explain why same-host concurrency under h2 requires raising `maxRequestsPerHost`.
-- [ ] Knows which field reveals the protocol actually used by a given request.
-- [ ] Can explain what HTTP/3 depends on and what happens when negotiation fails.
+Read `response.protocol` to confirm `Protocol.HTTP_2`. `EventListener` shows `connectionAcquired` without `connectStart` when a later call reused the pooled HTTP/2 connection.
 
-## Further Reading
+## HTTP/3 and QUIC in OkHttp 4.x
 
-- Back to [Knowledge Base overview](/docs/)
+`Protocol.QUIC` exists as an identifier. OkHttp 4.x documents that QUIC is not natively supported; the constant is reserved for a theoretical interceptor. OkHttp 4.x therefore speaks HTTP/1.1 and HTTP/2 over TCP, with TLS for `https://`. It does not open QUIC sockets or negotiate HTTP/3.
+
+If a deployment requires HTTP/3, terminate that protocol in front of an HTTP/2 or HTTP/1.1 origin that OkHttp can reach, or use a stack that implements QUIC. Keep OkHttp's protocol list at the defaults unless a controlled server requires `H2_PRIOR_KNOWLEDGE`.
+
+Inspect `response.protocol` in logs when diagnosing fallback. A value of `h2` confirms ALPN succeeded. A value of `http/1.1` on an `https://` URL means the peer declined HTTP/2 or the handshake never offered `h2`. Connection pooling still helps in that fallback case, but concurrent calls then need extra HTTP/1.1 connections instead of extra streams.
+
+HTTP/2 flow control can stall a stream when the application reads the body slowly. Close every `Response` promptly so windows reopen and the shared connection stays usable for later calls to the same host.
+
+Default `OkHttpClient` protocol lists already include `HTTP_2` and `HTTP_1_1`. Change that list only when a test or a known server requires a narrower set.

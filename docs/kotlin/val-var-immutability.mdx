@@ -5,36 +5,51 @@ sidebar_label: "val / var & Immutability"
 description: "val only guarantees that the reference cannot be reassigned, not that the object is immutable; true immutability requires a read-only type as well."
 ---
 
-# val / var and Immutability
+A **reference** is the name that points at an object. `val` means that name cannot later point at a different object. It does not freeze the object. **Immutability** means the object's observable state cannot change after it is created. That stronger guarantee needs a read-only type as well as a stable binding.
 
-`val` and `var` govern **whether the reference can be reassigned**, which is a different matter from whether the object itself can be modified.
+## val locks the binding
 
-```kotlin
-val list = mutableListOf(1)   // Cannot do list = otherList
-list.add(2)                   // But the content can be modified; perfectly legal
-```
-
-For true immutability, two conditions must hold at once: **the property is `val`**, and **the type is read-only** (`List` / `Map` rather than `MutableList` / `MutableMap`, and all fields of a `data class` are `val`). Note that `List` and `MutableList` are the same interface on the JVM; it is only a compile-time narrowing of visibility. To take a snapshot you must explicitly call `toList()`.
-
-**Bytecode difference**: a `val` property is a `private final` field with only `getX()` generated; a `var` is an ordinary field with an extra `setX()`. An additional benefit of `val` is that `const val` can be inlined at call sites.
-
-**Smart casts**: a `val` property (no custom getter, same module) can be safely narrowed by type, e.g. used directly after `if (x is String)`; a `var` never can, because another thread might change it in between. This is the core reason Kotlin does not support smart casts on `var`.
-
-**Concurrency visibility**: a `final` field is written before the constructor finishes; as long as `this` does not escape during construction, other threads are guaranteed to see the value once they read the object reference — this is a guarantee from the Java Memory Model and the underlying reason Android dependencies are all constructor-injected with `val`. `var` has no such guarantee; under multithreading you need `@Volatile` or locking.
-
-**Practical rule: default to `val`; `var` needs a reason.** Use `var` only in these cases: loop control variables, buffers genuinely reused in place, and `lateinit` injected fields. For state updates, prefer returning a new object (`copy()` / `map()` / `fold()`), so every change is an explicit assignment that is easy to trace and roll back.
+`val` declares a read-only property or local variable. After the first assignment, the compiler rejects any later assignment. `var` allows reassignment:
 
 ```kotlin
-data class CartState(val items: List<CartItem> = emptyList())
+val title = "Notes"
+// title = "Draft"   // Compile error: val cannot be reassigned
 
-class CartStore {
-    private var state = CartState()          // The only mutable spot, confined to private
-    val current: CartState get() = state      // Read-only to the outside
-
-    fun add(item: CartItem) {
-        state = state.copy(items = state.items + item)  // New object; old state untouched
-    }
-}
+var count = 1
+count = 2            // Valid
 ```
 
-In one sentence: **`val` governs assignment; `val` plus a read-only type governs content; `var` is the exception, not the default.**
+The type of a `val` can still be a class that exposes mutation. The compiler checks assignment of the name. It does not, by itself, check whether methods on the object change internal state.
+
+## A val can still mutate its object
+
+If the type has mutating operations, calling them through a `val` is legal. The name stays bound to the same object. The object's contents can still change:
+
+```kotlin
+val tags = mutableListOf("kotlin")
+tags.add("compose")          // Valid: the list changed
+// tags = mutableListOf()    // Compile error: the val cannot be rebound
+```
+
+The same rule applies to arrays, mutable maps, and classes with `var` properties. Any other holder of the same reference can also mutate the object. Passing a `val` into another function does not copy or freeze the value.
+
+`List` is a **read-only** interface: it exposes no `add` or `clear`. `MutableList` is a subtype of `List` and does expose those operations. A `val` of type `MutableList` therefore remains mutable even though the name cannot be reassigned.
+
+## Read-only types complete the guarantee
+
+True immutability needs both a stable binding and a type that cannot mutate the value. Declare `val` together with a read-only type when callers must not change the contents through that name:
+
+```kotlin
+val tags: List<String> = listOf("kotlin")
+// tags.add("compose")   // Compile error: List has no add
+```
+
+Read-only is not always **deep** immutability. A `List` of objects that themselves have `var` properties can still show later changes if those objects change. For values used as map keys, or shared across threads, prefer `val` properties whose types are immutable, and copy mutable inputs when constructing the value.
+
+| Declaration | Reassign the name | Mutate the object through this name |
+| --- | --- | --- |
+| `var` of a mutable type | Allowed | Allowed |
+| `val` of a mutable type | Forbidden | Allowed |
+| `val` of a read-only type | Forbidden | Forbidden through this type |
+
+Use `var` when the binding itself must change. Prefer `val` for names that should stay bound to one object. Use a read-only or fully immutable type when later mutation must be impossible. Avoid exposing `MutableList`, `MutableMap`, or `var` properties from a type that you describe as immutable.

@@ -5,186 +5,39 @@ sidebar_label: "Lifecycle Awareness"
 description: "Use lifecycle-runtime-compose's LifecycleEventEffect and LifecycleResumeEffect to replace hand-written LifecycleEventObserver, keeping paired logic in one place."
 ---
 
-# Lifecycle Awareness
+Compose screens still live inside an `Activity` or `Fragment` lifecycle. `lifecycle-runtime-compose` exposes that lifecycle as `LocalLifecycleOwner` and provides effect composables that subscribe for you. `LifecycleEventEffect` runs a block when a chosen `Lifecycle.Event` occurs. `LifecycleResumeEffect` runs a block on `ON_RESUME` and a paired cleanup on pause or dispose. Both replace a hand-written `LifecycleEventObserver` that registers in `DisposableEffect` and must remember to unregister.
 
-> Overview entry: **Lifecycle Awareness — LifecycleEventEffect and LifecycleResumeEffect bind events, paired logic in one place**
+## LifecycleEventEffect
 
-## 1. Key Takeaways
-
-1. `androidx.lifecycle:lifecycle-runtime-compose` provides three effects: `LifecycleEventEffect(event) { }` handles a single event, while `LifecycleStartEffect` / `LifecycleResumeEffect` handle "enter + exit" paired logic. They are shorter than hand-writing `DisposableEffect` + `LifecycleEventObserver`, and harder to get wrong by forgetting to unregister.
-2. The semantics of `LifecycleResumeEffect` are "**run the body once every time RESUMED is reached, and run `onPauseOrDispose` on exit**". It suits resources that must be tightly bound to visibility: camera preview, sensors, animations, impression tracking.
-3. `ON_DESTROY` cannot be passed to `LifecycleEventEffect` (it throws). To detect destruction, use `DisposableEffect`; to observe state changes, use `Lifecycle.currentStateAsState()` — don't reconstruct state from events.
-
-## 2. How It Works
-
-### 2.1 Comparing five approaches
-
-| Approach | Trigger semantics | Auto unregister | Use for |
-| --- | --- | --- | --- |
-| `LifecycleEventEffect(event)` | Runs once when a single event matches | Yes | One-shot actions, such as reporting page exposure on `ON_START` |
-| `LifecycleResumeEffect(key)` | Runs on entering RESUMED, runs `onPauseOrDispose` on leaving | Yes | Resources that need paired start/stop |
-| `LifecycleStartEffect(key)` | Runs on entering STARTED, runs `onStopOrDispose` on leaving | Yes | Looser visibility than RESUMED |
-| `DisposableEffect` + `LifecycleEventObserver` | Fully hand-written | Must call `removeObserver` yourself | When multiple events must be observed |
-| `collectAsStateWithLifecycle` | Collects state flows lifecycle-aware | Yes | Converting Flow / StateFlow to UI state |
-
-### 2.2 Events vs. states
-
-| Concept | Example | Use |
-| --- | --- | --- |
-| Event `Event` | `ON_CREATE`, `ON_START`, `ON_RESUME`, `ON_PAUSE`, `ON_STOP` | Trigger a one-shot action |
-| State `State` | `CREATED`, `STARTED`, `RESUMED`, `DESTROYED` | Conditional checks, branching renders |
-
-After getting `Lifecycle.State` from `currentStateAsState()`, you can write `if (state.isAtLeast(Lifecycle.State.STARTED))`. Conversely, reconstructing "is it currently visible" from events misses the case where **you subscribe while already RESUMED** — the event already happened and won't be replayed.
-
-### 2.3 The role of key
-
-When the key of `LifecycleResumeEffect(key1 = userId)` changes, it runs `onPauseOrDispose` first and then the body again. That's exactly the semantics needed for "when switching users, stop the old camera before starting the new one". If you forget the key, old resources won't be released after switching data sources.
-
-### 2.4 Difference from collectAsState
-
-`collectAsState()` keeps collecting during composition and doesn't stop when the page goes to background; `collectAsStateWithLifecycle()` only collects at or above `STARTED`, suspends in background, and resumes in foreground. For `StateFlow` the results are similar, but for cold flows (database, sensors, location) the difference is huge: the former keeps draining battery when invisible.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Composable enters composition"] --> B["LifecycleResumeEffect registers an observer"]
-    B --> C{"Has the host lifecycle reached RESUMED"}
-    C -- "Yes" --> D["Run the body: start camera and sensors"]
-    C -- "No" --> E["Wait for events"]
-    E --> C
-    D --> F{"Did ON_PAUSE occur or key change"}
-    F -- "No" --> G["Keep resources running"]
-    F -- "Yes" --> H["Run onPauseOrDispose to release resources"]
-    H --> I{"Has the Composable left composition"}
-    I -- "No" --> C
-    I -- "Yes" --> J["Remove observer, cleanup complete"]
-```
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-The counterexample hand-writes an observer, forgets to remove it, and tries to observe `ON_DESTROY`; at the same time it uses `collectAsState` so a cold flow keeps running in background.
+`LifecycleEventEffect` takes a `Lifecycle.Event` and a lambda. The lambda runs each time that event is dispatched to the current lifecycle owner. Typical events are `ON_START`, `ON_RESUME`, `ON_PAUSE`, and `ON_STOP`. The effect uses the owner from `LocalLifecycleOwner` unless you pass another owner.
 
 ```kotlin
-// Counterexample: hand-written observer tends to leak registration, and ON_DESTROY is misused
-@Composable
-fun BadCameraScreen(flow: Flow<Frame>) {
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val camera = remember { CameraController() }
-
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_RESUME -> camera.start()
-                Lifecycle.Event.ON_DESTROY -> camera.stop()  // Host is already destroyed by then, unreliable
-                else -> Unit
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        // Missing removeObserver, observers accumulate as the page is entered and left repeatedly
-        onDispose { /* Nothing here */ }
-    }
-
-    // Still collecting in background, wasting battery
-    val frame by flow.collectAsState(initial = null)
-    frame?.let { FramePreview(it) }
+LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+    viewModel.refreshIfStale()
 }
 ```
 
-Correct example 1: use `LifecycleResumeEffect` to keep paired logic in one place, with a key ensuring stop-then-start on data source changes.
+The composable registers the observer when it enters composition and removes it when it leaves. You do not write `addObserver` or `removeObserver`. Use `LifecycleEventEffect` for one-shot reactions to a single event, such as refreshing when the screen resumes or logging when it stops.
+
+`LifecycleStartEffect` is the paired counterpart for start and stop: work begins on `ON_START` and the `onStopOrDispose` block runs on `ON_STOP` or when the effect leaves composition.
+
+## LifecycleResumeEffect
+
+`LifecycleResumeEffect` starts work when the lifecycle is resumed and requires a cleanup block. The cleanup runs on `ON_PAUSE` and also when the composable leaves composition. That pairing keeps register and unregister in one place.
 
 ```kotlin
-// Correct example 1: start on RESUMED, release on pause or dispose
-@Composable
-fun CameraScreen(
-    cameraId: String,                     // When key changes, automatically stops old then starts new
-    camera: CameraController,
-    modifier: Modifier = Modifier,
-) {
-    LifecycleResumeEffect(key1 = cameraId) {
-        camera.start(cameraId)            // Restarts every time it returns to foreground
-
-        onPauseOrDispose {
-            // Both exits go through here: pause and leaving composition, resources are always released
-            camera.stop()
-        }
-    }
-
-    PreviewSurface(camera = camera, modifier = modifier)
-}
-```
-
-Correct example 2: use `LifecycleEventEffect` for one-shot exposure tracking, and leave destroy cleanup to `DisposableEffect`.
-
-```kotlin
-// Correct example 2: events only do one-shot actions
-@Composable
-fun ArticleScreen(articleId: String, analytics: Analytics) {
-    // Report exposure once each time START is reached; going to background and back reports again
-    LifecycleEventEffect(Lifecycle.Event.ON_START) {
-        analytics.trackExposure(articleId)
-    }
-
-    // Real destroy cleanup uses DisposableEffect, not relying on ON_DESTROY
-    DisposableEffect(articleId) {
-        val session = analytics.beginSession(articleId)
-        onDispose { session.end() }       // End the session when leaving composition
-    }
-
-    ArticleBody(articleId)
-}
-```
-
-Correct example 3: collect a state flow lifecycle-aware, suspending automatically in background.
-
-```kotlin
-// Correct example 3: collectAsStateWithLifecycle only collects at or above STARTED
-@Composable
-fun LocationBadge(locationFlow: Flow<Location>, modifier: Modifier = Modifier) {
-    // The cold flow stops collecting in background and resumes automatically in foreground
-    val location by locationFlow.collectAsStateWithLifecycle(initialValue = null)
-
-    Text(
-        text = location?.let { "%.4f, %.4f".format(it.lat, it.lng) } ?: "Locating",
-        modifier = modifier,
-    )
-}
-```
-
-When you need branching renders by state, use state instead of events:
-
-```kotlin
-// State read: only show live data at or above STARTED
-@Composable
-fun ThrottledTicker(ticker: Ticker) {
-    val state = LocalLifecycleOwner.current.lifecycle.currentStateAsState()
-
-    if (state.value.isAtLeast(Lifecycle.State.RESUMED)) {
-        TickerContent(ticker)     // Only render at RESUMED, avoid background spinning
-    } else {
-        Text("Paused")
+LifecycleResumeEffect(cameraId) {
+    val session = camera.open(cameraId)
+    onPauseOrDispose {
+        session.close()
     }
 }
 ```
 
-## 5. Common Pitfalls
+Keys work like other effects. When `cameraId` changes, the previous session is cleaned up and a new resume block runs. Use this API for resources that must be active only while the screen is in the foreground: camera, location updates, or a sensor listener.
 
-| Misconception | Reality |
-| --- | --- |
-| "`ON_DESTROY` can also be passed to `LifecycleEventEffect`" | That event is explicitly forbidden and throws at runtime; destroy cleanup must use `DisposableEffect`'s `onDispose` |
-| "Reconstruct whether it's visible from events" | If already RESUMED at subscribe time, events aren't replayed; use `currentStateAsState()` to check state |
-| "`LifecycleResumeEffect` doesn't need a key" | Old resources won't be released when data sources change, leading to two cameras or double listeners |
-| "`collectAsState` and `collectAsStateWithLifecycle` are equivalent" | The former keeps collecting cold flows in background; the latter suspends below STARTED |
-| "`LifecycleEventEffect` can replace `DisposableEffect`" | It only handles a single event and has no paired cleanup; resource logic must use paired effects |
-| "Doing heavy work in `onPauseOrDispose`" | That callback sits on the lifecycle transition path; blocking slows the pause flow, only do synchronous release |
+## Replacing a hand-written LifecycleEventObserver
 
-## 6. Self-Check Checklist
+A manual observer usually looks like `DisposableEffect(lifecycleOwner) { val observer = LifecycleEventObserver { ... }; lifecycleOwner.lifecycle.addObserver(observer); onDispose { lifecycleOwner.lifecycle.removeObserver(observer) } }`. That pattern is easy to get half-right: missing `onDispose`, handling only one event, or forgetting that pause and dispose both need cleanup.
 
-- [ ] Can explain the trigger and cleanup semantics of `LifecycleEventEffect`, `LifecycleResumeEffect`, and `LifecycleStartEffect`.
-- [ ] Knows why `ON_DESTROY` can't be used with `LifecycleEventEffect`, and the alternative.
-- [ ] Can explain the role of `LifecycleResumeEffect`'s key when data sources change.
-- [ ] Can explain how `collectAsStateWithLifecycle` and `collectAsState` differ on cold flows.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+`LifecycleEventEffect` and `LifecycleResumeEffect` already bind to `LocalLifecycleOwner`, already remove themselves, and already express the event you care about. Keep collection of `StateFlow` on `collectAsStateWithLifecycle`. Keep foreground resource pairing on `LifecycleResumeEffect`. Keep one-shot event reactions on `LifecycleEventEffect`. Reserve a raw observer for cases those APIs do not cover, and still unregister it in `onDispose`.

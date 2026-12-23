@@ -5,215 +5,77 @@ sidebar_label: "Drag & Swipe"
 description: "Explains the layering of one-dimensional drag, anchor snapping, and raw drag detection, and how to use the offset lambda to avoid full-frame recomposition while dragging."
 ---
 
-# Drag & Swipe
+Drag APIs sit in three layers. `Modifier.draggable` tracks one-dimensional movement. `Modifier.anchoredDraggable` adds anchors and snap behavior. `detectDragGestures` reports raw pointer deltas. During a drag, `Modifier.offset { IntOffset(...) }` applies the position in layout and avoids recomposing the whole frame.
 
-> Homepage entry: **Drag & Swipe — draggable, swipeable, anchoredDraggable, detectDragGestures**
+## One-dimensional drag, anchor snapping, and raw drag detection
 
-## 1. Key Takeaways
+`Modifier.draggable` takes a `DraggableState` from `rememberDraggableState { delta -> ... }` and an `Orientation`. The `delta` value is the pixel change since the previous event, so the caller accumulates it. `draggable` waits for touch slop, participates in nested gesture competition, and reports `onDragStarted` and `onDragStopped`.
 
-1. Dragging has three layers: `Modifier.draggable` handles "finger movement → offset" and automatically absorbs touch slop; `Modifier.anchoredDraggable` adds **multi-anchor snapping and fling velocity** on top of it; `pointerInput { detectDragGestures { } }` is the raw pointer layer, which neither handles touch slop nor takes over gesture competition.
-2. The old `Modifier.swipeable` is deprecated; its replacement is `AnchoredDraggableState` + `Modifier.anchoredDraggable` (`@OptIn(ExperimentalFoundationApi::class)`). It gathers "anchors, position thresholds, velocity thresholds, and snap animation" into a state object, making it more controllable than the old API.
-3. During a drag the offset changes extremely fast, so **you must use `Modifier.offset { IntOffset(...) }` (the lambda version) rather than `Modifier.offset(x.dp)`**, otherwise you recompose every frame. When you need a bounce-back, use `Animatable` or `decayAnimation`; don't hand-write a loop with `LaunchedEffect`.
+`Modifier.anchoredDraggable` works with `AnchoredDraggableState`. Anchors are named rest positions. `positionalThreshold` decides how far a drag must travel before the state prefers the next anchor. `velocityThreshold` lets a fast fling change anchors even after a short drag. `snapAnimationSpec` and `decayAnimationSpec` control how the value settles after release. The older `Modifier.swipeable` API is deprecated; new anchored motion uses `anchoredDraggable`.
 
-## 2. How It Works
-
-### Capability boundaries of the four API layers
-
-| API | Dimensions | Handles touch slop | Anchor snapping | Fling velocity | Gesture competition | Use for |
-| --- | --- | --- | --- | --- | --- | --- |
-| `Modifier.draggable` | One-dimensional (with `orientation`) | Yes | No | Only reported to `onDragStopped` | Participates | Volume sliders, drag handles |
-| `Modifier.anchoredDraggable` | One-dimensional, multiple anchors | Yes | Yes | Yes | Participates | Swipe-to-delete, drawers, BottomSheet |
-| `Modifier.swipeable` | One-dimensional, multiple anchors | Yes | Yes | Yes | Participates | Deprecated; migrate to the one above |
-| `detectDragGestures` | Two-dimensional | No (compute it yourself) | No | No | Consumes by yourself | Canvas dragging, image marquee selection |
-| `detectDragGesturesAfterLongPress` | Two-dimensional | Starts only after a long press | No | No | Consumes by yourself | Drag-to-reorder lists, whiteboards |
-
-The key parameter of `draggable` is `state: DraggableState`, created by `rememberDraggableState { delta -> ... }`. `delta` is **the increment of this frame relative to the previous frame** (in pixels), not an absolute position, so you have to accumulate it yourself:
+`detectDragGestures`, `detectHorizontalDragGestures`, `detectVerticalDragGestures`, and `detectDragGesturesAfterLongPress` run inside `pointerInput`. They report two-dimensional or axis-limited deltas and do not consume the pointer change for you. Call `change.consume()` when a parent scroller should ignore the same gesture.
 
 ```kotlin
-fun Modifier.draggable(
-    state: DraggableState,
-    orientation: Orientation,
-    enabled: Boolean = true,
-    interactionSource: MutableInteractionSource? = null,
-    startDragImmediately: Boolean = false,
-    onDragStarted: suspend CoroutineScope.(startedPosition: Offset) -> Unit = {},
-    onDragStopped: suspend CoroutineScope.(velocity: Float) -> Unit = {},
-    reverseDirection: Boolean = false
-): Modifier
-```
-
-### The detectDragGestures family
-
-| Function | Start condition | Callbacks |
-| --- | --- | --- |
-| `detectDragGestures` | Starts as soon as touch slop is crossed | `onDragStart(Offset)`, `onDrag(PointerInputChange, Offset)`, `onDragEnd()`, `onDragCancel()` |
-| `detectHorizontalDragGestures` | Crosses slop horizontally | Same as above; only `dragAmount.x` is meaningful |
-| `detectVerticalDragGestures` | Crosses slop vertically | Same as above; only `dragAmount.y` is meaningful |
-| `detectDragGesturesAfterLongPress` | Enters dragging only after the long-press timeout | Same as above, plus an earlier `onDragStart` |
-
-The difference from `draggable` is very practical: `detectDragGestures` **does not call `consume()` automatically**. If the parent container is scrollable, parent and child move at the same time; you need to call `change.consume()` manually inside `onDrag`.
-
-### The three thresholds of anchor snapping
-
-| Concept | Parameter | Meaning |
-| --- | --- | --- |
-| Anchors | `initialValue` + your anchor enum | The positions it can rest at, e.g. `Closed` / `Open` |
-| Position threshold | `positionalThreshold: (totalDistance: Float) -> Float` | How far it must be dragged before switching to the next anchor; commonly written `{ it * 0.5f }` |
-| Velocity threshold | `velocityThreshold: () -> Float` | Fling velocity above this switches anchors regardless of distance |
-| Snap animation | `snapAnimationSpec` / `decayAnimationSpec` | How it settles after release |
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Finger touches down"] --> B["Wait to cross the touch slop threshold"]
-    B --> C{"Crossed the threshold?"}
-    C -- "No" --> D["Keep waiting; dragging has not started"]
-    C -- "Yes" --> E["Fire onDragStarted and take over the gesture"]
-    E --> F["Callback with delta or dragAmount every frame"]
-    F --> G["Accumulate into an offset and write to observable state"]
-    G --> H{"Is the offset read during composition or layout?"}
-    H -- "Composition phase, dp version" --> I["Recomposes every frame, dropped frames"]
-    H -- "Layout phase, lambda version" --> J["Only layout re-runs, stays smooth"]
-    I --> K["Finger lifts"]
-    J --> K
-    K --> L{"Does the current API have anchors?"}
-    L -- "No" --> M["Call onDragStopped with the velocity; the caller decides where to settle"]
-    L -- "Yes" --> N["Pick the nearest anchor by position and velocity thresholds"]
-    N --> O["Snap into place with snapAnimationSpec"]
-    M --> P["The caller uses Animatable to spring back or keep the position"]
-```
-
-## 4. Code: From the Problematic Version to the Correct Version
-
-The counter-example stores the drag amount as `Float` state and reads it through the dp version of `offset`, so a single drag causes full-frame recomposition; it also uses raw `detectDragGestures` without consuming events.
-
-```kotlin
-// Counter-example: the animated value is read during composition, and pointer events are not consumed
 @Composable
-fun BadDragHandle() {
-    var dragX by remember { mutableStateOf(0f) }
+fun DragHandle() {
+    var offsetX by remember { mutableFloatStateOf(0f) }
+    val dragState = rememberDraggableState { delta ->
+        offsetX = (offsetX + delta).coerceIn(0f, 200f)
+    }
     Box(
         modifier = Modifier
             .size(48.dp)
-            .offset(x = dragX.dp)          // Read during composition → recomposes every frame
-            .pointerInput(Unit) {
-                detectDragGestures { change, dragAmount ->
-                    dragX += dragAmount.x  // Not consumed, so the parent container scrolls at the same time
-                }
-            }
+            .offset { IntOffset(offsetX.roundToInt(), 0) }
+            .draggable(
+                state = dragState,
+                orientation = Orientation.Horizontal,
+                onDragStopped = {
+                    offsetX = if (offsetX > 100f) 200f else 0f
+                },
+            ),
     )
 }
 ```
 
-Correct example 1 uses `draggable` + the lambda version of `offset` + `Animatable` for the bounce-back.
+## Offset lambda during drag
+
+`Modifier.offset(x.dp)` reads the offset during composition. A drag updates that value every frame, so the composable recomposes every frame. `Modifier.offset { IntOffset(x, y) }` reads the value during layout. The node can move without recomposing the surrounding UI.
+
+Store the drag position in observable state. Update it from the drag callback, then read it only inside the offset lambda. After release, settle with `Animatable.animateTo` from the suspend `onDragStopped` callback.
 
 ```kotlin
-// Correct example 1: draggable handles touch slop and gesture competition; the offset lambda is only read in the layout phase
-@Composable
-fun DragHandle() {
-    val offsetX = remember { Animatable(0f) }
-    val maxDrag = 200f
-
-    // onDelta itself is suspend, so snapTo writes directly without launching an extra coroutine
-    val dragState = rememberDraggableState { delta ->
-        offsetX.snapTo((offsetX.value + delta).coerceIn(0f, maxDrag))
-    }
-
-    Box(
-        modifier = Modifier
-            .size(48.dp)
-            .offset { IntOffset(offsetX.value.roundToInt(), 0) }  // Read during layout
-            .draggable(
-                state = dragState,
-                orientation = Orientation.Horizontal,
-                onDragStopped = { velocity ->
-                    // After release, decide where to settle based on velocity; spring makes the rebound feel natural
-                    val target = if (velocity > 800f || offsetX.value > maxDrag / 2) maxDrag else 0f
-                    offsetX.animateTo(target, spring(stiffness = Spring.StiffnessMediumLow))
-                }
-            )
-    ) {
-        Icon(Icons.Filled.DragHandle, contentDescription = "Drag")
-    }
-}
-```
-
-Correct example 2 uses `AnchoredDraggableState` to implement swipe-to-delete; anchors, thresholds, and the snap animation all live in the state.
-
-```kotlin
-// Correct example 2: multi-anchor swipe; thresholds and snapping are both managed by the state object
 private enum class DragAnchor { Closed, Open }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun SwipeToRevealRow(onDelete: () -> Unit) {
+fun SwipeRow() {
     val density = LocalDensity.current
-
     val state = remember {
         AnchoredDraggableState(
             initialValue = DragAnchor.Closed,
-            positionalThreshold = { distance -> distance * 0.4f },  // Switch once dragged past 40%
+            positionalThreshold = { distance -> distance * 0.4f },
             velocityThreshold = { with(density) { 120.dp.toPx() } },
             snapAnimationSpec = tween(durationMillis = 200),
-            decayAnimationSpec = exponentialDecay()
+            decayAnimationSpec = exponentialDecay(),
         )
     }
-
-    Box(modifier = Modifier.fillMaxWidth()) {
-        // The background action area width must match the anchor offset
-        Box(
-            Modifier.matchParentSize().background(MaterialTheme.colorScheme.errorContainer),
-            contentAlignment = Alignment.CenterEnd
-        ) { TextButton(onClick = onDelete) { Text("Delete") } }
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surface)
-                // requireOffset returns pixels; use the lambda version to avoid recomposing every frame
-                .offset { IntOffset(state.requireOffset().roundToInt(), 0) }
-                .anchoredDraggable(state, orientation = Orientation.Horizontal)
-                .padding(16.dp)
-        ) { Text("Swipe left to reveal actions") }
-    }
-}
-
-// Raw pointer layer: two-dimensional dragging must consume manually, otherwise it fights with parent scrolling
-@Composable
-fun DragOnCanvas() {
-    var pos by remember { mutableStateOf(Offset.Zero) }
-    Canvas(
-        Modifier.fillMaxWidth().height(200.dp).pointerInput(Unit) {
-            detectDragGestures { change, delta ->
-                change.consume()
-                pos += delta
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .onSizeChanged { size ->
+                state.updateAnchors(
+                    DraggableAnchors {
+                        DragAnchor.Closed at 0f
+                        DragAnchor.Open at size.width * 0.4f
+                    },
+                )
             }
-        }
+            .offset { IntOffset(state.requireOffset().roundToInt(), 0) }
+            .anchoredDraggable(state, orientation = Orientation.Horizontal)
+            .padding(16.dp),
     ) {
-        drawCircle(Color.Blue, radius = 20.dp.toPx(), center = pos)
+        Text("Swipe")
     }
 }
 ```
 
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| The `delta` of `draggable` is an absolute position | It is the increment relative to the previous frame; you must accumulate it yourself, and assigning it directly leaves the item motionless |
-| `detectDragGestures` behaves the same as `draggable` | The former does no touch slop check, does not consume events automatically, and does not join gesture competition |
-| `swipeable` can still be used | It is deprecated; multi-anchor scenarios should migrate to `AnchoredDraggableState` + `anchoredDraggable` |
-| Using the dp version of `offset` for dragging is just a bit slower | It recomposes the whole UI every frame; in long lists the frame rate drops to single digits |
-| Using a `LaunchedEffect` loop to spring back after release | Use `Animatable.animateTo` or `decayAnimation`; they can accept new drag input |
-| Anchor offsets can be set arbitrarily | The actual pixel positions of anchors are determined by the anchor provider of `AnchoredDraggableState`; if the background width does not match, it appears half exposed |
-
-## 6. Self-Check Checklist
-
-- [ ] You can explain the division of responsibilities among the three layers: `draggable`, `anchoredDraggable`, and `detectDragGestures`.
-- [ ] You can write `offset { IntOffset(...) }` instead of the dp version of `offset` in drag scenarios.
-- [ ] You can configure `positionalThreshold` and `velocityThreshold` and explain how together they determine the snap result.
-- [ ] You know why `change.consume()` must be called manually inside `detectDragGestures`.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Use `draggable` for free one-dimensional motion, `anchoredDraggable` when the UI must rest on anchors, and `detectDragGestures` for raw pointer work. Drive placement with the offset lambda so dragging stays on the layout path.

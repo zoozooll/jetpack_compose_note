@@ -5,174 +5,43 @@ sidebar_label: "Coroutine Basics"
 description: "Explains the essence of suspend through the CPS state machine, the return-value differences between launch and async, and the responsibility boundaries of Job / Deferred."
 ---
 
-# Coroutine Basics
+A **coroutine** is a unit of work that can pause at a **suspension point** and resume later without blocking the thread. A function marked `suspend` may call other suspending functions. The compiler, not the caller, rewrites that function so pause and resume are possible. `launch` and `async` are builders that start coroutines inside a `CoroutineScope`. They differ in what they return.
 
-> Home entry: **Coroutine Basics — suspend, CoroutineScope, launch / async, Job / Deferred**
+## `suspend` as a CPS state machine
 
-## 1. Key Takeaways
+**CPS** means continuation-passing style. The compiler transforms a `suspend` function into a state machine that receives a `Continuation`. Each suspension point becomes a state. When the function suspends, it stores local variables, records the next state, and returns control to the caller. When the awaited work completes, the continuation resumes the function at the saved state.
 
-1. At the bytecode level, a `suspend` function merely gains an extra `Continuation<T>` parameter and is compiled into a **state machine**: a suspension point saves the execution position and returns `COROUTINE_SUSPENDED`, and resumption continues from that saved position. By itself it **does not create a thread, nor does it switch threads**.
-2. `launch` returns `Job` (no result; exceptions propagate to the parent coroutine by default), while `async` returns `Deferred<T>` (has a result; exceptions are thrown at `await()`).
-3. A coroutine must run inside some `CoroutineScope`. At the core, `CoroutineScope` carries a `CoroutineContext`, which contains a `Job` (hierarchy) and a `CoroutineDispatcher` (which thread to run on).
+```kotlin
+suspend fun loadName(): String {
+    val token = fetchToken()   // may suspend
+    return fetchName(token)    // may suspend
+}
+```
 
-## 2. Under the Hood
+Callers still write `loadName()` as an ordinary call, but that call is legal only from another `suspend` function or from a coroutine builder. A `suspend` function does not automatically move work to a background thread. It only makes suspension possible. Blocking or CPU-heavy work still needs an appropriate dispatcher.
 
-### The Real Cost of suspend
+## `launch` versus `async` return values
 
-| Dimension | Ordinary function | `suspend` function |
-| --- | --- | --- |
-| Bytecode signature | `foo()` | `foo(Continuation<? super T> c)` |
-| When suspending | Not supported | Saves local variables into the state-machine object; the thread returns |
-| When resuming | — | Continues from the position recorded by `label` |
-| Switches threads | N/A | N/A; depends on the `Dispatcher` |
-| Call restriction | Anywhere | Only from a coroutine or another `suspend` function |
+`launch` starts a coroutine and returns a `Job`. It is the choice when the caller needs lifecycle control, not a computed result. The lambda's last expression is ignored as a result.
 
-If a `suspend` function never actually suspends (for example, it only does pure computation), calling it produces no thread switch at all — just one extra `Continuation` pass-through.
+`async` starts a coroutine and returns a `Deferred<T>`, where `T` is the type of the lambda's result. The caller obtains that result with `await()`. Use `async` when you need the value, often to run independent work concurrently and then combine results. `async` is not a faster form of `launch`.
 
-### launch / async / runBlocking Compared
+```kotlin
+val job: Job = scope.launch { loadName() }
+val result: Deferred<String> = scope.async { loadName() }
+val name = result.await()
+job.join()
+```
 
-| Builder | Return type | Has a return value | Exception handling | Typical scenario |
-| --- | --- | --- | --- | --- |
-| `launch` | `Job` | No | Uncaught exceptions propagate immediately to the parent coroutine | Fire-and-forget side-effect tasks |
-| `async` | `Deferred<T>` | Yes, via `await()` | Exceptions are thrown at `await()`; unawaited exceptions still propagate | Parallel decomposition where results are needed |
-| `runBlocking` | `T` | Yes | Blocks the current thread until completion | Tests and `main` entry points; forbidden in business code |
-| `withContext` | `T` | Yes | Returns synchronously | Switch dispatcher and get a value |
-
-### How Job and Deferred Relate
-
-`Deferred<T>` **extends `Job`**, so the return value of `async` also supports `cancel()`, `join()`, `isActive`, and `isCancelled`. The only differences are the additional `await()` and `getCompleted()`.
-
-The lifecycle states of a `Job` can be queried directly:
-
-| State | `isActive` | `isCompleted` | `isCancelled` |
+| Builder | Return type | Result | Typical use |
 | --- | --- | --- | --- |
-| `New` | `false` | `false` | `false` |
-| `Active` | `true` | `false` | `false` |
-| `Completing` | `true` | `false` | `false` |
-| `Completed` | `false` | `true` | `false` |
-| `Cancelled` | `false` | `true` | `true` |
+| `launch` | `Job` | None | Fire-and-forget work that still belongs to a scope |
+| `async` | `Deferred<T>` | Available through `await()` | Concurrent computation that produces a value |
 
-### Why async Must Be Awaited
+## Responsibility boundaries of `Job` and `Deferred`
 
-`async`'s exception is stored in the internal `Deferred` and only rethrown at `await()`. If you start it and never `await()`, the exception does not disappear — it propagates to the parent scope when the `Job` completes, only the stack points to a different launch location. So "starting a task with `async` but never taking its result" is almost always a mistake; use `launch` instead.
+A `Job` represents the lifecycle of a coroutine: active, completing, cancelled, or completed. You may `cancel()` it, `join()` it, or inspect whether it is still active. A parent job cancels its children. Structured concurrency means every coroutine belongs to a scope whose `Job` is the parent.
 
-## 3. Flowchart
+A `Deferred<T>` **is a** `Job` and also holds a result of type `T`. It inherits cancellation and joining. In addition, `await()` suspends until the result is ready or throws if the deferred failed. Do not use `Deferred` when you only need cancellation. Do not use a bare `Job` when the caller must receive a value.
 
-```mermaid
-flowchart TD
-    A["Call suspend function foo"] --> B["Pass in Continuation, enter state machine at label=0"]
-    B --> C{"Hit a suspension point?"}
-    C -- "No" --> D["Compute directly and return the result"]
-    C -- "Yes" --> E["Save local variables into the state machine; label becomes 1"]
-    E --> F["Return COROUTINE_SUSPENDED; the current thread is released"]
-    F --> G["When the suspending operation completes, resumeWith is called back"]
-    G --> H["Resume from label=1 and continue executing the rest"]
-    H --> D
-    D --> I["The caller receives the result or exception"]
-```
-
-## 4. Code: From Problematic to Correct
-
-Bad example: launching a coroutine with `GlobalScope` and making network requests directly inside it — nobody handles exceptions, and the task cannot be cancelled.
-
-```kotlin
-// Bad example: GlobalScope has no parent Job, so it cannot be cancelled when the screen is destroyed
-fun loadProfile() {
-    GlobalScope.launch {
-        // Exceptions go to Thread.uncaughtExceptionHandler by default, crashing immediately
-        val user = api.getUser()
-        // Updating UI on a background thread here throws CalledFromWrongThreadException
-        textView.text = user.name
-    }
-}
-
-// Bad example: starting tasks with async but never awaiting them buries exceptions in Deferred
-fun loadBoth() {
-    GlobalScope.async { api.getOrders() }   // Result discarded
-    GlobalScope.async { api.getCoupons() } // Same as above
-}
-```
-
-Good example 1: combining `launch` + `async`, then switching back to the main thread in `withContext`.
-
-```kotlin
-class ProfileViewModel(
-    private val api: Api,
-    private val scope: CoroutineScope,   // Injected by the caller, convenient for testing and cancellation
-) {
-    fun load() {
-        scope.launch {                    // launch: only side effects, no return value
-            try {
-                // async: launch two requests in parallel; complete only when both have results
-                val userTask = async { api.getUser() }
-                val orderTask = async { api.getOrders() }
-
-                // await is a suspension point and does not block the thread; both requests join here
-                val user = userTask.await()
-                val orders = orderTask.await()
-
-                // withContext switches back to the main thread to update UI
-                withContext(Dispatchers.Main) {
-                    render(user, orders)
-                }
-            } catch (e: IOException) {
-                // CancellationException must be rethrown and must not be swallowed by business catch
-                if (e is CancellationException) throw e
-                showError(e)
-            }
-        }
-    }
-
-    private fun render(user: User, orders: List<Order>) = Unit
-    private fun showError(e: Throwable) = Unit
-}
-```
-
-Good example 2: a single function demonstrating both `Job` cancellation and `Deferred` value retrieval.
-
-```kotlin
-fun demo(scope: CoroutineScope) {
-    // Job: cancellable and joinable, but no result
-    val job: Job = scope.launch {
-        repeat(100) { i ->
-            delay(100)
-            println("tick $i")
-        }
-    }
-    job.cancel()   // Marks the job cancelled immediately; delay throws CancellationException
-    job.join()     // Suspends until it truly finishes (running finally blocks)
-
-    // Deferred: has all of Job's capabilities, plus await for the result
-    val deferred: Deferred<Int> = scope.async {
-        delay(200)
-        42
-    }
-    println("Result: ${deferred.await()}")
-    println("Completed: ${deferred.isCompleted}")
-
-    // Do not use async when no return value is needed; launch is more idiomatic
-    scope.launch { analytics.flush() }
-}
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| A `suspend` function automatically switches to a background thread | It does not; the thread depends on the `Dispatcher` in the context. Called from the main thread, it still executes on the main thread |
-| `GlobalScope` differs from a regular scope only in syntax | `GlobalScope` has no parent `Job` and is not cancelled with the screen/process structure, making memory leaks very likely |
-| Exceptions in `launch` can be caught by an outer try-catch | Under structured concurrency, exceptions propagate up the parent-child chain; you need try inside the coroutine or a `CoroutineExceptionHandler` |
-| An exception thrown in `async` crashes immediately | It is stored in `Deferred` and rethrown at `await()`; if never awaited, it propagates when the scope ends |
-| `CancellationException` is a business exception that needs handling | It is a cancellation signal; swallowing it with `catch (e: Exception)` breaks cancellation propagation, so it must be rethrown |
-| `runBlocking` can be used freely in business code | It blocks the current thread; using it on the UI thread will definitely jank. It is only suitable for tests and entry-point functions |
-
-## 6. Self-Check Checklist
-
-- [ ] I can explain what extra parameter a `suspend` function has in bytecode, and what information is saved when suspending.
-- [ ] I can state three differences between `launch` and `async`: return type, exception timing, and suitable scenario.
-- [ ] I can describe the inheritance relationship between `Deferred` and `Job`, and what `await()` throws.
-- [ ] I can write a function that "runs two requests in parallel and then combines the results", and identify which points are suspension points.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+A `CoroutineScope` owns the parent job and usually a dispatcher. Start work in a scope owned by the component that needs it, so cancellation follows that component's lifetime. Keep `Job` for control and `Deferred` for control plus a typed result.

@@ -5,149 +5,36 @@ sidebar_label: "Dispatchers"
 description: "Explains the thread-pool behavior and capacity differences of the four dispatchers, and the cost and correct usage of switching dispatchers with withContext."
 ---
 
-# Dispatchers
+A **dispatcher** decides which thread or thread pool runs a coroutine. Builders such as `launch` start the coroutine. The dispatcher only schedules its execution. Kotlin provides four standard dispatchers: `Main`, `IO`, `Default`, and `Unconfined`. They differ in thread-pool behavior and in how much concurrent work they accept.
 
-> Home entry: **Dispatchers — Main / IO / Default, switching threads with withContext**
+## Four dispatchers: thread pool and capacity
 
-## 1. Core Conclusions
-
-1. `Dispatchers.Main` posts coroutines to the main-thread message queue (on Android, `Looper.getMainLooper()`); it is only suitable for lightweight UI work, and any blocking directly drops frames.
-2. `Dispatchers.IO` and `Dispatchers.Default` **share the same set of threads**; `IO` controls its concurrency limit through `limitedParallelism` (64 by default, or the larger of 64 and the CPU core count), while `Default`'s parallelism equals the CPU core count (minimum 2).
-3. `withContext` is the only recommended way to switch: it suspends the current coroutine, runs on the new dispatcher, and **switches back to the original dispatcher** when returning the result, never blocking a thread; `launch(Dispatchers.IO)` instead starts a separate coroutine and does not switch back.
-
-## 2. How It Works
-
-### The Four Dispatchers
-
-| Dispatcher | Backing threads | Parallelism | Suitable tasks |
+| Dispatcher | Thread pool | Capacity | Intended work |
 | --- | --- | --- | --- |
-| `Dispatchers.Main` | Main / UI thread | 1 | Updating UI, manipulating Views |
-| `Dispatchers.IO` | IO threads in the shared pool | 64 by default, or core count if larger | Blocking IO such as disk, network, database |
-| `Dispatchers.Default` | Computational threads in the shared pool | CPU core count, minimum 2 | CPU-intensive work such as sorting, parsing, encryption |
-| `Dispatchers.Unconfined` | Unconfined; resumes on the caller's thread | None | Tests and the rare cases needing "execute in place" |
+| `Dispatchers.Main` | UI / main thread on platforms that have one | Typically one thread | Short UI updates; never blocking I/O |
+| `Dispatchers.Default` | Shared pool backed by CPU cores | About the number of CPU cores, at least 2 | CPU-heavy work such as parsing or sorting |
+| `Dispatchers.IO` | Shared pool that can grow beyond the core count | Default limit of 64 threads, or the core count if that is larger | Blocking file, database, or network calls |
+| `Dispatchers.Unconfined` | No dedicated pool | Starts on the caller thread; later resumes on the thread of the suspending function | Specialized cases; rarely application code |
 
-The threads of `IO` and `Default` are **the same set** (the `CoroutineScheduler` of `DefaultScheduler`); `IO` just uses a different task queue and concurrency limit. This means dumping CPU-intensive tasks into `IO` does not give you more computing power, it only fills up IO's concurrency slots.
-
-### Why IO Needs Elasticity
-
-Blocking IO threads mostly spend their time waiting, so parallelism can be much higher than the core count; but if it grows without limit, thread context switching itself becomes a bottleneck. Since Kotlin 1.6 you can use `Dispatchers.IO.limitedParallelism(n)` to carve out a separate quota for specific resources such as databases or files, preventing "one kind of slow IO from dragging down all IO tasks".
-
-### The Difference Between withContext and launch
-
-| Syntax | New coroutine? | Switches back to original dispatcher? | Blocking? | Exception propagation |
-| --- | --- | --- | --- | --- |
-| `withContext(IO) { }` | No, within the same coroutine | Yes, switches back automatically | Suspends rather than blocks | Thrown directly to the caller |
-| `launch(IO) { }` | Yes, a child coroutine | No | Non-blocking | Propagates through the parent coroutine |
-| `GlobalScope.launch(IO) { }` | Yes, a detached coroutine | No | Non-blocking | Nobody handles it |
-
-Therefore, "get the result and then update the UI" must use `withContext`; use `launch` only when you "fire and forget".
-
-### Dispatchers Should Not Be Hardcoded
-
-Writing `Dispatchers.IO` directly makes it impossible to substitute a `TestDispatcher` in unit tests. In production code, inject dispatchers as constructor parameters (`private val io: CoroutineDispatcher = Dispatchers.IO`); passing `StandardTestDispatcher` in tests makes virtual time work.
-
-## 3. Execution Flowchart
-
-```mermaid
-sequenceDiagram
-    participant Main as "Main thread"
-    participant IO as "IO thread pool"
-    participant Default as "CPU thread pool"
-    Main->>Main: "launch starts the coroutine on the main thread"
-    Main->>IO: "withContext IO suspends and posts the task"
-    IO->>IO: "Perform file read/write, thread blocks"
-    IO-->>Main: "Task done, dispatch back to original context Main"
-    Main->>Default: "withContext Default posts the compute task"
-    Default->>Default: "Perform JSON parsing, CPU intensive"
-    Default-->>Main: "Return result, continue updating UI on the main thread"
-```
-
-## 4. Code: From Problematic to Correct
-
-Counterexamples: doing file read/write directly on the main thread, or doing CPU-intensive computation in IO and then returning to the main thread.
+`Dispatchers.Default` and `Dispatchers.IO` share related underlying resources on the JVM, but they have different parallelism limits. `Default` is sized for CPU work so that runnable tasks do not oversubscribe cores. `IO` allows more concurrent blocking calls because those threads often wait rather than compute. `Main` is confined to the platform main thread. Blocking that thread freezes the UI. `Unconfined` does not hop to a pool when the coroutine starts. After the first suspension, it resumes wherever the continuation is invoked. That behavior is hard to reason about in application code.
 
 ```kotlin
-// Counterexample 1: blocking file read on the main thread, direct ANR risk
-fun loadConfig(): String {
-    return File("config.json").readText()   // Disk IO on the main thread
-}
-
-// Counterexample 2: manually switching threads callback-hell style, easy to forget switching back to the main thread
-fun loadAsync(callback: (String) -> Unit) {
-    Thread {
-        val text = File("config.json").readText()
-        // Still on a background thread; updating UI here throws CalledFromWrongThreadException
-        callback(text)
-    }.start()
+scope.launch(Dispatchers.Default) {
+    val parsed = parseLargePayload(bytes)
+    withContext(Dispatchers.Main) { show(parsed) }
 }
 ```
 
-Good example 1: `withContext(IO)` performs blocking IO and switches back automatically, while `Default` handles parsing computation.
+## Cost and correct usage of `withContext`
+
+`withContext` suspends the current coroutine, runs the given block on the requested dispatcher, and returns the block's result. It is the standard way to switch context inside a `suspend` function.
 
 ```kotlin
-class ConfigRepository(
-    // Injected dispatchers, replaceable with TestDispatcher in tests
-    private val io: CoroutineDispatcher = Dispatchers.IO,
-    private val cpu: CoroutineDispatcher = Dispatchers.Default,
-) {
-    suspend fun load(): Config = withContext(io) {
-        // This is an IO thread, safe to block here
-        val raw = File("config.json").readText()
-        // Parsing is CPU intensive, switch to Default
-        withContext(cpu) {
-            json.decodeFromString<Config>(raw)
-        }
-    }   // Automatically switches back to the caller's dispatcher on exit
-}
-
-fun loadInUi(scope: CoroutineScope, repo: ConfigRepository) {
-    scope.launch {                 // Inherits the scope's dispatcher by default, usually already Main
-        val config = repo.load()   // Suspends, does not block the main thread
-        textView.text = config.name  // Back on the main thread, safe to update UI
-    }
+suspend fun readData(): String = withContext(Dispatchers.IO) {
+    blockingRead()
 }
 ```
 
-Good example 2: throttle a specific resource separately to prevent one kind of slow IO from saturating the whole IO pool.
+Switching is not free. The runtime may park the coroutine, enqueue it on another pool, and resume it on a different thread. That hop has scheduling cost and can lose CPU cache locality. Nested `withContext` calls that bounce between `Main`, `Default`, and `IO` add delay even when each block is short.
 
-```kotlin
-// Limit database operations to 4 concurrent tasks, so large file uploads do not exhaust the connection pool
-private val dbDispatcher = Dispatchers.IO.limitedParallelism(4)
-
-suspend fun queryUsers(): List<User> = withContext(dbDispatcher) {
-    database.userDao().getAll()      // Blocking call running on the limited IO threads
-}
-
-// Network requests use plain IO
-suspend fun fetchRemote(): List<User> = withContext(Dispatchers.IO) {
-    api.users()
-}
-
-// When multiple independent tasks need to run in parallel, use Default to raise CPU utilization
-suspend fun preprocess(images: List<ByteArray>): List<ByteArray> =
-    withContext(Dispatchers.Default) {
-        images.map { it.compress() }   // CPU intensive, can use core-count-level parallelism
-    }
-```
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| `Dispatchers.IO` and `Default` are two independent thread pools | They share the same set of threads, differing only in queues and concurrency limits; CPU-intensive tasks are not faster in IO |
-| `withContext` blocks the current thread until the task completes | It is a suspending function that releases the thread; only the thread actually performing IO blocks |
-| Updating UI inside IO is fine as long as it is fast | View operations must be on the main thread; cross-thread updates throw `CalledFromWrongThreadException` (Android check) |
-| `Dispatchers.Main` is available in any environment | Throws `IllegalStateException` outside Android or without `kotlinx-coroutines-android`; replace it with `TestDispatcher` in unit tests |
-| Hardcoding `Dispatchers.IO` is more readable | Hard to test, cannot inject virtual time; provide it as a constructor parameter with a default value |
-| Calling `Thread.sleep` in a coroutine is equivalent to `delay` | `Thread.sleep` blocks the thread, while `delay` only suspends the coroutine and frees the thread; the former can exhaust the IO pool |
-
-## 6. Self-Check List
-
-- [ ] Can state the order of magnitude of parallelism for `IO` and `Default`, and why IO can be much larger than the core count.
-- [ ] Can distinguish the behavior of `withContext` and `launch(dispatcher)` regarding "switching back".
-- [ ] Can write the three-stage code "IO reads file → Default parses → back to main thread to update".
-- [ ] Can explain why dispatchers should be injected as constructor parameters, and how to substitute them in tests.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Use `withContext` at a meaningful boundary: enter `IO` for a blocking call that cannot suspend, enter `Default` for a CPU-heavy section, and return to `Main` only to touch UI state. Do not wrap every small function in `withContext`. Many suspend APIs already move work to the correct dispatcher. Avoid calling blocking APIs on `Main`. Prefer `Default` for computation and `IO` for blocking waits. Leave `Unconfined` for tests or tightly controlled library code.

@@ -5,198 +5,80 @@ sidebar_label: "Custom Drawing"
 description: "Drawing should live in DrawScope rather than the composition phase; drawWithCache caches Path and Brush, and reading animation state inside the draw lambda gives redraw-only without recomposition."
 ---
 
-# Custom Drawing
+Custom drawing belongs in a `DrawScope` lambda that runs in the draw phase. `drawWithCache` stores `Path` and `Brush` objects across frames. Reading animation state inside the draw lambda invalidates drawing only, so the composable can animate without recomposing.
 
-> Home entry: **Custom Drawing — Canvas, drawBehind, Path, Brush, DrawScope; redraw before you recompose**
+## Draw in DrawScope, not during composition
 
-## 1. Core Conclusions
+`DrawScope` is the receiver of `Canvas`, `Modifier.drawBehind`, `Modifier.drawWithContent`, and `Modifier.drawWithCache`. Its coordinates are pixels. Convert `Dp` values with `toPx()` before drawing.
 
-1. There are three levels of drawing entry points: `Canvas(modifier) { }` suits a self-drawn region; `Modifier.drawBehind { }` draws decorations **below** the content; `Modifier.drawWithContent { drawContent() }` can overlay **above** the content. All three receive a `DrawScope` whose coordinate unit is px.
-2. As long as state is read **inside** the draw lambda, state changes trigger only **redraw**, not recomposition or relayout. This is the cheapest kind of animation in Compose, and it is the common pairing of `animateFloatAsState` with `drawBehind`.
-3. Objects such as `Path`, `Brush`, and `Paint` should not be created anew in every draw lambda. Use `Modifier.drawWithCache` to cache their construction, rebuilding only when size or dependencies change.
+`Canvas(modifier) { }` is a sized placeholder that draws in `DrawScope`. Give it an explicit size such as `Modifier.size(120.dp)` or `Modifier.fillMaxWidth()`. `drawBehind` paints under the content. `drawWithContent` wraps the content and must call `drawContent()` or the children disappear.
 
-## 2. How It Works
+Composition decides which nodes exist. Drawing records commands. Creating geometry or reading animated values in the composable body ties those changes to recomposition and layout.
 
-### 2.1 Differences among the four draw modifiers
+## Cache Path and Brush with drawWithCache
 
-| API | Draw timing | Can read size | Caches objects | Suitable for |
-| --- | --- | --- | --- | --- |
-| `Modifier.drawBehind` | After the content, above the background (visually below the content) | Yes, `size` | No | Dividers, grids, background shapes |
-| `Modifier.drawWithContent` | Wraps the content; you must call `drawContent()` yourself | Yes | No | Foreground overlays, borders, watermarks |
-| `Modifier.drawWithCache` | Same as `drawBehind`, but provides a cache block | Yes, `size` inside the cache block | Yes | Gradient Brush, complex Path |
-| `Canvas { }` | Equivalent to a placeholder composable with `drawBehind` | Yes | No | Charts, custom graphic bodies |
-
-`Canvas` is internally just a `Spacer(modifier.drawBehind(onDraw))`, so its size is entirely determined by the external `Modifier`; `fillMaxWidth()` or `size(200.dp)` must be given explicitly.
-
-### 2.2 Common DrawScope APIs
-
-| Capability | Signature highlights | Notes |
-| --- | --- | --- |
-| Draw line | `drawLine(color, start, end, strokeWidth, cap, pathEffect)` | Coordinates are `Offset` in px |
-| Draw circle | `drawCircle(color, radius, center)` | `center` defaults to `this.center` |
-| Draw rectangle | `drawRect(color, topLeft, size, style)` | `style` can be `Stroke(width)` |
-| Draw path | `drawPath(path, color, style)` | `path` must be built beforehand |
-| Draw arc | `drawArc(color, startAngle, sweepAngle, useCenter, topLeft, size)` | Angles are in degrees; 0 degrees points to three o'clock |
-| Draw text | `drawText(textMeasurer, text, topLeft)` | Requires `rememberTextMeasurer()` first |
-| Draw image | `drawImage(image, dstSize, …)` | Converting to/from `painter` requires attention to density |
-
-### 2.3 Why the "place where state is read" determines performance
-
-The snapshot system records **in which phase** each state was read. Read during composition → state change invalidates composition and runs the full composition–layout–draw pipeline; read during layout → invalidates only layout; read during draw → invalidates only draw. Therefore:
+`Path`, `Brush`, and `PathEffect` are allocation-heavy. Building them inside every draw pass creates work on every frame. `Modifier.drawWithCache` runs a cache block that can read `size`. That block rebuilds when size or other observed dependencies change. The returned `onDrawBehind` or `onDrawWithContent` lambda then reuses the cached objects.
 
 ```kotlin
-val progress by animateFloatAsState(targetValue = value)  // Read in composition, recomposes every frame
-```
-
-versus
-
-```kotlin
-val progress = animateFloatAsState(targetValue = value)   // value is not read during composition
-drawBehind { drawArc(..., sweepAngle = 360f * progress.value) }  // Read during draw
-```
-
-The latter never recomposes during the animation. This is the most important performance technique for custom drawing.
-
-### 2.4 Construction cost of Path and Brush
-
-`Path` is a native object; every `Path()` call involves a JNI allocation. Each `Brush.linearGradient(...)` call creates a shader. Putting them in `draw` means rebuilding every frame, which is very noticeable during scrolling or animation. The cache block of `drawWithCache` does not re-execute unless size or keys change, which makes it the right place for these objects.
-
-## 3. Execution Flow
-
-```mermaid
-flowchart TD
-    A["Animation state value changes"] --> B{"Where is the state read?"}
-    B -- "Composition phase" --> C["Composition invalidated; re-execute Composable"]
-    C --> D["Layout re-measures"]
-    D --> E["Draw re-executes"]
-    B -- "Inside draw lambda" --> F["Only draw phase invalidated"]
-    F --> E
-    E --> G{"Is drawWithCache used?"}
-    G -- "Yes" --> H["Reuse Path and Brush from the cache block"]
-    G -- "No" --> I["Reconstruct draw objects every time"]
-    H --> J["DrawScope submits draw commands"]
-    I --> J
-```
-
-## 4. Code: From Problematic to Correct
-
-The counterexample reads the animated value at the composition level and creates a new `Path` and `Brush` on every frame, turning one animation into full recomposition plus heavy object allocation.
-
-```kotlin
-// Counterexample: reading the animated value in composition + new objects inside draw, a double waste
 @Composable
-fun BadRing(progressTarget: Float, modifier: Modifier = Modifier) {
-    val progress by animateFloatAsState(targetValue = progressTarget) // Recomposition every frame
-    Canvas(modifier = modifier.size(120.dp)) {
-        val brush = Brush.sweepGradient(listOf(Color.Cyan, Color.Magenta)) // New every frame
-        val path = Path().apply {                                     // New every frame
-            addArc(Rect(0f, 0f, size.width, size.height), -90f, 360f * progress)
-        }
-        drawPath(path, brush)
-    }
-}
-```
-
-Correct example 1 defers reading the animated value to the draw phase and caches Brush and Path with `drawWithCache`, achieving zero recomposition during the animation.
-
-```kotlin
-// Correct example 1: read the value in the draw phase + cache objects
-@Composable
-fun RingProgress(
-    progressTarget: Float,
-    modifier: Modifier = Modifier,
-    trackColor: Color = Color(0xFF2A2A2A),
-    brushColors: List<Color> = listOf(Color.Cyan, Color.Magenta),
-) {
-    // Only hold the State object; value is not read during composition
+fun RingProgress(progressTarget: Float, modifier: Modifier = Modifier) {
     val progress = animateFloatAsState(targetValue = progressTarget, label = "ring")
-
     Box(
         modifier = modifier
             .size(120.dp)
             .drawWithCache {
                 val stroke = 12.dp.toPx()
-                val bounds = Rect(stroke / 2, stroke / 2, size.width - stroke / 2, size.height - stroke / 2)
-                // Rebuilt only when size or colors change; animation frames never enter here
-                val brush = Brush.sweepGradient(brushColors)
+                val inset = stroke / 2f
+                val arcSize = Size(size.width - stroke, size.height - stroke)
+                val brush = Brush.sweepGradient(listOf(Color.Cyan, Color.Magenta))
                 onDrawBehind {
                     drawArc(
-                        color = trackColor,
+                        color = Color.DarkGray,
                         startAngle = 0f,
                         sweepAngle = 360f,
                         useCenter = false,
-                        topLeft = bounds.topLeft,
-                        size = bounds.size,
+                        topLeft = Offset(inset, inset),
+                        size = arcSize,
                         style = Stroke(width = stroke),
                     )
-                    // Read progress.value in the draw phase; triggers redraw only
-                    val path = Path().apply {
-                        addArc(bounds, -90f, 360f * progress.value.coerceIn(0f, 1f))
-                    }
-                    drawPath(path = path, brush = brush, style = Stroke(width = stroke))
+                    drawArc(
+                        brush = brush,
+                        startAngle = -90f,
+                        sweepAngle = 360f * progress.value.coerceIn(0f, 1f),
+                        useCenter = false,
+                        topLeft = Offset(inset, inset),
+                        size = arcSize,
+                        style = Stroke(width = stroke),
+                    )
                 }
             },
     )
 }
 ```
 
-Correct example 2 uses `drawBehind` to draw a dashed divider and ticks; note that `PathEffect` must be cached as well.
+## Read animation state in the draw lambda
+
+Snapshot state records the phase in which it was read. A read during composition invalidates composition. A read during drawing invalidates drawing only.
+
+`val progress by animateFloatAsState(...)` reads `.value` during composition, so every animation frame recomposes. Hold the `State` object instead, then read `progress.value` inside `drawBehind` or the `drawWithCache` draw lambda. The animation then redraws without recomposing or remeasuring the node.
 
 ```kotlin
-// Correct example 2: lightweight decorative drawing with coordinates adaptive to size
 @Composable
-fun RulerStrip(modifier: Modifier = Modifier, tickCount: Int = 20) {
-    val tickColor = MaterialTheme.colorScheme.outline
+fun ProgressBar(progressTarget: Float, modifier: Modifier = Modifier) {
+    val progress = animateFloatAsState(targetValue = progressTarget, label = "bar")
     Spacer(
         modifier = modifier
             .fillMaxWidth()
-            .height(24.dp)
-            .drawWithCache {
-                val effect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f))
-                val step = size.width / tickCount
-                onDrawBehind {
-                    drawLine(
-                        color = tickColor,
-                        start = Offset(0f, size.height),
-                        end = Offset(size.width, size.height),
-                        strokeWidth = 1.dp.toPx(),
-                        pathEffect = effect,
-                    )
-                    repeat(tickCount + 1) { i ->
-                        val x = step * i
-                        drawLine(
-                            color = tickColor,
-                            start = Offset(x, size.height - 8.dp.toPx()),
-                            end = Offset(x, size.height),
-                            strokeWidth = 1.dp.toPx(),
-                        )
-                    }
-                }
+            .height(8.dp)
+            .drawBehind {
+                drawRect(color = Color.LightGray)
+                drawRect(
+                    color = Color.Blue,
+                    size = Size(size.width * progress.value.coerceIn(0f, 1f), size.height),
+                )
             },
     )
 }
 ```
 
-When you need to draw text, call `rememberTextMeasurer()` first and compute the `measure` result inside the cache block to avoid layout on every frame.
-
-## 5. Common Pitfalls
-
-| Misconception | Reality |
-| --- | --- |
-| "Using `by animateFloatAsState` is more concise" | The `by` delegate reads during composition, causing recomposition every frame; when animation only drives drawing, hold the `State` and read it in draw |
-| "`Canvas` fills the space even without a size" | `Canvas` is a `Spacer` plus drawing; without constraints its size is zero and nothing is drawn |
-| "`drawBehind` draws above the content" | It draws **below** the content; for foreground overlays you must use `drawWithContent` and call `drawContent()` yourself |
-| "Creating a new Path in draw is no big deal" | Allocating native objects every frame adds GC pressure and dropped frames; complex paths must go inside `drawWithCache` |
-| "Draw coordinates can be written directly in dp" | DrawScope coordinates are px; mixing in dp causes misalignment at different densities — use `toPx()` |
-| "Forgetting `drawContent` in `drawWithContent` just draws less" | The child content disappears entirely; this is the most common cause of "content is missing" |
-
-## 6. Self-Check List
-
-- [ ] You can explain the differences and selection criteria among `drawBehind`, `drawWithContent`, `drawWithCache`, and `Canvas`.
-- [ ] You can explain why reading the `animateFloatAsState` value inside the draw lambda avoids recomposition.
-- [ ] You can write a `drawWithCache` snippet that caches `Brush` and `Path`, and state the cache invalidation conditions.
-- [ ] You know `DrawScope` coordinates are in px, and can correctly convert dp to px for use.
-
-## Further Reading
-
-- Back to [Knowledge Base overview](/docs/)
+Keep drawing commands in `DrawScope`. Cache expensive objects with `drawWithCache`. Read high-frequency animation values in the draw lambda so scrolling and animation stay on the redraw path.
